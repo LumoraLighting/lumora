@@ -757,8 +757,15 @@ impl Engine {
             };
             // Here, after the wait and before a frame, so that not one old frame
             // goes out after a sleep.
+            // The new moment first: a sleep between two readings in the other
+            // order would never be seen.
+            let woke = Moment::now();
             let gap = ran.elapsed();
-            ran = Moment::now();
+            ran = woke;
+            // A sleep from here on is after the look at it, so what is sent
+            // looks again.
+            let awake = self.gated().then_some((ran, stall));
+            self.stage.only_while_awake(awake);
             let offering = door.offering.as_ref();
             if let Some(offering) = offering.filter(|_| gap > stall && self.gated()) {
                 self.hold(offering);
@@ -847,7 +854,11 @@ impl Engine {
                 // Nobody could find it again, and it has nothing to keep up.
                 Ok(Event::Gone) if self.config.file.is_none() => return,
                 // Who turned a network off is not there to turn it on.
-                Ok(Event::Gone) => self.stage.networks_on(),
+                Ok(Event::Gone) => {
+                    self.stage.networks_on();
+                    // Nor to end a highlight.
+                    let _ = self.stage.act(Do::Over(Vec::new()), now_us());
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     // Clients see what is wrong.
                     let now = now_us();
@@ -1176,11 +1187,9 @@ impl Door {
         let mut binary = false;
         loop {
             let mut line = Vec::new();
-            let deadline = batch
-                .pending
-                .as_ref()
-                .map(|p| p.deadline)
-                .or_else(|| binary.then(|| Instant::now() + BATCH_TIME));
+            // Only incomplete batches and declared bodies expire. An idle
+            // plugin may hold a static look indefinitely between records.
+            let deadline = batch.pending.as_ref().map(|p| p.deadline);
             match plugin_line(stream, &mut lines, &mut line, deadline) {
                 Ok(n) if n > 0 => {}
                 _ => return,
@@ -1490,7 +1499,7 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } | Request::SetBatch(_) => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
-        Request::Do(Do::Edit(_) | Do::Stop)
+        Request::Do(Do::Edit(_) | Do::Over(_) | Do::Stop)
         | Request::Plugins(_)
         | Request::ShowFile(_)
         | Request::Playing(_)

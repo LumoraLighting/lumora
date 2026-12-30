@@ -88,6 +88,18 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(c.compose(positions,linear,seconds,source),tuple(want))
         self.assertEqual(c.sequence,4)
 
+    def test_named_planes_and_loss_match_local_render(self):
+        layers = [{"kind":"stream","source":"front"},
+                  {"kind":"stream","source":"back","blend":"add","picture":{"turn":180}}]
+        c = self.coordinator([self.worker()[0] for _ in range(2)], layers, 2, frame_timeout=2)
+        points = [((x,.5,.5),True) for x in (0.,1.)]
+        red = (1,1,bytes([255,0,0,255]))
+        green = (1,1,bytes([0,255,0,255]))
+        for frames in [(red,green),(red,None),(None,None)]:
+            source = p.atlas(frames)
+            want = p.compose_linear(p.parse_layers(layers),points,[False]*2,0,source)
+            self.assertEqual(c.compose(points,[False]*2,0,source),tuple(want))
+
     def test_four_workers_4096_pixels_equal_local_cpu(self):
         endpoints = [self.worker()[0] for _ in range(4)]
         c = self.coordinator(endpoints, LAYERS, 4096, frame_timeout=2)
@@ -240,6 +252,40 @@ class DistributionTests(unittest.TestCase):
         want=p.compose_linear(p.parse_layers(LAYERS),positions,linear,0,source)
         for row,expected in zip(actual,want):
             for x,y in zip(row,expected):self.assertAlmostEqual(x,y,delta=2/65535)
+
+
+class FileMappingTests(unittest.TestCase):
+    def test_large_mapping_reopens_and_releases_when_changed(self):
+        from unittest.mock import patch
+        rig = [{"number":1,"id":"s","kind":"LED","attributes":
+                [f"{c}.{i}" for i in range(1,1025) for c in ("red_led","green_led","blue_led","white_led")]}]
+        mapping = {"strips":[{"targets":[{"id":"s","first":1,"count":1024}],
+                             "points":[[i/1024,0,0] for i in range(1024)]}],
+                   "layers":[LAYERS[0]]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LUMORA_PIXEL_MEDIA=folder):
+            source = Path(folder)/"draft.json"
+            source.write_text(json.dumps(mapping))
+            self.assertGreater(source.stat().st_size,8192)
+            ref = p.store_mapping(source)
+            self.assertEqual(p.store_mapping(source),ref)
+            settings = {"mapping":ref}
+            session = p.Session()
+            _,_,status = session.step(p.resolve_mapping(settings),rig,0)
+            self.assertEqual(status["pixels"],1024,status["error"])
+            settings["_session_arm"] = status["arm"]
+            _,wanted,_ = session.step(p.resolve_mapping(settings),rig,1)
+            self.assertTrue(wanted)
+            session.accepted(wanted)
+            path = p.media_file(ref["pixel_file"])
+            path.write_bytes(b"{}")
+            change,wanted,status = session.step(p.resolve_mapping(settings),rig,2)
+            self.assertFalse(wanted)
+            self.assertTrue(change["Set"]["gone"])
+            self.assertTrue(status["error"])
+            path.unlink()
+            self.assertIsNone(p.resolve_mapping(settings)["mapping"])
+            with self.assertRaises(ValueError):
+                p.media_file("../draft")
 
 
 if __name__=="__main__":

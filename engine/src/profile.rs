@@ -231,6 +231,8 @@ pub struct Profile {
     made: BTreeMap<String, u64>,
     cells: Vec<u64>,
     physical: BTreeMap<String, Physical>,
+    // Optional fixture-relative XYZ, stored as micrometres for exact round trips.
+    cell_um: BTreeMap<u64, [i64; 3]>,
 }
 
 impl Profile {
@@ -297,6 +299,7 @@ impl Profile {
             made: BTreeMap::new(),
             cells: cells.into_iter().collect(),
             physical: BTreeMap::new(),
+            cell_um: BTreeMap::new(),
         })
     }
 
@@ -347,6 +350,22 @@ impl Profile {
         }
         (self.inverted, self.dimmed, self.made) = (inverted, scaled, made);
         Ok(self)
+    }
+
+    /// Attach measured cell centres in micrometres.
+    pub fn with_cell_um(mut self, places: BTreeMap<u64, [i64; 3]>) -> Result<Self, Error> {
+        if places.iter().any(|(id, xyz)| {
+            !self.cells.contains(id) || xyz.iter().any(|x| x.unsigned_abs() > 1_000_000_000)
+        }) {
+            return Err(Error::Parse("invalid cell position".into()));
+        }
+        self.cell_um = places;
+        Ok(self)
+    }
+
+    /// The cell centre in metres relative to the fixture origin.
+    pub fn cell_position(&self, id: u64) -> Option<[f64; 3]> {
+        self.cell_um.get(&id).map(|p| p.map(|v| v as f64 / 1e6))
     }
 
     /// The numbers of the cells, in order. None for most fixtures.
@@ -447,7 +466,12 @@ impl Profile {
             }
             out.push('}');
         }
-        out.push_str("],\"channels\":");
+        out.push(']');
+        if !self.cell_um.is_empty() {
+            out.push_str(r#","cell_um":"#);
+            out.push_str(&serde_json::to_string(&self.cell_um).expect("integer coordinates"));
+        }
+        out.push_str(r#","channels":"#);
         out.push_str(&self.channels.to_string());
         let dimmed: Vec<&String> = self.dimmed.keys().collect();
         let inverted: Vec<&String> = self.inverted.iter().collect();
@@ -562,7 +586,13 @@ impl Profile {
             &attributes,
         )?
         .with_mixing(&inverted, &dimmed)?
-        .with_physical(physical)
+        .with_physical(physical)?
+        .with_cell_um(match obj.get("cell_um") {
+            None => BTreeMap::new(),
+            Some(v) => {
+                serde_json::from_value(v.clone()).map_err(|_| parse("invalid cell positions"))?
+            }
+        })
     }
 
     /// What this fixture's channels come from. Its attributes have the places

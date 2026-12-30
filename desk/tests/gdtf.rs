@@ -669,3 +669,63 @@ fn many_emitter_names_and_narrow_lines() {
         assert!(found.notes.join(" ").contains("too narrow"));
     }
 }
+
+#[test]
+fn cell_positions_follow_the_dmx_order_and_survive_saving() {
+    let own = r#"DMXBreak="Overwrite" Geometry="Lens""#;
+    let channels = [channel("1", own, "ColorAdd_R", "")];
+    let plain = made(&file(&bar(""), &channels)).profile;
+    assert_eq!(plain.cell_position(1), None);
+    assert!(!plain.dumps().contains("cell_um"));
+    let position = |x: f64, y: f64| format!("{{1,0,0,{x}}}{{0,1,0,{y}}}{{0,0,1,0}}{{0,0,0,1}}");
+    let mut strip = bar("");
+    for n in 1..=4 {
+        let label = format!(r#"Name="C{n}""#);
+        strip = strip.replace(
+            &label,
+            &format!(r#"{label} Position="{}""#, position(n as f64 / 10., 0.)),
+        );
+    }
+    let profile = made(&file(&strip, &channels)).profile;
+    assert_eq!(names(&plain), names(&profile));
+    assert_eq!(profile.cell_position(2), Some([0.2, 0., 0.]));
+    assert_eq!(Profile::loads(&profile.dumps()).unwrap(), profile);
+    let matrix = strip
+        .replace(&position(0.3, 0.), &position(0.1, 0.2))
+        .replace(
+            r#"<Axis Name="A">"#,
+            r#"<Axis Name="A" Position="{0,-1,0,1}{1,0,0,2}{0,0,1,3}{0,0,0,1}">"#,
+        )
+        .replace(
+            r#"<Beam Name="Lens"/>"#,
+            &format!(r#"<Beam Name="Lens" Position="{}"/>"#, position(0.01, 0.)),
+        );
+    let grid = made(&file(&matrix, &channels)).profile;
+    assert_eq!(grid.cell_position(1), Some([1., 2.11, 3.]));
+    assert_eq!(grid.cell_position(3), Some([0.8, 2.11, 3.]));
+    let target = matrix.replace(
+        r#"<Geometry Name="Cell">"#,
+        &format!(r#"<Geometry Name="Cell" Position="{}">"#, position(5., 0.)),
+    );
+    assert_eq!(made(&file(&target, &channels)).profile, grid);
+    let split = [
+        channel("1", own, "ColorAdd_R", ""),
+        channel("2", r#"DMXBreak="Overwrite" Geometry="Cell""#, "Dimmer", ""),
+    ];
+    assert_eq!(
+        made(&file(&target, &split)).profile.cell_position(1),
+        grid.cell_position(1)
+    );
+    for x in [0., 2.] {
+        let root = bar("").replace(
+            r#"<Geometry Name="Body">"#,
+            &format!(r#"<Geometry Name="Body" Position="{}">"#, position(x, 0.)),
+        );
+        assert_eq!(made(&file(&root, &channels)).profile, plain);
+    }
+    let broken = matrix.replace(&position(0.1, 0.2), "bad");
+    assert_eq!(
+        made(&file(&broken, &channels)).profile.cell_position(3),
+        None
+    );
+}

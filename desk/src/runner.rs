@@ -56,7 +56,7 @@ use crate::colour;
 use crate::colour_import::{self, Imported};
 use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::RigCopy;
-use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
+use crate::editor::{self, Editor, InMacro, Place, Seat, Shows, Target};
 use crate::families::Families;
 use crate::gels::{self, Book};
 use crate::hands::Hand;
@@ -88,14 +88,15 @@ use crate::typical;
 use crate::users;
 use crate::web::OutsideAsk;
 use crate::why;
+use crate::words::Taken;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 15] = [
-    "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats",
-    "spread", "stop", "offset", "size", "follow",
+const EFFECTS: [&str; 16] = [
+    "home", "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed",
+    "beats", "spread", "stop", "offset", "size", "follow",
 ];
 
 /// What a show must be like to be opened with a patch, apart from what
@@ -616,6 +617,14 @@ pub struct Runner {
     /// The revision that the trial began at.
     tried: u64,
     seats: HashMap<String, Seat>,
+    /// `highlight` and `remdim` that are on, of the person at the computer and
+    /// of users on the network. Never kept.
+    lights: BTreeMap<Option<String>, Shows>,
+    /// While the editor holds a selection that is not a person's, as that of
+    /// the calendar or of a program, what the person has selected.
+    real: Option<Vec<String>>,
+    /// What the engine has of them, see [`Runner::lay`].
+    laid: Vec<(String, String, u16)>,
     /// Those that `programmer give` can give to.
     users: Option<users::Users>,
     link: Link,
@@ -811,8 +820,8 @@ impl Watch {
 }
 
 /// Whether a user on the network with this right may give this command.
-fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
-    match apps::needs(line)? {
+fn may_do(name: &str, right: Right, line: &str, taken: &Taken) -> Result<(), String> {
+    match apps::needs_beside(line, taken)? {
         needs if needs <= right => Ok(()),
         needs => Err(format!(
             "this needs the right to {}, and {name} may only {}",
@@ -864,9 +873,9 @@ fn no_light(job: &Waiting) -> String {
 /// Whether an input may have this done for it by a macro or a song: what a
 /// macro can be given, and nothing with files, programs or where the light is
 /// sent.
-fn input_may(line: &str) -> bool {
+fn input_may(line: &str, taken: &Taken) -> bool {
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    actions::is_step(&line) && apps::needs(&line).is_ok()
+    actions::is_step_beside(&line, taken) && apps::needs_beside(&line, taken).is_ok()
 }
 
 /// The most blocks and samples of the sound that are taken in at a time, so
@@ -1073,6 +1082,9 @@ impl Runner {
             unsure: false,
             skipped: Vec::new(),
             unsent: false,
+            lights: BTreeMap::new(),
+            real: None,
+            laid: Vec::new(),
             tried: 0,
             seats: HashMap::new(),
             users: None,
@@ -1213,6 +1225,8 @@ impl Runner {
             ),
             _ => return Err(ODD.into()),
         };
+        // What was taken over has none laid over it.
+        self.lights.clear();
         let tempos = self.tempos(0);
         self.go_over(true, tempos, false)
             .map_err(|e| format!("{text}. But the desk did not get all of the engine: {e}"))?;
@@ -1444,6 +1458,9 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.watch.failures = [0; 2];
         self.sent = Sent::default();
+        // The engine let go of them when the desk was lost.
+        self.lights.clear();
+        self.laid.clear();
         self.told_playing = None;
         self.tell_settings();
         let look = self.look(0).ok();
@@ -1735,10 +1752,13 @@ impl Runner {
         std::mem::swap(&mut self.link, &mut next.link);
         next.id = Some(id.to_string());
         next.sent = Sent::default();
+        // The show that comes has none, so that the engine lets go of these.
+        next.laid = self.laid.clone();
         if let Err(e) = next.tell(now_us, true) {
             std::mem::swap(&mut self.link, &mut next.link);
             // It may have got it all the same.
             self.sent = Sent::default();
+            self.laid.clear();
             return Err(e);
         }
         // The show has come, so there is no way back.
@@ -2054,6 +2074,11 @@ impl Runner {
     }
 
     /// Run one command line. Operator compounds are applied atomically.
+    /// See [`crate::words::Taken`].
+    pub(crate) fn taken(&self) -> Taken {
+        self.editor.taken_names()
+    }
+
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         self.command_words(line, now_us, true)
     }
@@ -2066,7 +2091,7 @@ impl Runner {
                 this.one(line, now_us)
             }
         };
-        let Some(lines) = crate::words::translate(line)? else {
+        let Some(lines) = crate::words::translate_beside(line, &self.taken())? else {
             return single(self, line);
         };
         if let [one] = lines.as_slice() {
@@ -2697,6 +2722,7 @@ impl Runner {
     fn scheduled<T>(&mut self, timeline: Option<&str>, what: impl FnOnce(&mut Runner) -> T) -> T {
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let gesture = self.editor.gesture();
+        let real = self.borrow_from(&here);
         self.editor.set_place(self.editor.nowhere());
         self.editor.set_who(match timeline {
             Some(_) => "a timeline",
@@ -2711,7 +2737,16 @@ impl Runner {
         self.editor.set_gesture(gesture);
         self.editor.set_made(made);
         self.editor.set_place(here);
+        self.real = real;
         done
+    }
+
+    /// The editor is to hold another selection than that of `here` for a while.
+    /// Returns what to set `real` back to.
+    fn borrow_from(&mut self, here: &Place) -> Option<Vec<String>> {
+        let before = self.real.clone();
+        self.real.get_or_insert_with(|| here.selected().to_vec());
+        before
     }
 
     fn set_scheduled(&mut self, now: bool, timeline: Option<String>) {
@@ -2728,7 +2763,7 @@ impl Runner {
             line.split_whitespace().next(),
             Some("song" | "calendar" | "outside" | "timeline")
         ) || actions::is_give(&line)
-            || apps::needs(&line).is_err()
+            || apps::needs_beside(&line, &self.taken()).is_err()
         {
             return Err(format!("{by} cannot do {line}"));
         }
@@ -4532,6 +4567,7 @@ impl Runner {
         }
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let there = place.take().unwrap_or_else(|| self.editor.nowhere());
+        let real = self.borrow_from(&here);
         self.editor.set_place(there);
         self.editor.set_from(&format!("app {name}"));
         let who = Person::Program(name.to_string());
@@ -4542,6 +4578,7 @@ impl Runner {
         };
         *place = Some(self.editor.place());
         self.editor.set_place(here);
+        self.real = real;
         self.editor.set_made(made);
         json!({ "done": done, "error": error })
     }
@@ -4584,7 +4621,12 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
-        self.editor.locks.seen(&Person::User(name.to_string()));
+        let who = Person::User(name.to_string());
+        // One who was away does not get back what was on.
+        if self.editor.locks.away(&who) {
+            self.lights.remove(&Some(name.to_string()));
+        }
+        self.editor.locks.seen(&who);
         self.in_seat(name, from, make, what)
     }
 
@@ -4635,6 +4677,8 @@ impl Runner {
     pub fn forget_user(&mut self, name: &str) {
         let is_it = |other: &str| users::same_name(other, name);
         self.seats.retain(|user, _| !is_it(user));
+        self.lights
+            .retain(|user, _| !user.as_deref().is_some_and(is_it));
         self.editor.locks.forget(&Person::User(name.to_string()));
         let gone = Person::User(name.to_string());
         self.gel_choices.retain(|(who, _)| !who.is(&gone));
@@ -4654,7 +4698,8 @@ impl Runner {
         gesture: Option<u64>,
         lines: &[String],
     ) -> Result<String, String> {
-        let may = |line: &str| may_do(name, right, line);
+        let taken = self.taken();
+        let may = |line: &str| may_do(name, right, line, &taken);
         all_may(lines, &may).map_err(|(_, e)| e)?;
         // Other than those of other users, of the page, programs and macros, so
         // that no undo step holds what two of them did.
@@ -4750,7 +4795,7 @@ impl Runner {
     /// Whether this line can change what can be locked, other than by a macro
     /// or a song.
     fn may_change(&self, line: &str) -> bool {
-        if let Ok(Some(lines)) = crate::words::translate(line) {
+        if let Ok(Some(lines)) = crate::words::translate_beside(line, &self.taken()) {
             if lines.len() > 1 || lines.first().is_some_and(|l| l != line) {
                 return lines.iter().any(|l| self.may_change(l));
             }
@@ -4877,7 +4922,7 @@ impl Runner {
         let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
         let stale = match word {
             // What is sent, with what is set by hand.
-            "select" => self.unsent || set,
+            "select" => !matches!(rest.trim(), "last" | "all of them") && (self.unsent || set),
             "update" | "snapshot" => self.unsent,
             // What is set by hand is known, but not what a cue has taken.
             "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
@@ -4905,7 +4950,9 @@ impl Runner {
         }
         let may = |line: &Line| {
             let line = self.editor.command_of(line);
-            line.is_ok_and(|line| apps::needs(&line).is_ok_and(|needs| needs <= right))
+            line.is_ok_and(|line| {
+                apps::needs_beside(&line, &self.taken()).is_ok_and(|needs| needs <= right)
+            })
         };
         let parts = self.pages.iter().flat_map(|p| &p.parts);
         let mut there: Vec<_> = parts.map(|p| (&p.kind, &p.text, &p.own)).collect();
@@ -5064,11 +5111,11 @@ impl Runner {
             _ => {}
         }
         // A macro can do more than an entry of the calendar.
-        if self.editor.in_calendar() && apps::needs(line).is_err() {
+        if self.editor.in_calendar() && apps::needs_beside(line, &self.taken()).is_err() {
             return Err(format!("{} cannot do this", self.editor.scheduled()));
         }
         // Also in a show file edited by hand.
-        if self.from_input && !input_may(line) {
+        if self.from_input && !input_may(line, &self.taken()) {
             return Err("an input cannot do this".into());
         }
         match self.command_words(line, now_us, false)? {
@@ -5147,6 +5194,10 @@ impl Runner {
         let moved = job.calendar || here != job.place;
         // Where they are the same, what `gel` applied last holds.
         let there = if moved { job.place } else { here.clone() };
+        let real = self.real.clone();
+        if moved {
+            self.borrow_from(&here);
+        }
         self.editor.set_place(there);
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
@@ -5167,6 +5218,7 @@ impl Runner {
         if moved {
             self.editor.set_place(here);
         }
+        self.real = real;
         if let Some(wait) = result? {
             // From when it should have been, so that it keeps the time.
             job.due += wait;
@@ -5334,6 +5386,9 @@ impl Runner {
             };
             let dark = dark(blackout, master);
             return Ok(Reply::Text(dark.unwrap_or("full light".into())));
+        }
+        if matches!(word, "highlight" | "remdim") {
+            return self.set_light(word, rest.trim(), now_us).map(Reply::Text);
         }
         if word == "freeze" {
             self.link.act(freeze(rest.trim())?, now_us)?;
@@ -5773,13 +5828,13 @@ impl Runner {
             if command.split_whitespace().next() == Some("song") {
                 return Err(format!("{called}: what a song does cannot start with song"));
             }
-            apps::needs(command).map_err(|_| {
+            apps::needs_beside(command, &self.taken()).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
             if actions::is_give(command) {
                 return Err(format!("{called}: a song cannot give a programmer"));
             }
-            if self.from_input && !input_may(command) {
+            if self.from_input && !input_may(command, &self.taken()) {
                 return Err(format!("{called}: an input cannot do this"));
             }
         }
@@ -6032,11 +6087,20 @@ impl Runner {
     /// `select floor`, which goes by what is sent: effects and offsets move a
     /// beam too, and a paused programmer does not.
     fn select_floor(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
-        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+        match rest.trim() {
+            "last" => return self.editor.select_last(),
+            "all of them" => return self.editor.select_walked(),
+            _ => {}
+        }
+        // What highlight and remdim show is not what is on.
+        let Answer::Values { output, .. } = self.link.ask(Ask::Under, now_us)? else {
             return Err(ODD.into());
         };
-        self.editor
-            .select_floor(rest, |unit, name| output.get(unit, name))
+        let now = |unit: &str, name: &str| output.get(unit, name);
+        if rest.trim() == "active" {
+            return Ok(self.editor.select_active(now));
+        }
+        self.editor.select_floor(rest, now)
     }
 
     /// Only the person at the computer brings in files.
@@ -6279,7 +6343,15 @@ impl Runner {
         }
         match words.as_slice() {
             ["set", id, attribute, value] => self.editor.delegate_set(id, attribute, value),
-            ["gel", id, text @ ..] if !text.is_empty() => self.editor.delegate_gel(id, &text.join(" ")),
+            ["gel", id, text @ ..] if !text.is_empty() => {
+                self.editor.delegate_gel(id, &text.join(" "), None)
+            }
+            ["blend", id, percent, text @ ..] if !text.is_empty() => {
+                let percent = percent.parse::<u8>().ok().filter(|p| *p <= 100);
+                let percent = percent.ok_or("the fader goes from 0 to 100")?;
+                let blend = Some(f64::from(percent) / 100.0);
+                self.editor.delegate_gel(id, &text.join(" "), blend)
+            }
             ["effect", id, word, ..] if EFFECTS.contains(word) => {
                 // The words after the id, as they were written.
                 let line = rest.split_once(*id).map_or("", |(_, line)| line.trim_start());
@@ -6291,7 +6363,7 @@ impl Runner {
             }
             ["time", id, words @ ..] => self.editor.delegate_time(id, words),
             ["done", id] => self.editor.delegate_finish(id, true),
-            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Blend ID PERCENT BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
         }
     }
 
@@ -6617,9 +6689,84 @@ impl Runner {
         Ok(all)
     }
 
+    /// `highlight [on|off]` and `remdim [on|off]` of who works now.
+    fn set_light(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
+        // It goes by a person's selection. An input or key is the person at
+        // this computer.
+        let made = self.editor.made();
+        let program = ["app ", "plugin "]
+            .iter()
+            .any(|p| !made.user && made.from.starts_with(p));
+        if self.editor.in_calendar() {
+            return Err(format!("{} cannot {word}", self.editor.scheduled()));
+        }
+        if program {
+            return Err(format!("a program cannot {word}"));
+        }
+        let mut light = self.lights.get(&self.user).cloned().unwrap_or_default();
+        let now = match word {
+            "highlight" => &mut light.high,
+            _ => &mut light.rem,
+        };
+        let on = match rest {
+            "" => !*now,
+            "on" => true,
+            "off" => false,
+            _ => return Err(actions::wrong_use(word)),
+        };
+        *now = on;
+        let said = format!("{word} is {}", if on { "on" } else { "off" });
+        // A trial changes nothing.
+        if self.dry {
+            return Ok(said);
+        }
+        match light.high || light.rem {
+            true => drop(self.lights.insert(self.user.clone(), light)),
+            false => drop(self.lights.remove(&self.user)),
+        }
+        self.lay(now_us)?;
+        Ok(said)
+    }
+
+    /// Take away the `highlight` and `remdim` of users who have gone away. The
+    /// person at this computer keeps theirs until they turn it off.
+    pub fn watch_highlight(&mut self, now_us: i64) -> Result<(), String> {
+        self.lay(now_us)
+    }
+
+    /// Give the engine what `highlight` and `remdim` lay over the output, if it
+    /// has changed.
+    fn lay(&mut self, now_us: i64) -> Result<(), String> {
+        let locks = &self.editor.locks;
+        let here = |who: &Option<String>| {
+            let user = who.as_ref();
+            user.is_none_or(|name| !locks.away(&Person::User(name.clone())))
+        };
+        self.lights.retain(|who, _| here(who));
+        if let Some(light) = self.lights.get_mut(&self.user) {
+            let chosen = self.real.as_deref();
+            light.chosen = chosen.unwrap_or(self.editor.selection()).to_vec();
+        }
+        let all = self.lights.iter().map(|(who, light)| {
+            let users = self.users.as_ref();
+            let limits = who.as_ref().and_then(|name| users?.limits(name));
+            (limits, light)
+        });
+        let over = self.editor.laid(&all.collect::<Vec<_>>());
+        if over != self.laid {
+            self.link.act(Do::Over(over.clone()), now_us)?;
+            self.laid = over;
+        }
+        Ok(())
+    }
+
     /// Tell the engine what has changed in the show and the programmer.
     /// `fresh` if the engine has had another one.
     fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
+        if !self.dry {
+            // What is selected is not part of the revision.
+            self.lay(now_us)?;
+        }
         if self.dry {
             let lists = &self.editor.show().lists;
             self.unsent |= self.editor.stored().is_some() || *lists != self.sent.lists;
@@ -7440,12 +7587,21 @@ impl Runner {
                     .is_some_and(|o| users::same_name(o, &users::programmer_name(u)))
             });
             let attrs: BTreeSet<_> = r.keys.iter().map(|(_, a)| cells::plain(a).0).collect();
-            json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
+            let may_edit = status == "pending" && recipient;
+            let mut entry = json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
                 "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
-                "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
+                "attributes":attrs, "edited":r.edited, "may_edit":may_edit,
                 "time":self.editor.delegate_times(r), "report":r.report,
                 "may_done":status=="pending" && if r.time.is_some() { owner } else { recipient },
-                "may_cancel":status=="pending" && (recipient || owner)})
+                "may_cancel":status=="pending" && (recipient || owner)});
+            // The tools are only for the one who may work on the assignment.
+            if may_edit {
+                let (tools, values, cues) = self.delegate_tools(r);
+                entry["tools"] = json!(tools);
+                entry["values"] = values;
+                entry["cues"] = json!(cues);
+            }
+            entry
         };
         let requests = self.editor.delegations();
         requests
@@ -7460,6 +7616,37 @@ impl Runner {
                     .map(|(r, status)| view(r, status)),
             )
             .collect()
+    }
+
+    /// What the page needs for the tools of a pending assignment: which there
+    /// are, the value of each attribute as it is previewed, or else as it is in
+    /// the programmer it came from, or null where they differ or there is none,
+    /// and the numbers of the cues that times can be proposed for.
+    fn delegate_tools(&self, r: &crate::delegation::Request) -> (Vec<&str>, Value, Vec<String>) {
+        let family = r.family.word();
+        let mut tools = vec![family, "effects", "times"];
+        if r.family == crate::palettes::Family::Color {
+            tools.insert(0, "gel");
+        }
+        let hand = self.editor.hands().0.get(&r.hand);
+        let mut values: BTreeMap<String, Option<u16>> = BTreeMap::new();
+        for key in &r.keys {
+            let held = hand.and_then(|h| h.values.get(key));
+            let value = r.draft.get(key).or(held).map(|e| e.value);
+            let attribute = cells::plain(&key.1).0.to_string();
+            let all = values.entry(attribute).or_insert(value);
+            if *all != value {
+                *all = None;
+            }
+        }
+        let list = self.editor.show().lists.get(&r.list);
+        let cues = list.map_or_else(Vec::new, |l| {
+            let order = l.cues.order().into_iter();
+            order
+                .filter_map(|id| l.cues.number(&id).ok().map(str::to_string))
+                .collect()
+        });
+        (tools, json!(values), cues)
     }
 
     /// Paged, read-only view of the programmer mix, independent of the viewer's seat.
@@ -7580,6 +7767,9 @@ impl Runner {
                     "selected": selected.contains(&*cells::id(id, Some(c))),
                     "programmer": held.is_some_and(|h| h.iter().any(mine)),
                     "levels": levels(Some(c)),
+                    "centre": self.editor.show().place(id).and_then(|at| {
+                        self.editor.profile(id)?.cell_position(c).map(|p|cell_world(at,p))
+                    }),
                 })
             };
             let mut out = json!({
@@ -7997,6 +8187,9 @@ impl Runner {
             },
             "blackout": look.blackout,
             "freeze": look.freeze,
+            // Those of who asks.
+            "highlight": self.lights.get(&self.user).is_some_and(|l| l.high),
+            "remdim": self.lights.get(&self.user).is_some_and(|l| l.rem),
             // Values set by hand that cues have taken.
             "passed": look.passed.len(),
             "tempo": f64::from(look.tempo) / SPEED_UNIT,
@@ -8451,6 +8644,16 @@ fn dark(blackout: bool, level: u16) -> Option<String> {
         (_, u16::MAX) => None,
         _ => Some(format!("master at {}%", master(level))),
     }
+}
+
+/// Rotate a cell in fixture space, then translate it, as in MVR export.
+pub fn cell_world(at: show::Place, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let (s, c) = at.rx.to_radians().sin_cos();
+    let (y, z) = (c * y - s * z, s * y + c * z);
+    let (s, c) = at.ry.to_radians().sin_cos();
+    let (x, z) = (c * x + s * z, c * z - s * x);
+    let (s, c) = at.rz.to_radians().sin_cos();
+    [at.x + c * x - s * y, at.y + s * x + c * y, at.z + z]
 }
 
 /// The show that was opened, its revision and a list.

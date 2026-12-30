@@ -5,10 +5,13 @@ session logic are pure and can be tested without an engine. The plugin may not
 output until armed with the token for the current process/configuration/rig.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import binascii
+import hashlib
 import json
+from pathlib import Path
+import sys
 import math
 import os
 import re
@@ -17,9 +20,14 @@ import socket
 import time
 
 if __package__:
-    from . import psn, gpu, media_ingest, distributed
+    from . import psn, gpu, media_ingest, distributed, video, shared_video, ndi
 else:
-    import psn, gpu, media_ingest, distributed
+    import psn, gpu, media_ingest, distributed, video, shared_video, ndi
+
+if __package__:
+    from . import osc_tracking, natnet, nodes
+else:
+    import osc_tracking, natnet, nodes
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -115,6 +123,9 @@ class Layer:
     blend: str
     mask: tuple | None
     raster: tuple | None
+    source: str = ""
+    slot: int = -1
+    transform: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -127,12 +138,17 @@ class Plan:
     tracking_offset: tuple = (0., 0., 0.)
     renderer: str = "cpu"
     stream_input: str = "browser"
+    loss: str = "all"
 
     @property
     def desk_ids(self):
         external = {unit for unit, _ in self.external}
         return tuple(unit for unit in self.follow_ids if unit not in external)
 
+    zones: tuple = ()
+    on_loss: str = "release"
+    fade_seconds: float = 1.
+    room: tuple = ((0.,0.,0.),1.)
 
 
 def channels_for(attributes, inverted, cell):
@@ -218,7 +234,13 @@ def calibrated_channels(matrix, attributes, inverted, cell, required):
 def targets(items, rig, limit=MAX_PIXELS):
     result = []
     for item in array(items, 1, limit):
-        obj(item, ("id", "first", "count"), ("id",))
+        obj(item, ("id", "first", "count", "length", "per_metre"), ("id",))
+        if "length" in item or "per_metre" in item:
+            if "count" in item:
+                raise ValueError("Choose count or strip density")
+            length = num(item.get("length"), .001, WORLD_LIMIT)
+            density = num(item.get("per_metre"), .001, 100000)
+            item = dict(item, first=item.get("first",1), count=math.floor(length*density+.5))
         unit = item["id"]
         if not isinstance(unit, str) or unit not in rig:
             raise ValueError("a mapped fixture ID is not in this rig")
@@ -309,11 +331,37 @@ def parse_places(raw, ids):
     return result
 
 
+def node_layers(raw_layers):
+    parsed = []
+    for layer in array(raw_layers,1,MAX_LAYERS):
+        if isinstance(layer,dict) and layer.get("kind")=="shader":
+            obj(layer,("kind","expression","values","opacity","blend","mask"),("kind","expression"))
+            text = gpu.shader.expression(layer["expression"])
+            solid = {k:v for k,v in layer.items() if k not in ("expression","values")}
+            solid.update(kind="solid",a=list(vector(layer.get("values",[0,0,0,0]),4)))
+            parsed.append((solid,text))
+        elif isinstance(layer,dict) and layer.get("kind")=="nodes":
+            obj(layer,("kind","nodes","opacity","blend","mask"),("kind","nodes"))
+            graph = nodes.Graph(layer["nodes"],parse_raster)
+            solid = {k:v for k,v in layer.items() if k!="nodes"}
+            solid.update(kind="solid",a=[0,0,0,0])
+            parsed.append((solid,graph))
+        else:
+            parsed.append((layer,None))
+    layers = parse_layers([v for v,_ in parsed])
+    return tuple(replace(layer,kind="shader" if isinstance(graph,str) else "nodes",raster=graph) if graph else layer
+                 for layer,(_,graph) in zip(layers,parsed))
+
+
 def parse_layers(raw_layers):
+    names = []
     layers = []
+    if any(isinstance(v,dict) and v.get("kind") in ("nodes","shader")
+           for v in array(raw_layers,1,MAX_LAYERS)):
+        return node_layers(raw_layers)
     for layer in array(raw_layers, 1, MAX_LAYERS):
         obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
-                    "opacity", "blend", "mask", "raster"), ("kind",))
+                    "opacity", "blend", "mask", "raster", "source", "picture"), ("kind",))
         kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster", "stream"))
         raster = None
         if kind == "raster":
@@ -335,15 +383,151 @@ def parse_layers(raw_layers):
             travel = vector(area.get("travel", [0, 0, 0]), 3, -1, 1)
             period = num(area.get("period", 1), .1, 3600)
             mask = (lo, hi, travel, period)
+        name = layer.get("source", "")
+        if "source" in layer:
+            if kind != "stream" or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", name):
+                raise ValueError("Choose a short stream source name")
+            if name not in names:
+                names.append(name)
+            if len(names) > 4:
+                raise ValueError("At most four named sources")
+        transform = ()
+        if "picture" in layer:
+            if kind not in ("stream", "raster"):
+                raise ValueError("Picture transform needs a picture")
+            spec = obj(layer["picture"], ("crop", "zoom", "turn", "move"), ())
+            x, y, w, h = vector(spec.get("crop", [0,0,1,1]), 4)
+            if not w or not h or x+w > 1 or y+h > 1:
+                raise ValueError("Crop outside picture")
+            angle = math.radians(num(spec.get("turn", 0), -360, 360))
+            transform = (x,y,w,h, math.cos(angle),math.sin(angle),
+                         vector(spec.get("zoom", [1,1]), 2, .001, 100),
+                         vector(spec.get("move", [0,0]), 2, -10, 10))
         layers.append(Layer(kind, a, b, axis, scale, speed, width,
                             num(layer.get("opacity", 1), 0, 1),
-                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
+                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster,
+                            name, names.index(name) if name else -1, transform))
     return tuple(layers)
 
 
-def make_plan(mapping, raw_rig):
-    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input"), ("strips", "layers"))
+def anchor(name, ids):
+    if not isinstance(name,str) or not name or len(name.encode()) > 64:
+        raise ValueError("Invalid tracking target")
+    ids.add(name)
+    if len(ids) > MAX_FOLLOW:
+        raise ValueError("Too many targets")
+    return name
+
+
+def zone_weight(zone, point, places):
+    if not zone:
+        return 1.
+    target, shape, size, edge = zone
+    center = (places or {}).get(target)
+    if center is None:
+        return 0.
+    delta = [abs(a-b) for a,b in zip(point,center)]
+    distance = (size[0]-math.hypot(*delta) if shape=="ball"
+                else min(r-d for r,d in zip(size,delta)))
+    return clamp(distance/edge) if edge else float(distance>=0)
+
+
+MAX_MAPPING_FILE = 512 * 1024
+
+
+def media_file(digest):
+    # The folder comes only from the operator, never from an untrusted show.
+    folder = Path(os.environ.get("LUMORA_PIXEL_MEDIA", ""))
+    if not folder.is_absolute() or not folder.is_dir():
+        raise ValueError("Set LUMORA_PIXEL_MEDIA to the absolute show media folder")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Invalid pixel mapping reference")
+    path = folder / f"pixelmap-{digest}.json"
+    if path.is_symlink():
+        raise ValueError("Pixel mapping cannot be a symbolic link")
+    return path
+
+
+def read_mapping(path):
+    if not path.is_file():
+        raise ValueError("Missing mapping in the show media folder")
+    with path.open("rb") as source:
+        data = source.read(MAX_MAPPING_FILE + 1)
+    if len(data) > MAX_MAPPING_FILE:
+        raise ValueError("Pixel mapping exceeds 512 KiB")
+    return data
+
+
+def decode_mapping(data):
+    mapping = json.loads(data.decode("utf8"))
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform",
+                  "renderer", "stream_input", "loss"), ("strips", "layers"))
+    json.dumps(mapping, allow_nan=False).encode("utf8")
+    return mapping
+
+
+def store_mapping(source):
+    data = read_mapping(source)
+    decode_mapping(data)
+    digest = hashlib.sha256(data).hexdigest()
+    destination = media_file(digest)
+    try:
+        with destination.open("xb") as target:
+            target.write(data)
+    except FileExistsError:
+        if read_mapping(destination) != data:
+            raise ValueError("Existing mapping is damaged")
+    return {"pixel_file": digest}
+
+
+def resolve_mapping(settings):
+    ref = settings.get("mapping")
+    if not isinstance(ref, dict) or set(ref) != {"pixel_file"}:
+        return settings
+    try:
+        digest = ref["pixel_file"]
+        data = read_mapping(media_file(digest))
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Pixel mapping file changed")
+        return dict(settings, mapping=decode_mapping(data), _file_source=digest)
+    except (OSError, ValueError, RecursionError):
+        return dict(settings, mapping=None, _file_source="missing")
+
+
+def make_plan(mapping, raw_rig, *, external=False):
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input", "loss"), ("strips", "layers"))
     renderer = choice(mapping.get("renderer", "cpu"), ("cpu", "gpu", "distributed"))
+    return motion_plan(mapping, raw_rig, renderer, external)
+
+
+def motion_plan(mapping, raw_rig, renderer, external):
+    layers = array(mapping.get("layers"),1,MAX_LAYERS)
+    follow_ids = set()
+    motion = mapping.get("tracking_transform",{})
+    if not isinstance(motion,dict):
+        raise ValueError("Invalid tracking transform")
+    space = obj(motion.get("room",{}),("origin","span"))
+    room = (vector(space.get("origin",[0,0,0]),3,-WORLD_LIMIT,WORLD_LIMIT),
+            num(space.get("span",1),.001,WORLD_LIMIT))
+    zones = [None]*len(layers)
+    for spec in array(motion.get("zones",[]),0,len(layers)):
+        obj(spec,("layer","target","shape","size","edge"),("layer","target","shape","size"))
+        index = integer(spec["layer"],1,len(layers))-1
+        if zones[index]:
+            raise ValueError("One zone per layer")
+        shape = choice(spec["shape"],("ball","box"))
+        size = vector(spec["size"],1 if shape=="ball" else 3,.000001,WORLD_LIMIT)
+        zones[index] = (anchor(spec["target"],follow_ids),shape,size,
+                        num(spec.get("edge",0),0,WORLD_LIMIT))
+    if any(zones) and mapping.get("renderer","cpu")!="cpu":
+        raise ValueError("Select CPU for moving zones")
+    loss = choice(motion.get("on_loss","release"),("hold","fade","release"))
+    fade = num(motion.get("fade_seconds",1),.01,3600)
+    plan = base_plan(mapping, raw_rig, follow_ids, renderer, external)
+    return replace(plan,zones=tuple(zones),on_loss=loss,fade_seconds=fade,room=room)
+
+
+def base_plan(mapping, raw_rig, follow_ids, renderer, external):
     pixel_limit = MAX_DISTRIBUTED_PIXELS if renderer == "distributed" else MAX_PIXELS
     key_limit = MAX_DISTRIBUTED_KEYS if renderer == "distributed" else MAX_KEYS
     rig = {u["id"]: u for u in raw_rig}
@@ -358,12 +542,19 @@ def make_plan(mapping, raw_rig):
         kinds[name] = (num(config.get("gamma", 1), .1, 5),
                        num(config.get("max_sum", 4), 0, 4),
                        parse_spectra(config["spectra"]) if "spectra" in config else None)
-    pixels, used, follow_ids = [], set(), set()
+    pixels, used = [], set()
     for strip in array(mapping["strips"], 1, MAX_STRIPS):
         obj(strip, ("targets", "origin", "end", "columns", "serpentine",
-                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow"), ("targets",))
+                    "reverse", "rotate", "mirror_x", "mirror_y", "points", "follow", "centres", "scenery"), ("targets",))
         ordered = targets(strip["targets"], rig, pixel_limit)
         explicit, follow = None, None
+        if "scenery" in strip:
+            if set(strip) != {"targets","scenery"}:
+                raise ValueError("Scenery uses local offsets")
+            move = obj(strip["scenery"],("target","heading","offsets"),("target","heading","offsets"))
+            follow = (anchor(move["target"],follow_ids),anchor(move["heading"],follow_ids),"scenery")
+            explicit = tuple(vector(v,3,-WORLD_LIMIT,WORLD_LIMIT)
+                             for v in array(move["offsets"],len(ordered),len(ordered)))
         if "follow" in strip:
             if set(strip) != {"targets", "follow"} or any(cell is not None for _, cell in ordered):
                 raise ValueError("follow uses whole fixtures and fixed world bounds only")
@@ -373,6 +564,15 @@ def make_plan(mapping, raw_rig):
             follow_ids.update(unit for unit, _ in ordered)
             if len(follow_ids) > MAX_FOLLOW or any(len(json.dumps(unit, ensure_ascii=False).encode()) > 66 for unit in follow_ids):
                 raise ValueError("follow supports at most 24 placed fixtures with bounded IDs")
+        if "centres" in strip:
+            if set(strip) != {"targets","centres"} or any(cell is None for _,cell in ordered):
+                raise ValueError("Real positions require numbered cells only")
+            world = [vector(v,3,-WORLD_LIMIT,WORLD_LIMIT)
+                     for v in array(strip["centres"],len(ordered),len(ordered))]
+            bounds = [(min(axis),max(axis)) for axis in zip(*world)]
+            span = max(.001,max(b-a for a,b in bounds))
+            explicit = tuple(tuple(clamp(.5+(x-(a+b)/2)/span) for x,(a,b) in zip(v,bounds))
+                             for v in world)
         if "points" in strip:
             if set(strip) - {"targets", "points"}:
                 raise ValueError("explicit points cannot be combined with grid transforms")
@@ -403,7 +603,7 @@ def make_plan(mapping, raw_rig):
             x, y = {0: (x, y), 90: (1 - y, x), 180: (1 - x, 1 - y),
                     270: (y, 1 - x)}[rotate]
             xyz = explicit[index] if explicit is not None else tuple(a + (b - a) * t for a, b, t in zip(origin, end, (x, y, z)))
-            if follow is not None:
+            if follow is not None and len(follow)==2:
                 xyz = (.5, .5, .5)
             info = rig[unit]
             attributes = frozenset(info["attributes"])
@@ -417,11 +617,15 @@ def make_plan(mapping, raw_rig):
             if len(pixels) > pixel_limit:
                 raise ValueError(f"at most {pixel_limit} pixels")
     layers = parse_layers(mapping["layers"])
+    if renderer!="gpu" and any(l.kind=="shader" for l in layers):
+        raise ValueError("Shader layers require GPU rendering")
+    if renderer=="gpu" and any(l.kind=="nodes" for l in layers):
+        raise ValueError("Node layers require CPU or CPU workers")
     if follow_ids or any(layer.kind == "stream" for layer in layers) or renderer == "distributed":
         limit = FOLLOW_MAPPING_BYTES if follow_ids else STREAM_MAPPING_BYTES if any(layer.kind == "stream" for layer in layers) else 7600
         if renderer == "distributed":
             limit = max(1000, limit-DISTRIBUTED_SETTINGS_RESERVE)
-        if len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > limit:
+        if not external and len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > limit:
             raise ValueError(f"live/distributed mapping must fit within {limit} bytes")
     # Explicit bound also for a single transaction with both values and gone.
     if sum(c is not None for p in pixels for c in p.channels) > key_limit:
@@ -433,16 +637,21 @@ def make_plan(mapping, raw_rig):
         raise ValueError("tracking markers must be 1–48 safe ID characters")
     if len(set(bindings.values())) != len(bindings):
         raise ValueError("each external tracking marker must be unique")
-    transform = obj(mapping.get("tracking_transform", {}), ("axes", "offset"))
+    transform = obj(mapping.get("tracking_transform", {}), ("axes", "offset", "zones", "room", "on_loss", "fade_seconds"))
     axes = tuple(integer(axis, -3, 3) for axis in array(transform.get("axes", [1,2,3]), 3, 3))
     if {abs(axis) for axis in axes} != {1,2,3}:
         raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
     offset = vector(transform.get("offset", [0,0,0]), 3, -WORLD_LIMIT, WORLD_LIMIT)
-    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp"))
+    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp", "file", "multiple"))
     if stream_input == "tcp" and not any(layer.kind == "stream" for layer in layers):
         raise ValueError("Native TCP input requires a stream layer")
+    streams = [l for l in layers if l.kind == "stream"]
+    if stream_input == "multiple" and (not streams or any(not l.source for l in streams)):
+        raise ValueError("Give each stream layer a source name")
+    if stream_input != "multiple" and any(l.source for l in streams):
+        raise ValueError("Select multiple sources for named layers")
     return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())),
-                axes, offset, renderer, stream_input)
+                axes, offset, renderer, stream_input, choice(mapping.get("loss","all"), ("all","layer")))
 
 
 def raster_index(xyz, w, h):
@@ -453,18 +662,53 @@ def raster_index(xyz, w, h):
     return row * w + col
 
 
+def atlas(frames):
+    """A four-texel directory followed by packed RGBA planes, within worker limits."""
+    raw = bytearray(16)
+    for slot, frame in enumerate(frames):
+        if frame is None:
+            continue
+        w, h, data = frame
+        if slot >= 4 or not (1 <= w <= 127 and 1 <= h <= 127) or len(data) != w*h*4:
+            raise ValueError("Invalid source plane")
+        raw[4*slot:4*slot+4] = bytes((w,h)) + (len(raw)//4).to_bytes(2,"little")
+        raw.extend(data)
+    raw.extend(bytes(-len(raw) % 1024))
+    return 256, len(raw)//1024, bytes(raw)
+
+
+def texel(layer, xyz, raster):
+    if raster is None:
+        return 0xffffffff
+    w, h, raw = raster
+    start = 0
+    if layer.slot >= 0:
+        i = layer.slot*4
+        if len(raw) < 16:
+            return 0xffffffff
+        w, h = raw[i:i+2]
+        start = int.from_bytes(raw[i+2:i+4],"little")
+        if not w or not h or start < 4 or (start+w*h)*4 > len(raw):
+            return 0xffffffff
+    if layer.transform:
+        x,y,cw,ch,c,s,(zx,zy),(dx,dy) = layer.transform
+        a,b = xyz[0]-.5-dx, xyz[1]-.5-dy
+        u,v = (a*c+b*s)/zx+.5, (b*c-a*s)/zy+.5
+        if not (0 <= u <= 1 and 0 <= v <= 1):
+            return 0xffffffff
+        col = min(math.ceil((x+cw)*w)-1, math.floor((x+u*cw)*w))
+        row = min(math.ceil((y+ch)*h)-1, math.floor((y+(1-v)*ch)*h))
+        return start + row*w + col
+    return start + raster_index(xyz,w,h)
+
+
 def media_rows(layers, positions, linear, source):
-    shapes = [(source if layer.kind == "stream" else layer.raster)
-              for layer in layers if layer.kind in ("raster", "stream")]
-    if not shapes:
+    pictures = [(l, source if l.kind == "stream" else l.raster)
+                for l in layers if l.kind in ("raster", "stream")]
+    if not pictures:
         return None
-    shapes = [raster[:2] if raster is not None else None for raster in shapes]
-    unique = set(shapes) - {None}
-    result = []
-    for flag, (xyz, inside) in zip(linear, positions):
-        indexes = {shape: raster_index(xyz, *shape) for shape in unique} if inside else {}
-        result.append((flag, tuple(indexes.get(shape, 0xffffffff) for shape in shapes)))
-    return result
+    return [(flag, tuple(texel(l,xyz,r) if inside else 0xffffffff for l,r in pictures))
+            for flag,(xyz,inside) in zip(linear,positions)]
 
 
 def gpu_media_rows(plan, positions, source):
@@ -477,12 +721,17 @@ def sample(layer, xyz, seconds, source=None, linear=False):
         if raster is None:
             return (0., 0., 0., 0.), 0.
         w, h, raw = raster
-        at = raster_index(xyz, w, h) * 4
+        index = texel(layer, xyz, raster)
+        if index == 0xffffffff:
+            return (0., 0., 0., 0.), 0.
+        at = index * 4
         r, g, b, alpha = raw[at:at + 4]
         rgb = tuple(v / 255 for v in (r, g, b))
         if linear:
             rgb = tuple(v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb)
         return (*rgb, 0.), alpha / 255
+    if layer.kind=="nodes":
+        return layer.raster.evaluate(xyz,seconds,linear),1.
     if layer.kind == "solid":
         return layer.a, 1.
     mix = sample_mix(layer, xyz, seconds)
@@ -507,9 +756,20 @@ def visible(layer, xyz, seconds):
     return all(a <= x - d * move <= b for x, a, b, d in zip(xyz, lo, hi, travel))
 
 
-def position(pixel, places):
+def position(pixel, places, room=((0.,0.,0.),1.)):
     if pixel.follow is None:
         return pixel.xyz, True
+    if len(pixel.follow)==3:
+        origin, heading, _ = pixel.follow
+        start, end = ((places or {}).get(name) for name in (origin,heading))
+        if not start or not end or start[:2]==end[:2]:
+            return (0.,0.,0.),False
+        angle = math.atan2(end[1]-start[1],end[0]-start[0])
+        x,y,z = pixel.xyz
+        c,s = math.cos(angle),math.sin(angle)
+        point = (start[0]+x*c-y*s,start[1]+x*s+y*c,start[2]+z)
+        point = tuple((v-o)/room[1] for v,o in zip(point,room[0]))
+        return tuple(map(clamp,point)),all(-1e-9<=v<=1+1e-9 for v in point)
     center, span = pixel.follow
     point = (places or {}).get(pixel.unit)
     if point is None:
@@ -534,12 +794,15 @@ def procedural_rows(layers, positions, seconds):
     return rows
 
 
-def compose_cpu(layers, linear, xyz, inside, seconds, source):
+def compose_cpu(layers, linear, xyz, inside, seconds, source, zones=(), places=None, room=None):
     result = (0., 0., 0., 0.)
-    for layer in layers if inside else ():
+    for i,layer in enumerate(layers if inside else ()):
         if not visible(layer, xyz, seconds):
             continue
         src, alpha = sample(layer, xyz, seconds, source, linear)
+        if zones:
+            world = tuple(o+x*room[1] for o,x in zip(room[0],xyz))
+            alpha *= zone_weight(zones[i],world,places)
         blend = {
             "over": lambda d, s: s, "add": lambda d, s: clamp(d + s),
             "multiply": lambda d, s: d * s, "max": max,
@@ -605,9 +868,17 @@ def render(plan, seconds, source=None, places=None, compositor=None, coordinator
     """A 16-bit fixture-attribute frame and a bounded preview, for one explicit time."""
     seconds = num(seconds, -1e12, 1e12)
     values, preview = {}, []
-    positions = [position(pixel, places) for pixel in plan.pixels]
+    origin,span = plan.room
+    def locate(pixel):
+        if pixel.follow and len(pixel.follow)==3:
+            return position(pixel, places, plan.room)
+        return position(pixel,places)
+    positions = [locate(pixel) for pixel in plan.pixels]
     linear = [pixel.spectra is not None for pixel in plan.pixels]
-    if coordinator is not None:
+    if any(plan.zones):
+        composed = [compose_cpu(plan.layers,flag,xyz,inside,seconds,source,plan.zones,places,plan.room)
+                    for flag,(xyz,inside) in zip(linear,positions)]
+    elif coordinator is not None:
         composed = distributed.valid_colours(coordinator.compose(positions,linear,seconds,source),len(positions))
     else:
         if compositor is not None and any(pixel.gamma < 1 for pixel in plan.pixels):
@@ -796,7 +1067,10 @@ class TrackingReceiver:
         if address == self.address:
             return
         self.close()
-        self.psn = psn.PSNReceiver(spec, token, ids)
+        factory = osc_tracking.Receiver if isinstance(spec,osc_tracking.Config) else psn.PSNReceiver
+        if isinstance(spec,natnet.Config):
+            factory = natnet.Receiver
+        self.psn = factory(spec, token, ids)
         self.address = address
 
     def poll(self):
@@ -840,6 +1114,10 @@ def tracking_port(raw, token):
 def tracking_request(raw, token):
     if not isinstance(raw, dict) or raw.get("token") != token:
         return None
+    if raw.get("protocol") == "natnet":
+        return natnet.request(raw)
+    if raw.get("protocol") == "osc":
+        return osc_tracking.request(raw)
     if raw.get("protocol") == "psn":
         return psn.request(raw)
     port = tracking_port(raw, token)
@@ -861,15 +1139,27 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.shared = None
+        self.shared_id = None
+        self.ndi = self.ndi_id = None
+        self.cameras = None
+        self.scan_id = None
+        self.movies = {}
+        self.failed_movies = {}
+        self.movie = None
+        self.movie_id = None
         self.media_receiver = media_receiver
         self.media_port = None
         self.media_error = None
         self.geometry = FrameLease(token, "places", lambda raw: parse_places(raw, self.plan.desk_ids))
         self.tracking = FrameLease(token, "places", self.tracked_places)
         self.receiver = receiver
+        self.lost = None
         self.tracking_port = None
         self.tracking_request = None
         self.tracking_error = None
+        self.shader_token = None
+        self.shader_allowed = False
         self.gpu_factory = gpu_factory
         self.gpu_worker = None
         self.use_gpu = False
@@ -885,8 +1175,7 @@ class Session:
 
     def close(self):
         self.stop_distribution()
-        if self.media_receiver is not None:
-            self.media_receiver.close()
+        self.stop_media()
         if self.gpu_worker is not None:
             self.gpu_worker.close()
 
@@ -896,8 +1185,11 @@ class Session:
         self.renderer_reason = None
         if self.plan.renderer != "gpu":
             return
+        if self.shader_token and not self.shader_allowed:
+            self.renderer_reason = "Shader blocked until explicitly allowed"
+            return
         if any(pixel.gamma < 1 for pixel in self.plan.pixels):
-            self.renderer_reason = "GPU requires gamma >= 1; CPU selected"
+            self.renderer_reason = "Shader requires gamma >= 1" if self.shader_token else "GPU requires gamma >= 1; CPU selected"
             return
         if self.held:
             # Do not initialize a device while a previous mapping owns output.
@@ -906,11 +1198,22 @@ class Session:
             return
         try:
             if self.gpu_worker is None:
-                self.gpu_worker = self.gpu_factory()
+                self.gpu_worker = gpu.shader.Worker() if self.shader_token else self.gpu_factory()
             self.gpu_worker.configure(self.plan.layers, len(self.plan.pixels))
             self.use_gpu = True
         except Exception:
-            self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
+            if self.shader_token:
+                self.block_shader()
+            else:
+                self.renderer_reason = "GPU unavailable; CPU selected (reapply to retry or restart plugin)"
+
+    def block_shader(self):
+        if self.gpu_worker:
+            self.gpu_worker.close()
+        self.gpu_worker = None
+        self.use_gpu = self.shader_allowed = False
+        self.arm,self.shader_token = self.token(),self.token()
+        self.renderer_reason = "Shader failed or timed out. Output released"
 
     def stop_distribution(self, rotate=False):
         self.render_cache.clear()
@@ -937,23 +1240,154 @@ class Session:
             self.distributed_request = requested
             self.coordinator = self.distributed_factory()
             self.coordinator.configure(requested,mapping["layers"],len(self.plan.pixels),
-                                       allow_gpu=all(pixel.gamma>=1 for pixel in self.plan.pixels))
+                                       allow_gpu=all(pixel.gamma>=1 for pixel in self.plan.pixels) and not any(l.kind=="nodes" for l in self.plan.layers))
             self.distributed_error = None
         except Exception:
             self.stop_distribution(rotate=True)
             self.arm = self.token()
             self.distributed_error = "Worker pairing, setup or configuration failed; reconnect explicitly"
 
-    def stop_media(self):
+    def stop_media(self, *, keep_list=False):
+        for _, movie in self.movies.values():
+            movie.close()
+        self.movies.clear()
+        self.failed_movies.clear()
+        if self.movie:
+            self.movie.close()
+            self.movie = self.movie_id = None
+        if self.shared and not keep_list:
+            self.shared.close()
+            self.shared = self.shared_id = None
         if self.media_receiver is not None:
             self.media_receiver.close()
         self.media_port = None
+        if self.ndi:
+            self.ndi.close()
+            self.ndi = None
         self.source.reset()
+
+    def open_movie(self, request, limit):
+        if request.get("input") == "ndi":
+            return ndi.Receiver(self.ndi,request,limit)
+        if request.get("input") == "shared":
+            directory = self.shared if request.get("listing") == self.shared_id else None
+            return shared_video.Receiver(directory,request,limit)
+        if request.get("input") == "camera":
+            index = request.get("camera")
+            items = self.cameras.items if self.cameras else []
+            device = items[index][1] if type(index) is int and 0 <= index < len(items) else None
+            request = {**request, "_device": device}
+        return video.FileVideo(request, limit)
+
+    def update_movies(self, settings):
+        commands = settings.get("_session_movies")
+        if not isinstance(commands, dict) or commands.get("token") != self.source.token:
+            commands = {}
+        commands = commands.get("files")
+        if not isinstance(commands, dict):
+            commands = {}
+        names = dict.fromkeys(l.source for l in self.plan.layers if l.source)
+        frames = []
+        errors = []
+        for slot, name in enumerate(names):
+            # Each page updates one slot, so a stale page cannot overwrite
+            # commands for the other three. Accept older pages' combined form.
+            req = commands.get(name)
+            item = settings.get(f"_session_movie_{slot}")
+            if isinstance(item, dict) and item.get("token") == self.source.token and item.get("name") == name:
+                req = item.get("command")
+            key = req.get("id") if isinstance(req, dict) else None
+            previous, movie = self.movies.get(name, (None,None))
+            if movie and previous != key:
+                movie.close()
+                del self.movies[name]
+                movie = None
+            frame = None
+            if isinstance(key, str) and key:
+                failed, reason = self.failed_movies.get(name, (None, None))
+                if failed == key:
+                    errors.append(f"{name}: {reason}")
+                else:
+                    if not movie:
+                        movie = self.open_movie(req, 127)
+                        self.movies[name] = (key,movie)
+                    try:
+                        movie.pause(req.get("paused") is True)
+                        frame = movie.poll()
+                    except ValueError as exc:
+                        reason = str(exc) or "Decoder stopped"
+                        errors.append(f"{name}: {reason}")
+                        self.failed_movies[name] = (key, reason)
+                        movie.close()
+                        del self.movies[name]
+            frames.append(frame)
+        self.media_error = "Lost source: " + ", ".join(errors) if errors else None
+        # Empty atlas slots are transparent. With nothing underneath, give
+        # control back to the desk instead of taking ownership of black.
+        if self.plan.loss == "layer":
+            ready = any(frames) or any(layer.kind != "stream" for layer in self.plan.layers)
+        else:
+            ready = all(frames)
+        if not ready and self.source.frame is not None:
+            self.arm = self.token()
+        self.source.frame = atlas(frames) if ready else None
 
     def update_source(self, settings, seconds):
         required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if not required:
             return False
+        discovery = settings.get("_session_ndi")
+        if (isinstance(discovery,dict) and discovery.get("token") == self.source.token
+                and isinstance(discovery.get("id"),str) and discovery["id"] != self.ndi_id):
+            self.ndi_id = discovery["id"]
+            if not self.ndi:
+                self.ndi = ndi.Directory()
+            elif self.ndi.api:
+                if not self.ndi.finder:
+                    self.ndi.finder = self.ndi.api.NDIlib_find_create_v2(None)
+                self.ndi.until = time.monotonic()+3
+        if self.ndi:
+            self.ndi.refresh()
+        listing = settings.get("_session_shared")
+        if (isinstance(listing,dict) and listing.get("token") == self.source.token
+                and isinstance(listing.get("id"),str) and listing["id"] != self.shared_id):
+            self.shared_id = listing["id"]
+            if self.shared:
+                self.shared.close()
+            self.shared = shared_video.Directory()
+        scan = settings.get("_session_cameras")
+        if (isinstance(scan, dict) and scan.get("token") == self.source.token
+                and scan.get("id") != self.scan_id and isinstance(scan.get("id"),str)):
+            self.scan_id = scan["id"]
+            self.cameras = video.CameraList()
+        if self.plan.stream_input == "multiple":
+            self.update_movies(settings)
+            return True
+        if self.plan.stream_input == "file":
+            request = settings.get("_session_video")
+            if (not isinstance(request, dict) or request.get("token") != self.source.token
+                    or not isinstance(request.get("id"), str) or not request["id"]):
+                if self.movie:
+                    self.stop_media(keep_list=True)
+                    self.arm = self.token()
+                return True
+            if request["id"] != self.movie_id:
+                if self.movie:
+                    self.movie.close()
+                self.arm = self.token()
+                self.source.frame = None
+                self.media_error = None
+                self.movie_id = request["id"]
+                limit = 1024 if self.plan.renderer == "cpu" else media_ingest.MAX_SIDE
+                self.movie = self.open_movie(request, limit)
+            try:
+                self.movie.pause(request.get("paused") is True)
+                self.source.frame = self.movie.poll()
+            except ValueError as exc:
+                self.stop_media(keep_list=True)
+                self.arm = self.token()
+                self.media_error = str(exc)
+            return True
         if self.plan.stream_input == "browser":
             if self.source.step(settings.get("_session_frame"), seconds):
                 self.arm = self.token()
@@ -997,6 +1431,7 @@ class Session:
     def stop_tracking(self):
         if self.receiver is not None:
             self.receiver.close()
+        self.lost = None
         self.tracking_port = None
         self.tracking_request = None
         self.tracking.reset()
@@ -1023,9 +1458,16 @@ class Session:
             # Repeated or competing datagrams cannot refresh a lease.
             frames = self.receiver.poll()
             for frame in frames or [{}]:
+                previous, requested_token = self.tracking.frame, self.tracking.token
+                last_seq = self.tracking.sequence
                 if self.tracking.step(frame, seconds):
-                    self.stop_tracking()
-                    self.arm = self.token()
+                    if previous and self.plan.on_loss != "release" and not frame:
+                        self.lost = (previous, seconds)
+                        self.tracking.token = requested_token
+                        self.tracking.sequence = last_seq
+                    else:
+                        self.stop_tracking()
+                        self.arm = self.token()
                     break
         except (OSError, ValueError):
             self.stop_tracking()
@@ -1038,9 +1480,14 @@ class Session:
         config = settings.get("_session_config")
         if not isinstance(config, str) or len(config) != 32 or any(c not in "0123456789abcdef" for c in config):
             config = None
-        signature = json.dumps([mapping, rig, config], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        signature = json.dumps([settings.get("_file_source") or mapping, rig, config], sort_keys=True, separators=(",", ":"), allow_nan=False)
         if signature != self.signature:
             self.signature = signature
+            if self.shader_token and self.gpu_worker:
+                self.gpu_worker.close()
+                self.gpu_worker = None
+            self.shader_token = None
+            self.shader_allowed = False
             self.arm = self.token()
             self.stop_distribution()
             self.distributed_error = None
@@ -1056,9 +1503,11 @@ class Session:
             self.error = None
             self.catalogue = rig_summary(rig)
             try:
+                if settings.get("_file_source") == "missing":
+                    raise ValueError("Check LUMORA_PIXEL_MEDIA and the saved mapping file")
                 if mapping is None:
                     raise ValueError("No mapping configured")
-                self.plan = make_plan(mapping, rig)
+                self.plan = make_plan(mapping, rig, external="_file_source" in settings)
                 self.source.parse = (media_ingest.validate_frame if self.plan.stream_input == "tcp"
                                      else lambda raw: parse_raster(raw, STREAM_SIDE))
                 # Preflight the largest possible full frame and its release.
@@ -1069,27 +1518,54 @@ class Session:
                 for message in (whole,packet({},keys)):
                     if len(json.dumps(message,separators=(",",":")).encode())>=MAX_PACKET:
                         batch_records(message,2**64-1)
+                if any(l.kind=="shader" for l in self.plan.layers):
+                    self.shader_token = self.token()
+                    if self.gpu_worker:
+                        self.gpu_worker.close()
+                        self.gpu_worker = None
                 self.select_renderer()
                 if self.plan.renderer == "distributed":
                     self.distributed_token = self.token()
             except (ValueError, TypeError) as error:
                 self.plan = None
                 self.error = str(error)
+        if self.shader_token and not self.shader_allowed and settings.get("_session_shader")==self.shader_token:
+            self.shader_allowed = True
+            self.arm = self.token()
+            self.select_renderer()
         if self.pending_gpu and not self.held:
             self.arm = self.token()
             self.select_renderer()
         self.update_distribution(settings,mapping)
+        if self.plan and any(l.kind=="nodes" for l in self.plan.layers):
+            inputs = nodes.controls(settings.get("_look",{}))
+            for layer in self.plan.layers:
+                if layer.kind=="nodes":
+                    layer.raster.inputs = inputs
+            if self.coordinator:
+                self.coordinator.inputs = inputs
         requires_source = self.update_source(settings, seconds)
         requires_geometry = bool(self.plan and self.plan.desk_ids)
         if requires_geometry and self.geometry.step(settings.get("_session_geometry"), seconds):
             self.arm = self.token()
         requires_tracking = self.update_tracking(settings, seconds)
+        tracked, gain = self.tracking.frame, 1.
+        if tracked:
+            self.lost = None
+        elif self.lost:
+            tracked, lost_at = self.lost
+            if self.plan.on_loss == "fade":
+                gain = clamp(1-(seconds-lost_at)/self.plan.fade_seconds)
+                if gain == 0:
+                    tracked = None
+                    self.stop_tracking()
+                    self.arm = self.token()
         source_ready = ((not requires_source or self.source.frame is not None)
                         and (not requires_geometry or self.geometry.frame is not None)
-                        and (not requires_tracking or self.tracking.frame is not None))
+                        and (not requires_tracking or tracked is not None))
         if not source_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
-        places = {**(self.geometry.frame or {}), **(self.tracking.frame or {})}
+        places = {**(self.geometry.frame or {}), **(tracked or {})}
         if self.plan and self.coordinator is not None and (source_ready or not self.held):
             try:
                 values, preview = render(self.plan, seconds, self.source.frame, places, coordinator=self.coordinator,
@@ -1105,15 +1581,23 @@ class Session:
         elif self.plan and self.plan.renderer == "distributed" and self.held:
             # A stopped worker session or lost source must release without a CPU render.
             values, preview = {}, []
+        elif self.shader_token and not self.use_gpu:
+            values,preview = {},[]
         elif self.plan and self.use_gpu:
             try:
+                if self.shader_token:
+                    self.gpu_worker.clock = (seconds,settings.get("_look",{}).get("tempo",12000)/100)
                 values, preview = render(self.plan, seconds, self.source.frame, places, self.gpu_worker)
             except Exception:
                 # Never replace live GPU output with CPU values under the old arm.
                 self.use_gpu = False
                 self.renderer_reason = "GPU render failed; output released; explicitly rearm CPU"
                 self.arm = self.token()
-                values, preview = render(self.plan, seconds, self.source.frame, places)
+                if self.shader_token:
+                    self.block_shader()
+                    values,preview = {},[]
+                else:
+                    values, preview = render(self.plan, seconds, self.source.frame, places)
         else:
             values, preview = render(self.plan, seconds, self.source.frame, places) if self.plan else ({}, [])
         if self.was_armed and settings.get("_session_arm") != self.arm:
@@ -1122,9 +1606,18 @@ class Session:
         requires_distribution = bool(self.plan and self.plan.renderer == "distributed")
         if requires_distribution and not self.distributed_ready and settings.get("_session_arm") == self.arm:
             self.arm = self.token()
-        armed = bool(self.plan and not self.pending_gpu and source_ready
+        armed = bool(self.plan and (not self.shader_token or self.use_gpu) and not self.pending_gpu and source_ready
                      and (not requires_distribution or self.distributed_ready)
                      and settings.get("_session_arm") == self.arm)
+        if gain != 1. and self.plan:
+            for pixel in self.plan.pixels:
+                for i,channel in enumerate(pixel.channels):
+                    key = (pixel.unit,channel)
+                    if key in values:
+                        off = 65535 if (channel in pixel.inverted if pixel.spectra is not None
+                                        else pixel.complement and i<3) else 0
+                        values[key] = round(off+(values[key]-off)*gain)
+            preview = [row[:3]+[round(v*gain) for v in row[3:]] for row in preview]
         wanted = values if armed else {}
         try:
             # Once the engine has acknowledged a dictionary, the encoder
@@ -1140,8 +1633,9 @@ class Session:
         status = {"arm": self.arm, "configuration": config, "armed": armed, "error": self.error,
                   "pixels": len(self.plan.pixels) if self.plan else 0, "preview": preview if len(preview) <= MAX_PREVIEW else
                       [preview[i * (len(preview) - 1) // (MAX_PREVIEW - 1)] for i in range(MAX_PREVIEW)],
+                  "shader": self.shader_token if not self.shader_allowed else None,
                   "renderer": {"requested": self.plan.renderer if self.plan else None,
-                               "effective": ("distributed" if self.distributed_ready else "gpu" if self.use_gpu else "cpu") if self.plan else None,
+                               "effective": ("distributed" if self.distributed_ready else "gpu" if self.use_gpu else "blocked" if self.shader_token else "cpu") if self.plan else None,
                                "reason": (self.distributed_error or (None if self.distributed_ready else "CPU preview only; connect all render workers")) if requires_distribution else self.renderer_reason,
                                "pending": self.pending_gpu or (requires_distribution and not self.distributed_ready)},
                   "distributed": {"required": requires_distribution, "ready": self.distributed_ready,
@@ -1150,6 +1644,13 @@ class Session:
                                   "frame_ms": self.coordinator.last_ms if self.coordinator else None},
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
+                            "listing": self.shared_id,
+                            "ndi_names": [n.decode("utf8","replace") for n in self.ndi.items] if self.ndi else [],
+                            "ndi_status": self.ndi.message if self.ndi else "",
+                            "senders": [name[:80] for name,_ in self.shared.items] if self.shared else [],
+                            "shared": self.shared.message if self.shared else "",
+                            "cameras": [name[:80] for name,_ in self.cameras.items] if self.cameras else [],
+                            "scan": self.cameras.message if self.cameras else "",
                             "port": self.media_port, "error": self.media_error,
                             "size": list(self.source.frame[:2]) if self.source.frame is not None else None},
                   "geometry": {**self.geometry.status(requires_geometry),
@@ -1157,7 +1658,7 @@ class Session:
                   "tracking": {**self.tracking.status(requires_tracking),
                                "ids": [marker for _, marker in self.plan.external] if requires_tracking else [],
                                "port": self.tracking_port,
-                               "protocol": ("psn" if isinstance(self.tracking_request, psn.PSNConfig)
+                               "protocol": (getattr(self.tracking_request,"protocol","psn") if isinstance(self.tracking_request, psn.PSNConfig)
                                             else "json" if self.tracking_request is not None else None),
                                "endpoint": ({"interface": self.tracking_request.interface,
                                              "sender": self.tracking_request.sender, "group": self.tracking_request.group}
@@ -1250,6 +1751,7 @@ def main():
     engine = Engine()
     receiver = TrackingReceiver()
     session = Session(receiver=receiver, media_receiver=media_ingest.Receiver())
+    sender = psn.Sender()
     start = time.monotonic()
     rig, settings = [], {}
     next_poll, next_show = 0., 0.
@@ -1259,12 +1761,24 @@ def main():
             if now >= next_poll:
                 rig = engine.say({"Ask": "Rig"})["Rig"]
                 settings = engine.say({"Ask": "Settings"})["Settings"]
+                settings.pop("_file_source", None)
+                settings = resolve_mapping(settings)
                 next_poll = now + .2
+            mapping = settings.get("mapping")
+            if isinstance(mapping,dict) and isinstance(mapping.get("layers"),list) and any(
+                    isinstance(l,dict) and l.get("kind") in ("nodes","shader") for l in mapping["layers"]):
+                settings["_look"] = engine.say({"Ask":"Look"})["Look"]
             msg, wanted, status = session.step(settings, rig, now)
             if wanted != session.held:
                 engine.send_pixels(msg,wanted,session.held)
                 session.indexed = engine.dictionary is not None
                 session.accepted(wanted)
+            output = settings.get("_session_psn_out")
+            enabled = (isinstance(output,dict) and output.get("enabled") is True
+                       and output.get("token")==session.geometry.token and session.geometry.frame)
+            active = bool(enabled) and engine.say({"Ask":"Look"})["Look"]["sending"]
+            status["psn_out"] = sender.step(output,session.geometry.token,session.geometry.frame,
+                                            dict(session.plan.external) if session.plan else {},active)
             if now >= next_show:
                 engine.say({"Show": status})
                 next_show = now + .25
@@ -1273,10 +1787,17 @@ def main():
         pass
     finally:
         # Disconnect itself removes this plugin's values. Never send to DMX.
+        sender.close()
         receiver.close()
         engine.close()
         session.close()
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--store-mapping":
+        try:
+            print(json.dumps(store_mapping(Path(sys.argv[2]))))
+        except (ValueError, OSError, RecursionError) as error:
+            sys.exit(str(error))
+    else:
+        main()

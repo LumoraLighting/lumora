@@ -22,7 +22,9 @@ pub mod pixel_session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::awake::Moment;
 use crate::cues::{self, CueList, MAX_TEMPO, MIN_TEMPO};
 use crate::effects::{self, speed_master, Param, NO_OFFSET, SPEED_MASTERS, SPEED_UNIT};
 use crate::fade::{Curve, FadeSettings};
@@ -174,6 +176,7 @@ pub struct Stage {
     rig: Vec<RigUnit>,
     frames: Vec<Frame>,
     output: Option<Output>,
+    awake: Option<(Moment, Duration)>,
     routes: Routes,
     /// For release of lists without their own time, and for cues without theirs.
     fade: FadeSettings,
@@ -212,6 +215,7 @@ impl Stage {
             rig: Vec::new(),
             frames: Vec::new(),
             output: None,
+            awake: None,
             routes: Routes::default(),
             fade: FadeSettings {
                 delay_us: 0,
@@ -367,6 +371,12 @@ impl Stage {
         .collect()
     }
 
+    /// See [`Output::only_while_awake`]. Also for an output that is attached
+    /// later.
+    pub(crate) fn only_while_awake(&mut self, awake: Option<(Moment, Duration)>) {
+        self.awake = awake;
+    }
+
     /// Take the output back, so that nothing is sent until it is attached again.
     pub fn detach(&mut self) -> Option<Output> {
         let mut output = self.output.take();
@@ -426,6 +436,11 @@ impl Stage {
             Ask::Look => Answer::Look(self.look(now_us)?),
             Ask::Values => {
                 let Drawn { plain, output } = self.shown(now_us)?;
+                Answer::Values { output, plain }
+            }
+            Ask::Under => {
+                let drawn = self.playback.drawn_under(now_us).map_err(text)?;
+                let Drawn { plain, output } = drawn;
                 Answer::Values { output, plain }
             }
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
@@ -510,6 +525,10 @@ impl Stage {
                     false => Err(format!("no variable {number}")),
                 };
             }
+            Do::Over(values) => {
+                self.playback.set_over(values);
+                return Ok(Answer::Done);
+            }
             Do::Freeze(on) => {
                 let on = on.unwrap_or(!self.playback.is_freeze());
                 self.playback.set_freeze(on);
@@ -544,6 +563,7 @@ impl Stage {
             | Do::Submaster(..)
             | Do::Variable(..)
             | Do::Freeze(_)
+            | Do::Over(_)
             | Do::Stop => {}
         }
         Ok(Answer::Done)
@@ -885,6 +905,7 @@ impl Stage {
             speed_masters,
             master: self.playback.master(),
             masters: self.playback.master_levels().clone(),
+            variables: self.playback.variable_levels().clone(),
             blackout: self.playback.is_blackout(),
             freeze: self.playback.is_freeze(),
             passed: self.playback.passed(),
@@ -1098,11 +1119,9 @@ impl Stage {
             let renderer = renderer.as_ref().unwrap_or(self.playback.renderer());
             routes.targets(&universes(renderer))?;
         }
-        if new_patch || edit.whole || edit.fresh || edit.show.is_some() {
-            for id in std::mem::take(&mut self.pixel_sessions).into_keys() {
-                self.leave(id)?;
-            }
-        }
+        // LPX1 slots name stable fixture/attribute pairs, never addresses.
+        // As with Set, override_cues drops missing keys and set checks the
+        // new renderer. Keep the epoch so a rig change can still release.
         if edit.fresh {
             self.let_go(now_us)?;
         }
@@ -1398,7 +1417,9 @@ impl Stage {
         let mut units = Vec::new();
         let held = self.plugin_values.iter();
         let held = held.filter(|(_, all)| !all.is_empty());
-        let held: BTreeSet<&str> = held.map(|((unit, _), _)| unit.as_str()).collect();
+        let held = held.map(|((unit, _), _)| unit.as_str());
+        // Nor has a backup what is laid over the output.
+        let held: BTreeSet<&str> = held.chain(self.playback.laid_over_units()).collect();
         for (n, unit) in renderer.fixtures().enumerate() {
             units.push((!held.contains(unit.as_str())).then(Vec::new));
             for place in places.of_unit(unit).into_iter().flatten() {
@@ -1475,6 +1496,7 @@ impl Stage {
         let universes = self.universes();
         if let Some(out) = &mut self.output {
             out.watch();
+            out.only_while_awake(self.awake);
         }
         let failed = match &mut self.output {
             None => Vec::new(),

@@ -3089,20 +3089,7 @@ function csvImport(fields, target, missing) {
  *  light. All that comes from the books is set as text. */
 function gelsPart(body) {
   const box = make("div", "gels");
-  const book = make("select");
-  book.ariaLabel = "Gel book";
-  book.addEventListener("change", () => { run(`gels book ${book.value}`); book.blur(); });
-  const find = field("Search number or name", { type: "search", maxLength: 200 });
-  // A newer text takes the place of one that still waits to be sent.
-  find.addEventListener("input", () => send([`gels find ${find.value}`], 0, "gels find"));
-  const sorts = [["number", "Number"], ["hue", "Hue"], ["name", "Name"]].map(([value, text]) => {
-    const b = button(text, () => run(`gels sort ${value}`));
-    b.value = value;
-    return b;
-  });
-  const top = make("div", "row");
-  top.append(book, find, ...sorts);
-  const swatches = make("div", "swatches");
+  const search = gelSearch();
   const chosen = make("p");
   chosen.role = "status";
   const rest = make("p", "about");
@@ -3127,46 +3114,14 @@ function gelsPart(body) {
     return b && n ? { gel: { book: b, number: n, name: called.value.trim() || null } } : null;
   }, "Give a book and a number first.");
   foot.append(rest, chosen, match, about, bring);
-  box.append(top, swatches, foot);
+  box.append(search.top, search.swatches, foot);
   body.append(box);
-  const words = (f) => `${f.number} ${f.name}`;
-  let books;
-  let listed;
   const draw = () => {
     const { gels } = state;
     bring.hidden = Boolean(state.you); // only at the computer
-    const text = JSON.stringify(gels.books);
-    if (text !== books) {
-      books = text;
-      book.replaceChildren(...gels.books.map((name) => new Option(name, name)));
-    }
-    // Not while it is used, or older than what was sent.
-    if (settled()) {
-      if (document.activeElement !== book) book.value = gels.book ?? "";
-      if (document.activeElement !== find) find.value = gels.find;
-      for (const b of sorts) b.ariaPressed = b.value === gels.sort;
-    }
-    const more = gels.found > gels.filters.length;
-    rest.hidden = !more;
-    setText(rest, more ? `The first ${gels.filters.length} of ${gels.found} filters are shown. Search to find the others.` : "");
-    const now = JSON.stringify([gels.book, gels.filters]);
-    if (now !== listed) {
-      listed = now;
-      const all = gels.filters.map((f) => {
-        const b = button("", () => run(`gels choose ${f.number}`));
-        b.value = f.number;
-        b.title = f.colour ? words(f) : `${words(f)}: no curve`;
-        const patch = make("i", f.colour ? "" : "unknown");
-        if (f.colour) patch.style.background = f.colour;
-        b.append(patch, make("b", "", f.number), make("span", "", f.name));
-        return b;
-      });
-      const none = !gels.books.length ? "No gel books. Put them in the folder colour/books beside the show." : "No filter has that number or name.";
-      swatches.replaceChildren(...(all.length ? all : [make("p", "none", none)]));
-    }
+    search.draw();
     const { chosen: is } = gels;
-    for (const b of swatches.querySelectorAll("button")) b.ariaPressed = is?.book === gels.book && is.number === b.value;
-    setText(chosen, is ? `Chosen: ${words(is)}, from ${is.book}` : "No filter is chosen.");
+    setText(chosen, is ? `Chosen: ${gelWords(is)}, from ${is.book}` : "No filter is chosen.");
     const m = gels.match;
     match.hidden = !m;
     line = null;
@@ -5054,6 +5009,7 @@ const parts = {
           if (!dot) {
             dot = make("button");
             dot.type = "button";
+            dot.dataset.keys = "Delete Backspace"; // also with the program keys
             dot.addEventListener("keydown", (event) => key(event, i));
             well.append(dot);
           }
@@ -5438,7 +5394,10 @@ function pluginFrame(body, plugin, id, name, own) {
     told = text;
     if (wantsGeometry && geometryUnits !== state.units) {
       geometryUnits = state.units;
-      const placed = state.units.filter(u => u.place).map(({ id, number, place, selected }) => ({ id, number, place, selected }));
+      const placed = state.units.filter(u => u.place).map(({ id, number, place, selected, cells }) => {
+        const centres = (cells || []).filter(c => c.centre).map(c => [c.number, ...c.centre]);
+        return { id, number, place, selected, ...(centres.length ? { centres } : {}) };
+      });
       const encoded = JSON.stringify(placed);
       if (encoded !== geometry) give({ geometry: placed });
       geometry = encoded;

@@ -171,3 +171,25 @@ class TestPSN(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Output(unittest.TestCase):
+    def test_off_dry_loopback_and_no_echo(self):
+        sender = psn.Sender()
+        self.addCleanup(sender.close)
+        desk = {"lamp":(1.,2.,3.)}
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1",0))
+            receiver.settimeout(.3)
+            raw = dict(token=TOKEN,enabled=True,interface="127.0.0.1",destination="127.0.0.1",
+                       port=receiver.getsockname()[1],markers={"lamp":"7"})
+            self.assertFalse(sender.step(None,TOKEN,desk,{},True))
+            self.assertFalse(sender.step(raw,TOKEN,desk,{},False))
+            self.assertFalse(sender.step(raw,TOKEN,desk,{"lamp":"7"},True))
+            self.assertIsNone(sender.socket)
+            self.assertTrue(sender.step(raw,TOKEN,desk,{},True))
+            packet,peer = receiver.recvfrom(1500)
+            self.assertEqual(peer[0],"127.0.0.1")
+            self.assertEqual(psn.read_data(packet)[3],{7:(1.,2.,3.)})
+            self.assertFalse(sender.step(raw,TOKEN,None,{},True))
+            self.assertIsNone(sender.socket)

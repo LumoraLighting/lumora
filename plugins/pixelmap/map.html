@@ -13,7 +13,7 @@
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
 <div><div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
-  <label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option><option value="distributed">Distributed (workers)</option></select></label><span id="rendererStatus" role="status"></span>
+  <span>Open Pixel nodes to edit CPU node layers.</span><label>Renderer <select id="renderer"><option value="cpu">CPU</option><option value="gpu">GPU (layers + media)</option><option value="distributed">Distributed (workers)</option></select></label><button id="addShader">Add WGSL layer</button><button id="allowShader" disabled>Allow current shader</button><span id="rendererStatus" role="status"></span>
   <button id="arm" disabled>Arm mapped output</button><button id="disarm">Release output</button></div>
 <details id="distributedControls" hidden><summary>Distributed render workers</summary>
   <div class="row"><label>Worker IPv4 <input id="workerAddress" placeholder="10.10.1.50"></label><label>Port <input id="workerPort" type="number" min="1024" max="65535" value="9470"></label></div>
@@ -30,20 +30,66 @@
   <button id="append">Add strip/grid</button><label>Add local image layer <input id="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
 </div>
 <div class="row"><label>View <select id="projection"><option value="xy">Top (XY)</option><option value="xz">Front (XZ)</option><option value="yz">Side (YZ)</option></select></label>
+  <button id="realCells">Add selected cell positions</button>
+  <label>Metres <input id="metres" type="number" step=".01" min=".001" value="1"></label>
+  <label>Pixels/m <input id="density" type="number" min=".001" value="60"></label>
+  <button id="byDensity">Add by density</button>
   <button id="placed">Add selected placed fixtures</button><button id="follow">Follow selected placed fixtures</button><button id="drawPath">Draw strip</button><button id="finishPath" disabled>Finish path</button><button id="cancelPath" disabled>Cancel path</button>
   <label>SVG strip path <input id="svgPath" type="file" accept=".svg,image/svg+xml"></label>
   <label>Load Spectra calibration <input id="calibration" type="file" accept=".json,application/json"></label><label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
 </div>
 <div class="row"><button id="startGeometry" disabled>Start placement tracking</button><button id="stopGeometry" disabled>Stop tracking</button><span id="geometryStatus" role="status">No followed fixtures</span></div>
+<details><summary>Moving zones and scenery</summary>
+  <div class="row"><label>Layer <input id="zoneLayer" type="number" min="1" value="1"></label>
+  <label>Target <input id="zoneTarget" placeholder="Placed ID or tracker alias"></label>
+  <select id="zoneShape"><option>ball</option><option>box</option></select>
+  <label>Radius or half-sizes (m) <input id="zoneSize" value="1"></label>
+  <label>Soft edge (m) <input id="zoneEdge" type="number" min="0" value=".1"></label>
+  <label>Lost tracker <select id="zoneLoss"><option>release</option><option>hold</option><option>fade</option></select></label>
+  <button id="zoneAdd">Set zone in draft</button></div>
+  For scenery enter target, heading and local offsets in the strip JSON. See README for room coordinates.
+</details>
+<details><summary>Send desk positions via PSN 2</summary>
+  <div class="row"><label>Local IPv4 <input id="sendInterface"></label>
+  <label>Destination <input id="sendDest" value="236.10.10.10"></label>
+  <label>Port <input id="sendPort" type="number" value="56565"></label>
+  <label>Fixture ID to marker JSON <input id="sendMarkers" placeholder='{"unit":"1"}'></label>
+  <button id="sendStart">Enable sending</button><button id="sendStop">Stop sending</button>
+  <span id="sendStatus"></span></div>
+</details>
 <details><summary>External position tracking</summary>
   <div class="row"><label>Marker ID <input id="markerId" maxlength="48" placeholder="Tracker ID"></label><button id="bindMarker">Bind selected fixture</button><button id="unbindMarker">Remove binding</button></div>
-  <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
-  <div id="psnOptions" class="row" hidden><label>Interface IPv4 <input id="psnInterface" placeholder="Local NIC IP"></label><label>Sender IPv4 <input id="psnSender" placeholder="Tracker IP"></label><label>Multicast group <input id="psnGroup" value="236.10.10.10" placeholder="Blank for unicast"></label></div>
+  <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="natnet">NatNet 3.1 · rigid bodies only</option><option value="osc">OSC</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
+  <div id="psnOptions" class="row" hidden><label>Interface IPv4 <input id="psnInterface" placeholder="Local NIC IP"></label><label>Sender IPv4 <input id="psnSender" placeholder="Tracker IP"></label><label>OSC pattern <input id="oscPattern" value="/tracker/{id}/xyz"></label><label>Multicast group <input id="psnGroup" value="236.10.10.10" placeholder="Blank for unicast"></label></div>
   <div class="row"><label>World axes <input id="trackerAxes" value="1,2,3" placeholder="1,-3,2"></label><label>Offset XYZ (m) <input id="trackerOffset" value="0,0,0"></label><button id="trackerTransform">Set transform in draft</button></div>
   <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
 </details>
 <details><summary>Local video source</summary>
-  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="multiple">Named sources (up to 4)</option><option value="file">File or live via ffmpeg</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div id="names" hidden>
+    <label>Source name <input id="movieName" value="front" maxlength="24"></label>
+    Use the same name to add a layer and to play its file. Each file accepts up to 127 × 127.
+    <label>On loss <select id="movieLoss"><option value="all">Release all</option><option value="layer">Hide lost layers</option></select></label>
+    In the layer JSON, set "picture" to {"crop":[0,0,1,1],"zoom":[1,1],"turn":0,"move":[0,0]}.
+    Crop is left, top, width, height. Turn uses degrees. Move uses stage fractions.
+  </div>
+  <div id="fileMedia" hidden>
+    <div class="row"><label>Input <select id="movieInput"><option value="file">File</option><option value="camera">Camera</option><option value="ndi">NDI®</option><option value="shared">Syphon / Spout</option><option value="network">Network</option></select></label>
+    <button id="findNdi">Find NDI senders</button><select id="ndiNames" aria-label="Network sender"></select><span id="ndiStatus"></span>
+    <small><a href="https://ndi.video/" target="_blank" rel="noopener noreferrer">NDI®</a> is a registered trademark of Vizrt NDI AB.</small>
+    <button id="listShared">List shared pictures</button><select id="shared" aria-label="Shared picture"></select><span id="sharedStatus"></span>
+    <button id="listCameras">List cameras</button><select id="cameras" aria-label="Camera"></select><span id="scan"></span>
+    <label>Live URL <input id="liveUrl" type="password" autocomplete="off" placeholder="rtsp, srt or udp"></label></div>
+    <div class="row"><label>Local path <input id="moviePath" placeholder="Absolute file path"></label>
+    <label>Crop <input id="movieCrop" placeholder="x,y,width,height"></label>
+    <label>Output <input id="movieWidth" type="number" min="1" max="1024" value="64"> ×
+    <input id="movieHeight" type="number" min="1" max="1024" value="64"></label></div>
+    <div class="row"><label>Seconds <input id="movieSeek" type="number" min="0" value="0"></label>
+    <label><input id="movieLoop" type="checkbox"> Loop</label>
+    <button id="moviePlay">Play / Jump</button><button id="moviePause">Pause</button>
+    <button id="movieStop">Stop</button></div>
+    Install ffmpeg with ffprobe. Set LUMORA_FFMPEG to its path if needed. GPU and workers accept up to 256 × 256.
+  </div>
   <div id="browserMedia"><div class="row"><label>Choose local video <input id="videoFile" type="file" accept="video/*,.webm,.mp4,.mov"></label>
     <button id="startVideo" disabled>Start video sampling</button><button id="stopVideo" disabled>Stop sampling</button></div>
     <video id="sourceVideo" muted playsinline preload="metadata" hidden></video></div>
@@ -105,6 +151,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const editor = $("mapping");
   function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;
     $("renderer").value=saved?.renderer??"cpu";
+    $("movieLoss").value=saved?.loss??"all";
     $("streamInput").value=saved?.stream_input??"browser";
     $("trackerAxes").value=(saved?.tracking_transform?.axes??[1,2,3]).join(",");
     $("trackerOffset").value=(saved?.tracking_transform?.offset??[0,0,0]).join(",");
@@ -115,7 +162,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function budget(mapping){
     const base=mapping.strips?.some(s=>s.follow)?3000:mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
     const limit=mapping.renderer==="distributed"?Math.max(1000,base-2200):base;
-    if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" byte budget");
+    if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" bytes. Save JSON with pixelmap.py --store-mapping and paste the printed reference here.");
   }
   let workerDraft=[],workerPending=null;
   function refreshDistribution(){
@@ -161,11 +208,11 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     for(const id of ["trackerProtocol","trackerPort","psnInterface","psnSender","psnGroup"])$(id).disabled=running;
     if(running&&tracker.protocol){
       $("trackerProtocol").value=tracker.protocol;$("trackerPort").value=tracker.port;
-      $("psnOptions").hidden=tracker.protocol!=="psn";
+      $("psnOptions").hidden=tracker.protocol==="json";
       if(tracker.endpoint){$("psnInterface").value=tracker.endpoint.interface;$("psnSender").value=tracker.endpoint.sender;$("psnGroup").value=tracker.endpoint.group;}
     }
     $("trackerStatus").textContent=tracker?.error??(tracker?.required?(tracker.port===null?"Receiver stopped":tracker.ready?"Receiving external positions":"Waiting for full marker snapshot"):"No external bindings");
-    const packet=tracker?.required&&tracker.port!==null?(tracker.protocol==="psn"?"PSN 2.x on UDP "+tracker.port+" · marker IDs: "+tracker.ids.join(", "):JSON.stringify({token:tracker.token,publisher:"<32 lowercase hex characters>",seq:0,places:tracker.ids.map(id=>[id,0,0,0])})):"";
+    const packet=tracker?.required&&tracker.port!==null?(tracker.protocol!=="json"?tracker.protocol.toUpperCase()+" on UDP "+tracker.port+" · marker IDs: "+tracker.ids.join(", "):JSON.stringify({token:tracker.token,publisher:"<32 lowercase hex characters>",seq:0,places:tracker.ids.map(id=>[id,0,0,0])})):"";
     if($("trackerPacket").value!==packet)$("trackerPacket").value=packet;
   }
   $("startTracker").onclick=()=>{
@@ -173,6 +220,14 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(!validated()||!tracker?.required||tracker.port!==null)return;
     if(!Number.isInteger(port)||port<1024||port>65535){tell("Choose a UDP port from 1024 to 65535.");return;}
     let request={token:tracker.token,port};
+    if($("trackerProtocol").value==="natnet"){
+      request={...request,protocol:"natnet",version:"3.1",interface:$("psnInterface").value.trim(),
+        sender:$("psnSender").value.trim(),group:$("psnGroup").value.trim()};
+    }
+    if($("trackerProtocol").value==="osc"){
+      request={...request,protocol:"osc",interface:$("psnInterface").value.trim(),
+        sender:$("psnSender").value.trim(),group:"",pattern:$("oscPattern").value};
+    }
     if($("trackerProtocol").value==="psn"){
       if(tracker.ids.some(id=>! /^(0|[1-9][0-9]{0,4})$/.test(id)||Number(id)>65535)){tell("PSN requires decimal marker IDs 0–65535.");return;}
       const ipv4=s=>typeof s==="string"&&/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(s)&&s.split(".").every(n=>Number(n)<=255&&String(Number(n))===n);
@@ -185,8 +240,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("stopTracker").onclick=()=>lumora.set({_session_tracking:null,_session_arm:null});
   $("trackerProtocol").onchange=()=>{
     const isPsn=$("trackerProtocol").value==="psn";
-    $("psnOptions").hidden=!isPsn;
-    $("trackerPort").value=isPsn?56565:9462;
+    $("psnOptions").hidden=$("trackerProtocol").value==="json";
+    const nat=$("trackerProtocol").value==="natnet";
+    $("psnGroup").value=nat?"239.255.42.99":isPsn?"236.10.10.10":"";
+    $("trackerPort").value=nat?1511:isPsn?56565:9462;
   };
   $("trackerTransform").onclick=()=>{
     try{
@@ -194,7 +251,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const mapping=JSON.parse(editor.value),axes=values("trackerAxes"),offset=values("trackerOffset");
       if(axes.length!==3||!axes.every(v=>Number.isInteger(v)&&Math.abs(v)>=1&&Math.abs(v)<=3)||new Set(axes.map(Math.abs)).size!==3||
         offset.length!==3||!offset.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))throw Error("Use signed axes 1, 2, 3 once each, and three metre offsets");
-      mapping.tracking_transform={axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+      mapping.tracking_transform={...mapping.tracking_transform,axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
       tell("External coordinate transform set in draft. Apply to validate.");
     }catch(error){tell(error.message);}
   };
@@ -250,9 +307,121 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("stopGeometry").onclick=()=>stopGeometry();
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
+  let movie=null,movieSettings={};
+  function movieSlot(){
+    // Stop remains available while this tab has unsaved edits.
+    const names=[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
+      .filter(l=>l?.kind==="stream").map(l=>l.source))];
+    const slot=names.indexOf($("movieName").value);
+    return slot>=0&&slot<4?"_session_movie_"+slot:null;
+  }
+  function readMovie(){
+    const name=$("movieName").value,token=shows?.source?.token;
+    const item=movieSettings[movieSlot()],legacy=movieSettings._session_movies;
+    if(item&&item.name===name&&item.token===token)return item.command;
+    return legacy&&legacy.token===token&&Object.hasOwn(legacy.files??{},name)?legacy.files[name]:null;
+  }
+  function sendMovie(disarm){
+    const changes=disarm?{_session_arm:null}:{};
+    if(shows?.source?.input==="multiple"){
+      const slot=movieSlot();
+      if(!slot){tell("Choose a source name in the applied mapping.");return;}
+      const item={token:shows.source.token,name:$("movieName").value,command:movie};
+      lumora.set({...changes,[slot]:item});
+    }else lumora.set({...changes,_session_video:movie});
+  }
+  function syncMovie(){
+    const next=readMovie();
+    if(movie?.id!==next?.id&&next)$("moviePath").value=next.path??"";
+    movie=next;
+    $("moviePause").textContent=movie?.paused?"Resume":"Pause";
+  }
+  $("movieName").oninput=()=>{
+    syncMovie();
+    $("moviePath").value=movie?.path??"";
+    refreshSource();
+  };
+  $("movieLoss").onchange=()=>{
+    try{
+      const m=JSON.parse(editor.value);m.loss=$("movieLoss").value;
+      editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
+    }catch(error){tell(error.message);}
+  };
+  $("findNdi").onclick=()=>{
+    if(validated()&&shows?.source?.required&&$("movieInput").value==="ndi")
+      lumora.set({_session_ndi:{token:shows.source.token,id:newToken()}});
+  };
+  $("listShared").onclick=()=>{
+    if(validated()&&shows?.source?.required)
+      lumora.set({_session_shared:{token:shows.source.token,id:newToken()}});
+  };
+  $("listCameras").onclick=()=>{
+    if(validated()&&shows?.source?.required)
+      lumora.set({_session_cameras:{token:shows.source.token,id:newToken()}});
+  };
+  $("moviePlay").onclick=()=>{
+    if(!validated()||!["file","multiple"].includes(shows?.source?.input))return;
+    const crop=$("movieCrop").value.trim();
+    const input=$("movieInput").value,address=input==="network"?$("liveUrl").value:"";
+    $("liveUrl").value="";
+    if(input==="network"&&!/^(rtsp|srt|udp):[/][/][A-Za-z0-9_.:-]+([/][A-Za-z0-9_./-]*)?$/.test(address)){
+      tell("Use a live address without credentials or query parameters");return;
+    }
+    if(input==="camera"&&$("cameras").selectedIndex<0){tell("List and select a camera");return;}
+    if(input==="shared"&&$("shared").selectedIndex<0){tell("List and select a shared picture");return;}
+    if(input==="ndi"&&!$("ndiNames").value){tell("Find and select a sender");return;}
+    if(input==="shared"||input==="ndi"){
+      const max=shows.source.input==="multiple"?127:256;
+      if(["movieWidth","movieHeight"].some(id=>!Number.isInteger(+$(id).value)||+$(id).value<1||+$(id).value>max)){
+        tell("Choose shared output width and height from 1 to "+max+".");return;
+      }
+    }
+    movie={token:shows.source.token,id:newToken(),input,address,
+      ndi_name:input==="ndi"?$("ndiNames").value:undefined,
+      listing:input==="shared"?shows.source.listing:undefined,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
+      path:input==="file"?$("moviePath").value:"",
+      width:+$("movieWidth").value,height:+$("movieHeight").value,
+      seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
+      loop:$("movieLoop").checked,paused:false};
+    $("moviePause").textContent="Pause";
+    sendMovie(true);
+  };
+  $("moviePause").onclick=()=>{
+    if(!movie||movie.token!==shows?.source?.token)return;
+    movie={...movie,paused:!movie.paused};
+    $("moviePause").textContent=movie.paused?"Resume":"Pause";
+    sendMovie(false);
+  };
+  $("movieStop").onclick=()=>{movie=null;sendMovie(shows?.source?.input!=="multiple");};
   function refreshSource(){
     const source=shows?.source, native=source?.input==="tcp", draftNative=$("streamInput").value==="tcp";
-    $("nativeMedia").hidden=!draftNative;$("browserMedia").hidden=draftNative;
+    $("nativeMedia").hidden=!draftNative;$("browserMedia").hidden=$("streamInput").value!=="browser";
+    $("names").hidden=$("streamInput").value!=="multiple";
+    $("fileMedia").hidden=!["file","multiple"].includes($("streamInput").value);
+    $("moviePlay").disabled=!validated()||!["file","multiple"].includes(source?.input);
+    $("moviePause").disabled=!movie||movie.input!=="file"||movie.token!==source?.token;
+    $("ndiStatus").textContent=source?.ndi_status??"";
+    const ndiNames=source?.ndi_names??[];
+    if($("ndiNames").dataset.list!==JSON.stringify(ndiNames)){
+      const selected=$("ndiNames").value;
+      $("ndiNames").dataset.list=JSON.stringify(ndiNames);
+      $("ndiNames").replaceChildren(new Option("Select sender",""),...ndiNames.map(name=>new Option(name,name)));
+      if(ndiNames.includes(selected))$("ndiNames").value=selected;
+    }
+    $("sharedStatus").textContent=source?.shared??"";
+    const senders=source?.senders??[];
+    if($("shared").dataset.list!==JSON.stringify(senders)||$("shared").dataset.generation!==(source?.listing??"")){
+      $("shared").dataset.generation=source?.listing??"";
+      $("shared").dataset.list=JSON.stringify(senders);
+      $("shared").replaceChildren(...senders.map((name,i)=>new Option(name,String(i))));
+      $("shared").selectedIndex=-1;
+    }
+    $("scan").textContent=source?.scan??"";
+    const devices=source?.cameras??[];
+    if($("cameras").dataset.list!==JSON.stringify(devices)){
+      $("cameras").dataset.list=JSON.stringify(devices);
+      $("cameras").replaceChildren(...devices.map((name,i)=>new Option(name,String(i))));
+    }
     $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||native||!!source.publisher||!validated()||!!videoRun;
     $("stopVideo").disabled=!videoRun;
     $("startMedia").disabled=!validated()||!source?.required||!native||source.port!==null;
@@ -260,7 +429,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("mediaPort").disabled=native&&source.port!==null;
     if(native&&source.port!==null)$("mediaPort").value=source.port;
     $("mediaDetails").value=native&&source.port!==null?"127.0.0.1:"+source.port+"\nLMP1 token: "+source.token+"\nRGBA8, up to 256 × 256":"Start receiver to obtain the local bridge token.";
-    $("sourceStatus").textContent=source?.error??(source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
+    $("sourceStatus").textContent=source?.error??(["file","multiple"].includes(source?.input)?(source.ready?"File "+source.size.join(" × "):"Waiting for video"):source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
   }
   $("streamInput").onchange=()=>{
     try{const mapping=JSON.parse(editor.value);mapping.stream_input=$("streamInput").value;budget(mapping);
@@ -305,7 +474,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("addStream").onclick=()=>{
     try{
       const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
-      mapping.layers.push({kind:"stream",blend:"over"});budget(mapping);
+      mapping.layers.push({kind:"stream",blend:"over",...(mapping.stream_input==="multiple"?{source:$("movieName").value}:{})});budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();tell("Video layer added. Apply mapping before sampling.");
     }catch(e){tell(e.message);}
   };
@@ -360,7 +529,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       budget(mapping);
       stopVideo();stopGeometry();
       dirty=false; saved=mapping;pending=newToken();
-      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
+      lumora.set({mapping,_session_movies:null,_session_movie_0:null,_session_movie_1:null,_session_movie_2:null,_session_movie_3:null,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
       workerPending=null;draw();
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
@@ -393,6 +562,66 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     budget(mapping);
     editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
   }
+  $("realCells").onclick=()=>{
+    try{
+      const targets=[],centres=[];
+      for(const unit of geometry.filter(u=>u.selected)){
+        const cells=shows?.rig.find(f=>f.id===unit.id)?.cells??[];
+        if(!cells.length)throw Error("No RGB cells for fixture "+unit.number);
+        for(const n of cells){
+          const point=unit.centres?.find(row=>row[0]===n);
+          if(!point)throw Error("No imported cell position for "+unit.number+"."+n);
+          const last=targets.at(-1);
+          if(last&&last.id===unit.id&&last.first+last.count===n)last.count++;
+          else targets.push({id:unit.id,first:n,count:1});
+          centres.push(point.slice(1).map(v=>+v.toFixed(6)));
+        }
+      }
+      if(!targets.length)throw Error("Select placed fixtures with imported cell positions");
+      appendDraft({targets,centres});
+      tell("Cell positions captured. Rebuild the strip after moving the fixtures.");
+    }catch(error){tell(error.message);}
+  };
+  $("byDensity").onclick=()=>{
+    try{
+      const first=Number($("first").value)||1,length=+$("metres").value,per_metre=+$("density").value;
+      if(!(length>0&&per_metre>0&&Math.round(length*per_metre)>0))throw Error("Check strip length and density");
+      appendDraft({targets:[{id:$("fixture").value,first,length,per_metre}]});
+      tell(Math.round(length*per_metre)+" cells added. Apply to validate.");
+    }catch(error){tell(error.message);}
+  };
+  $("sendStart").onclick=()=>{
+    try{
+      if(!validated()||!shows?.geometry?.ready)throw Error("Start desk placement tracking first");
+      lumora.set({_session_psn_out:{enabled:true,token:shows.geometry.token,
+        interface:$("sendInterface").value.trim(),destination:$("sendDest").value.trim(),
+        port:+$("sendPort").value,markers:JSON.parse($("sendMarkers").value)}});
+    }catch(error){tell(error.message);}
+  };
+  $("sendStop").onclick=()=>lumora.set({_session_psn_out:null});
+  $("addShader").onclick=()=>{
+    try{
+      const m=JSON.parse(editor.value);m.renderer="gpu";
+      m.layers.push({kind:"shader",expression:"vec4f(place.x, place.y, 0.5 + 0.5 * sin(time * tempo / 60.0), values.w)",values:[0,0,0,0]});
+      budget(m);editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
+      tell("Review the WGSL colour expression before Apply. No loops or resource access.");
+    }catch(error){tell(error.message);}
+  };
+  $("allowShader").onclick=()=>{
+    if(validated()&&shows?.shader)lumora.set({_session_shader:shows.shader,_session_arm:null});
+  };
+  $("zoneAdd").onclick=()=>{
+    try{
+      const m=JSON.parse(editor.value),layer=+$("zoneLayer").value;
+      const zone={layer,target:$("zoneTarget").value,shape:$("zoneShape").value,
+        size:$("zoneSize").value.split(",").map(Number),edge:+$("zoneEdge").value};
+      const motion=m.tracking_transform??={};
+      motion.zones=[...(motion.zones??[]).filter(z=>z.layer!==layer),zone];
+      motion.on_loss=$("zoneLoss").value;budget(m);
+      editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
+      tell("Zone added. Bind the target in tracking or start placement tracking after Apply.");
+    }catch(error){tell(error.message);}
+  };
   $("placed").onclick=()=>{
     try{const strip=placedStrip(geometry,shows?.rig??[]);appendDraft(strip);tell(strip.points.length+" placed RGB fixtures added from current show coordinates. Apply to validate.");}
     catch(e){tell(e.message);}
@@ -512,6 +741,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("status").textContent=pending!==null?"Validating mapping…":shows?(shows.error??(active?"Armed · "+shows.pixels+" pixels":"Preview only · "+shows.pixels+" pixels")):"Waiting for pixelmap";
     if(shows?.preview?.length&&shows.preview.length<shows.pixels)$("status").textContent+=" · "+shows.preview.length+" preview samples";
     const renderer=shows?.renderer;
+    $("allowShader").disabled=!validated()||!shows?.shader;
     $("rendererStatus").textContent=renderer?.reason??(renderer?.effective?renderer.effective.toUpperCase()+" active":"");
     const canvas=$("preview"), w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight), ratio=Math.min(devicePixelRatio||1,2);
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);}
@@ -544,6 +774,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   new ResizeObserver(draw).observe($("preview"));
   lumora.on(({settings,shows:next,sending,geometry:places=[]})=>{
     geometry=places;
+    $("sendStatus").textContent=next?.psn_out?"Sending desk positions":"Off or no live output";
+    $("sendStart").disabled=!sending||!next?.geometry?.ready;
     receivedMapping=settings.mapping??null;
     currentConfig=settings._session_config??null;
     if(pending!==null&&next?.configuration===pending&&currentConfig===pending)pending=null;
@@ -551,6 +783,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       saved=settings.mapping??null;reset();started=true;
     }
     shows=next;
+    movieSettings=settings;
+    if(shows?.source?.input==="multiple")syncMovie();
     const serialized=JSON.stringify(shows?.rig??[]);
     if(serialized!==catalog){
       const chosen=$("fixture").value;catalog=serialized;

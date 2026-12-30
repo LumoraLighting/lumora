@@ -456,3 +456,94 @@ fn plugins_can_follow_what_goes_on() {
     assert!(start.elapsed() < Duration::from_secs(3));
     assert!(two.is_lost());
 }
+
+#[test]
+fn turned_bar_and_moved_matrix_in_metres() {
+    use lumora_desk::{runner::cell_world, show::Place};
+    let mut at = Place {
+        x: 1.,
+        y: 2.,
+        z: 3.,
+        rz: 90.,
+        ..Place::default()
+    };
+    assert_eq!(cell_world(at, [0.25, 0., 0.]), [1., 2.25, 3.]);
+    assert_eq!(cell_world(at, [0.25, 0.5, 0.]), [0.5, 2.25, 3.]);
+    at.x = 4.;
+    at.rx = 90.;
+    assert_eq!(cell_world(at, [0., 0.5, 0.]), [4., 2., 3.5]);
+}
+
+#[test]
+fn indexed_values_survive_idle_and_patch_then_release_on_same_socket() {
+    use lumora_engine::pixelwire::Dictionary;
+    use serde_json::{json, Value};
+    let stage = Stage::new("indexed patch dry");
+    let mut desk = Desk::open(stage.play("a.json", &[]));
+    desk.say("plugin pixels values\n");
+    desk.until("can connect");
+    let address: Value =
+        serde_json::from_slice(&std::fs::read(file(&stage, "pixels")).unwrap()).unwrap();
+    let socket =
+        TcpStream::connect(("127.0.0.1", address["port"].as_u64().unwrap() as u16)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut exchange = |header: Value, body: &[u8]| {
+        writeln!(reader.get_mut(), "{header}").unwrap();
+        reader.get_mut().write_all(body).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["Ok"].clone()
+    };
+    assert_eq!(
+        exchange(json!({"lumora":40,"key":address["key"]}), &[])["pixelwire"],
+        "LPX1"
+    );
+    let keys = vec![("iforte-ltx-01".to_string(), "dimmer".to_string())];
+    let map = serde_json::to_vec(&keys).unwrap();
+    let epoch = [2u8; 16];
+    assert_eq!(
+        exchange(
+            json!({"SetBatch":{"PixelMap":{"bytes":map.len(),"epoch":epoch}}}),
+            &map
+        ),
+        "Done"
+    );
+    let dict = Dictionary::new(keys).unwrap();
+    let mut send = |sequence: u64, kind: u8, payload: &[u8]| {
+        let mut frame = b"LPX1".to_vec();
+        frame.push(kind);
+        frame.extend(epoch);
+        frame.extend(dict.digest());
+        frame.extend(sequence.to_be_bytes());
+        frame.extend(payload);
+        assert_eq!(
+            exchange(
+                json!({"SetBatch":{"PixelFrame":{"bytes":frame.len()}}}),
+                &frame
+            ),
+            "Done"
+        );
+    };
+    send(1, 1, &[0, 1, 0, 0, 0xff, 0xff]);
+    std::thread::sleep(Duration::from_millis(2500));
+    desk.say("patch 1 20.1\n");
+    let observer = join(&stage, &mut desk, "reader", "");
+    let read = || {
+        let Answer::Values { plain, .. } = observer.request(&Request::Ask(Ask::Values)).unwrap()
+        else {
+            panic!()
+        };
+        plain.get("iforte-ltx-01", "dimmer")
+    };
+    assert_eq!(read(), Some(65535));
+    send(2, 1, &[0, 1, 0, 0, 0x12, 0x34]);
+    assert_eq!(read(), Some(0x1234));
+    desk.say("unpatch 3\n");
+    let _after = join(&stage, &mut desk, "after", "");
+    send(3, 3, &[0; 4]);
+    assert_ne!(read(), Some(0x1234));
+    assert!(exchange(json!({"Ask":"Look"}), &[]).is_object());
+}

@@ -5,6 +5,7 @@
 //! its own, which it sends with everything it asks. `API.md` says how they ask,
 //! [`crate::mcp`] is the way for AI, and [`crate::web`] is where they come in.
 
+use crate::words::Taken;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -110,19 +111,24 @@ pub enum Want {
 
 /// The right that a command needs. An error if no program may do it.
 pub fn needs(line: &str) -> Result<Right, String> {
-    if let Some(lines) = crate::words::translate(line)? {
+    needs_beside(line, &Taken::default())
+}
+
+/// [`needs`] on a desk with these attributes.
+pub fn needs_beside(line: &str, taken: &Taken) -> Result<Right, String> {
+    if let Some(lines) = crate::words::translate_beside(line, taken)? {
         // Canonical actions never contain operator-only words, except for an
         // already valid legacy command with Please removed.
         let mut right = Right::Look;
         for command in lines {
-            right = right.max(needs_plain(&command)?);
+            right = right.max(needs_plain(&command, taken)?);
         }
         return Ok(right);
     }
-    needs_plain(line)
+    needs_plain(line, taken)
 }
 
-fn needs_plain(line: &str) -> Result<Right, String> {
+fn needs_plain(line: &str, taken: &Taken) -> Result<Right, String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let Some(word) = words.first() else {
         // As Enter in the terminal.
@@ -148,7 +154,7 @@ fn needs_plain(line: &str) -> Result<Right, String> {
         _ => words.len(),
     };
     if inner < words.len() {
-        needs(&words[inner..].join(" "))?;
+        needs_beside(&words[inner..].join(" "), taken)?;
     }
     if *word == "network" {
         return Err("only the person at the computer can turn a network off or on".into());
@@ -375,6 +381,7 @@ impl Apps {
                 // Other than those of a page and of macros.
                 let gesture = (1 << 62) | (hasher.finish() >> 2);
                 let may = app.may;
+                let taken = runner.taken();
                 let allowed = |line: &str| {
                     if is_give(line) {
                         return Err("other programs cannot give a programmer".to_string());
@@ -385,7 +392,7 @@ impl Apps {
                     if changes_timeline(line) {
                         return Err("other programs cannot change timelines".to_string());
                     }
-                    match needs(line)? {
+                    match needs_beside(line, &taken)? {
                     right if right <= may => Ok(()),
                     right => Err(format!(
                         "this needs the right to {}, and {name} may only {}. The user can change that under Settings",
@@ -417,7 +424,7 @@ fn actions_for(may: Right) -> Value {
             // Some words both tell and change.
             false if a.kind == Kind::Tell => Right::Look,
             // Forms contain placeholders, not actual operator commands.
-            false => needs_plain(a.form).ok()?,
+            false => needs_plain(a.form, &Taken::default()).ok()?,
         };
         let about = crate::actions::more(a.word());
         (right <= may).then(
