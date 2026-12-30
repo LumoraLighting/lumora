@@ -343,7 +343,7 @@ function groupSheet(body, o) {
 // A designer follows a set of operator identities, without changing their
 // selections or merging programmers. Named viewing groups are per browser.
 function designerSheet(body) {
-  const box = make("div", "many fixture-sheets");
+  const box = make("div", "many fixture-sheets designer");
   const controls = make("div", "row");
   const owners = make("select");
   owners.multiple = true; owners.size = 3; owners.ariaLabel = "Operators to follow";
@@ -370,49 +370,56 @@ function designerSheet(body) {
   const follow=()=> shownGroup ?? picked();
   const summary=make("div","row"), count=make("small");
   controls.append(owners,groups,name,save,family,compact.e,prev,next);
-  const assignment=make("div","row"), assignList=make("select");assignList.ariaLabel="Designer assignment";
-  const attributes=make("select");attributes.ariaLabel="Assigned attribute";
-  const value=field("Assigned value",{placeholder:"0–100 or 45deg",size:9});
-  value.ariaLabel="Assigned value";
-  const set=button("Set preview",()=>{if(chosenRequest&&attributes.value&&value.value.trim()&&!/\s/.test(value.value.trim()))run(`delegate set ${chosenRequest} ${attributes.value} ${value.value.trim()}`);});
-  const gel=field("Gel book and number",{placeholder:"Book number"});
-  const gelApply=button("Apply gel",()=>{if(chosenRequest&&gel.value.trim()) run(`delegate gel ${chosenRequest} ${gel.value.trim()}`);});
-  const done=button("Done",()=>{if(chosenRequest) run(`delegate done ${chosenRequest}`);});
-  const cancel=button("Cancel",()=>{if(chosenRequest) run(`delegate cancel ${chosenRequest}`);});
+  const assignment=make("div","designer-assignment"), assignList=make("select");assignList.ariaLabel="Designer assignment";
+  const done=button("Done",()=>{if(chosenRequest) run(`delegate done ${chosenRequest}`);},"finish done");
+  const cancel=button("Cancel",()=>{if(chosenRequest) run(`delegate cancel ${chosenRequest}`);},"finish");
+  const finish=make("div","designer-finish");finish.append(done,cancel);
+  const outcome=make("small");
+  const another=button("Open next assignment",()=>{
+    const next=(state.delegations??[]).find(actionable)?.id;
+    if(next){chosenRequest=next;requestSignature="";renderAssignments();}
+  },"finish");
+  const tools=designerTools();
   const askFamily=sheetSelect("Delegate family",[["color","Color"],["position","Position"],["intensity","Intensity"],["beam","Beam"]]);
   const recipient=field("Designer account",{placeholder:"Designer (blank: sole Look user)"});
   const request=button("Delegate selected",()=>run(`delegate request ${askFamily.value}${recipient.value.trim()?" to "+recipient.value.trim():""}`));
   const grant=make("div","row");grant.append(askFamily,recipient,request);
-  assignment.append(assignList,attributes,value,set,gel,gelApply,done,cancel);
+  assignment.append(assignList,finish,outcome,another,tools.e);
   const scroll=make("div","scroll fixture-sheet-grid");
   const table=make("table");scroll.append(table);
-  box.append(controls,summary,grant,assignment,count,scroll);body.append(box);
+  box.append(assignment,grant,controls,summary,count,scroll);body.append(box);
   const ownerOf=p=>p.owner===null?"Desk":p.owner;
+  // Who may do what is Lumora's answer: `tools`, `may_done` and `may_cancel`.
+  const actionable=r=>r.may_edit||r.may_done;
+  // Only the first assignment opens by itself. After that the shown one stays,
+  // also when it is over, so that no tap or drag lands on another.
+  let opened=false;
   const renderAssignments=()=>{
     const requests=state.delegations??[];
-    const key=JSON.stringify(requests);
+    const key=JSON.stringify(requests.map(r=>[r.id,r.family,r.programmer,r.designer,r.status,r.edited,r.time,r.may_edit,r.may_done]));
     if(requestSignature!==key){
       requestSignature=key;
       assignList.replaceChildren(new Option("Choose assignment",""),...requests.map(r=>new Option(`${r.family} · P${r.programmer} → ${r.designer} · ${r.status} (${r.edited} edits)${r.time?` · ${r.time.list_name??"deleted list"} cue ${r.time.cue??"deleted"} time ${r.time.up}/${r.time.down}${r.time.delay==null?"":` delay ${r.time.delay}`}`:""}`,r.id)));
       if(!requests.some(r=>r.id===chosenRequest)) chosenRequest="";
-      if(!chosenRequest) chosenRequest=requests.find(r=>r.may_edit)?.id??"";
+      if(!opened){
+        chosenRequest=requests.find(actionable)?.id??"";
+        opened=Boolean(chosenRequest);
+      }
       assignList.value=chosenRequest;
     }
     const r=requests.find(r=>r.id===chosenRequest);
-    const attrs=r?.attributes??[];
-    if(JSON.stringify([...attributes.options].map(x=>x.value))!==JSON.stringify(attrs)){
-      const old=attributes.value;
-      attributes.replaceChildren(...attrs.map(a=>new Option(a,a)));
-      if(attrs.includes(old)) attributes.value=old;
-    }
-    set.disabled=attributes.disabled=value.disabled=!r?.may_edit;
-    gel.hidden=gelApply.hidden=r?.family!=="color";
-    gel.disabled=gelApply.disabled=!r?.may_edit;
+    tools.draw(r);
+    // Disabled rather than gone, so that nothing moves up under a finger.
+    finish.hidden=!opened;
+    another.hidden=r?.status==="pending"||!requests.some(actionable);
     done.disabled=!r?.may_done;cancel.disabled=!r?.may_cancel;
+    setText(outcome,!r?"":r.status==="pending"
+      ?(r.time&&!r.may_done&&r.may_edit?"Proposed cue times wait for the Done of the one who asked.":"")
+      :`This assignment is ${r.status}. ${r.report??""}`);
     grant.hidden=Boolean(state.you&&state.you.role!=="change");
     request.disabled=!state.selection?.length;
   };
-  assignList.addEventListener("change",()=>{chosenRequest=assignList.value;renderAssignments();});
+  assignList.addEventListener("change",()=>{chosenRequest=assignList.value;opened=true;renderAssignments();});
   const render=data=>{
     snapshot=data;
     if(!data){table.replaceChildren();setText(count,"Loading designer view…");return;}
