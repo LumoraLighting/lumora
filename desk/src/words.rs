@@ -134,7 +134,10 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
                 return Err(wrong("delegate"));
             }
             let family = crate::palettes::Family::parse(words[at - 1])?;
-            let choose = selection(&words[..at - 1])?;
+            let choose = match &words[..at - 1] {
+                ["group", n, "reference"] if number(n) => format!("f-reference {n}"),
+                chosen => selection(chosen)?,
+            };
             let recipient = match &words[at + 1..] {
                 [] => String::new(),
                 ["to", rest @ ..] if !rest.is_empty() => {

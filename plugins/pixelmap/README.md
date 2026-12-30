@@ -152,7 +152,9 @@ absolute ffmpeg executable before starting Lumora. Add a video layer, choose
 File via ffmpeg and Apply. Enter an absolute local path (MP4, MOV, MKV, WebM,
 AVI, MPEG, FLV or Ogg, up to 3840 × 2160). Optionally crop in source pixels
 with x,y,width,height. Set the output to the sampling grid you need, up to
-1024 × 1024 on CPU or 256 × 256 with GPU or workers. Decoding uses 30 fps.
+1024 × 1024 on CPU or 256 × 256 with GPU or workers. Playback targets 30 fps. A decoder that cannot keep up plays the file more
+slowly. If no complete frame arrives for 1.25 seconds during playback, Lumora
+stops the decoder and releases the output. Pause holds the current frame.
 Choose Loop before Play. Play / Jump restarts at the specified seconds and
 requires arming again. Pause holds the picture. Stop, end of file or decoder
 loss releases output. Paths and playback commands are session-only.

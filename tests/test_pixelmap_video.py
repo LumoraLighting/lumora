@@ -1,4 +1,5 @@
 """No installed decoder, camera, service or output device required."""
+import json
 import tempfile
 import threading
 import time
@@ -16,6 +17,7 @@ class Decoder:
         self.stdout = self
         self.frames = [bytes((255, 0, 0, 255))]
         self.stopped = threading.Event()
+        self.blocked = threading.Event()
 
     def __enter__(self):
         return self
@@ -29,11 +31,19 @@ class Decoder:
     def read(self, size):
         if self.frames:
             return self.frames.pop()
+        self.blocked.set()
         self.stopped.wait(3)
         return b""
 
     def poll(self):
         return 0 if self.stopped.is_set() else None
+
+
+class InstallationTests(unittest.TestCase):
+    def test_missing_ffmpeg(self):
+        with patch.object(video.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "Install ffmpeg.*LUMORA_FFMPEG"):
+                video.programs()
 
 
 class FileTests(unittest.TestCase):
@@ -46,7 +56,7 @@ class FileTests(unittest.TestCase):
                             loop=True, crop=[1, 2, 20, 20], id="a")
         self.decoder = Decoder()
         for key, value in (("programs", ("ffmpeg", "ffprobe")),
-                           ("subprocess.run", Mock(stdout=b"3840,2160")),
+                           ("subprocess.run", Mock(stdout=json.dumps({"streams":[{"width":3840,"height":2160}]}))),
                            ("subprocess.Popen", self.decoder)):
             mock = patch("plugins.pixelmap.video." + key, return_value=value)
             setattr(self, key.split(".")[-1], mock.start())
@@ -62,9 +72,74 @@ class FileTests(unittest.TestCase):
                          dict(crop=[1, 2, 3840, 2160]), dict(seconds=-1)):
             with self.assertRaises(ValueError):
                 video.command({**self.request, **override}, 1024)
-        self.run.return_value.stdout = b"3841,2160"
+        self.run.return_value.stdout = json.dumps({"streams":[{"width":3841,"height":2160}]})
         with self.assertRaises(ValueError):
             video.command(self.request, 1024)
+
+    def test_probe_uses_first_stream_ignoring_programs_and_rotation(self):
+        stream = {"height":1080, "width":1920}
+        for report in ({"programs":[{"streams":[stream]}], "streams":[stream]},
+                       {"streams":[dict(stream, side_data_list=[{"rotation":90}])]}):
+            self.run.return_value.stdout = json.dumps(report).encode()
+            args = video.command(dict(self.request,crop=None),1024)
+            self.assertIn("fps=30,crop=1920:1080:0:0:exact=1,scale=1:1",args)
+            probe = self.run.call_args.args[0]
+            self.assertEqual(probe[probe.index("-of")+1],"json")
+        for invalid in (b"{}",b'{"streams":[]}',b'{"streams":[{"width":true,"height":10}]}'):
+            self.run.return_value.stdout = invalid
+            with self.assertRaisesRegex(ValueError,"dimensions"):
+                video.command(self.request,1024)
+
+    def test_unc_variants_rejected_before_file_access(self):
+        with patch.object(Path,"is_file") as check:
+            for path in (r"/\server\share\a.mp4",r"\/server/share/a.mp4",
+                         r"\\server\share\a.mp4","//server/share/a.mp4"):
+                with self.assertRaisesRegex(ValueError,"local video"):
+                    video.command(dict(self.request,path=path),1024)
+            check.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_slow_decoder_emits_exact_rgba_then_close_kills(self):
+        waiting, proceed = threading.Event(),threading.Event()
+        read = self.decoder.read
+        def delayed(size):
+            waiting.set()
+            proceed.wait(2)
+            return read(size)
+        self.decoder.read = delayed
+        self.decoder.frames = [bytes([12,34,56,78])]
+        source = video.FileVideo(self.request,1024)
+        self.addCleanup(source.close)
+        self.addCleanup(proceed.set)
+        self.assertTrue(waiting.wait(1))
+        with patch.object(video.time,"monotonic",return_value=source.started+4):
+            self.assertIsNone(source.poll())
+        proceed.set()
+        self.assertTrue(self.decoder.blocked.wait(1))
+        self.assertEqual(source.poll(),(1,1,bytes([12,34,56,78])))
+        source.close()
+        self.assertTrue(self.decoder.stopped.wait(.5))
+        source.thread.join(1)
+        self.assertFalse(source.thread.is_alive())
+
+    def test_pause_resume_and_stall_after_first_frame(self):
+        source = video.FileVideo(self.request,1024)
+        self.addCleanup(source.close)
+        self.assertTrue(self.decoder.blocked.wait(1))
+        arrived = source.latest[0]
+        source.pause(True)
+        with patch.object(video.time,"monotonic",return_value=arrived+8) as now:
+            self.assertEqual(source.poll(),(1,1,bytes([255,0,0,255])))
+            self.assertFalse(self.decoder.stopped.is_set())
+            source.pause(False)
+            now.return_value = arrived+9.2
+            self.assertIsNotNone(source.poll())
+            now.return_value = arrived+9.3
+            with self.assertRaisesRegex(ValueError,"stalled"):
+                source.poll()
+        self.assertTrue(self.decoder.stopped.wait(.5))
+        source.thread.join(1)
+        self.assertFalse(source.thread.is_alive())
 
     def test_broken_and_stalled(self):
         self.decoder.frames = [b"x"]
