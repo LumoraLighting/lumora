@@ -436,6 +436,9 @@ when another show is opened.
   Go selects a valid cue/list; Stop and Resume idempotently pause/resume
   global playback after validating any addressed cue/list. Load is rejected
   explicitly (the engine has no separate next-cue load).
+- A message equal (command, cue and list) to any carried out from the same
+  input in the last 40 ms is dropped. At most 8 are carried out in any 40 ms.
+  Drops are said in the status, at most once in 40 ms.
 - Only the desk with the light acts or sends. Received Go is not echoed.
   Local cue starts and observed follow transitions send cue and list
   numbers. An output that fails is reported and retried at the next send;
