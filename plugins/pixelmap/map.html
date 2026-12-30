@@ -329,7 +329,14 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     }
     if(input==="camera"&&$("cameras").selectedIndex<0){tell("List and select a camera");return;}
     if(input==="shared"&&$("shared").selectedIndex<0){tell("List and select a shared picture");return;}
-    movie={token:shows.source.token,id:newToken(),input,address,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
+    if(input==="shared"){
+      const max=shows.source.input==="multiple"?127:256;
+      if(["movieWidth","movieHeight"].some(id=>!Number.isInteger(+$(id).value)||+$(id).value<1||+$(id).value>max)){
+        tell("Choose shared output width and height from 1 to "+max+".");return;
+      }
+    }
+    movie={token:shows.source.token,id:newToken(),input,address,
+      listing:input==="shared"?shows.source.listing:undefined,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
       path:input==="file"?$("moviePath").value:"",
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
@@ -353,9 +360,11 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("moviePause").disabled=!movie||movie.input!=="file"||movie.token!==source?.token;
     $("sharedStatus").textContent=source?.shared??"";
     const senders=source?.senders??[];
-    if($("shared").dataset.list!==JSON.stringify(senders)){
+    if($("shared").dataset.list!==JSON.stringify(senders)||$("shared").dataset.generation!==(source?.listing??"")){
+      $("shared").dataset.generation=source?.listing??"";
       $("shared").dataset.list=JSON.stringify(senders);
       $("shared").replaceChildren(...senders.map((name,i)=>new Option(name,String(i))));
+      $("shared").selectedIndex=-1;
     }
     $("scan").textContent=source?.scan??"";
     const devices=source?.cameras??[];

@@ -1,4 +1,5 @@
 """Optional local texture sharing. Import only after explicit discovery."""
+from array import array
 import importlib
 import sys
 import time
@@ -7,16 +8,40 @@ import time
 def resize(raw, w, h, width, height, bgra=False):
     if len(raw) != w*h*4 or not 1 <= w <= 4096 or not 1 <= h <= 4096:
         raise ValueError("Invalid shared frame")
-    out = bytearray(width*height*4)
-    for y in range(height):
-        row = (y*h//height)*w
-        for x in range(width):
-            at = (row+x*w//width)*4
-            i = (y*width+x)*4
-            out[i:i+4] = raw[at:at+4]
-            if bgra:
-                out[i],out[i+2] = out[i+2],out[i]
-    return width,height,bytes(out)
+    if (w,h) == (width,height):
+        rgba = bytes(raw)
+    else:
+        pixels = memoryview(raw).cast("I")
+        columns = [x*w//width for x in range(width)]
+        rgba = array("I",(pixels[row+x] for y in range(height)
+                          for row in [(y*h//height)*w] for x in columns)).tobytes()
+    if bgra:
+        swapped = bytearray(rgba)
+        swapped[0::4], swapped[2::4] = rgba[2::4], rgba[0::4]
+        rgba = bytes(swapped)
+    return width,height,rgba
+
+
+class SpoutContext:
+    """The plugin polls all receivers on one thread with one current context."""
+    owner = None
+    users = 0
+
+    @classmethod
+    def acquire(cls, client):
+        if not cls.users:
+            if not client.createOpenGL():
+                client.closeOpenGL()
+                raise ValueError("Cannot create Spout OpenGL context")
+            cls.owner = client
+        cls.users += 1
+
+    @classmethod
+    def release(cls):
+        cls.users -= 1
+        if not cls.users:
+            owner, cls.owner = cls.owner, None
+            owner.closeOpenGL()
 
 
 class Directory:
@@ -32,6 +57,8 @@ class Directory:
             self.api = importlib.import_module("syphon" if self.mac else "SpoutGL")
             if self.mac:
                 self.directory = self.api.SyphonServerDirectory()
+                # Both .servers and explicit updates pump the Cocoa run loop.
+                self.directory.run_loop_interval = 0.0
                 self.items = [(f"{s.app_name} · {s.name}", s) for s in self.directory.servers]
             else:
                 with self.api.SpoutReceiver() as receiver:
@@ -53,14 +80,19 @@ class Directory:
 class Receiver:
     def __init__(self, directory, request, limit):
         self.client = None
+        self.context = False
+        self.error = None
         self.frame = None
         self.seen = time.monotonic()
         self.width, self.height = request.get("width"),request.get("height")
         self.directory = directory
         index = request.get("sender")
-        if (not directory or type(index) is not int or not 0 <= index < len(directory.items)
-                or any(type(n) is not int or not 1 <= n <= min(limit,256)
-                       for n in (self.width,self.height))):
+        maximum = min(limit,256)
+        if any(type(n) is not int or not 1 <= n <= maximum for n in (self.width,self.height)):
+            self.error = f"Choose shared output width and height from 1 to {maximum}."
+            return
+        if not directory or type(index) is not int or not 0 <= index < len(directory.items):
+            self.error = "Choose a sender from the current shared picture list."
             return
         self.sender = directory.items[index][1]
         try:
@@ -68,6 +100,8 @@ class Receiver:
                 self.client = directory.api.SyphonMetalClient(self.sender)
             else:
                 self.client = directory.api.SpoutReceiver()
+                SpoutContext.acquire(self.client)
+                self.context = True
                 self.client.setReceiverName(self.sender)
         except Exception:
             self.close()
@@ -102,6 +136,8 @@ class Receiver:
         return resize(data,w,h,self.width,self.height)
 
     def poll(self):
+        if self.error:
+            raise ValueError(self.error)
         try:
             frame = self.read() if self.client else None
             if frame:
@@ -123,3 +159,6 @@ class Receiver:
                 client.stop() if self.directory.mac else client.releaseReceiver()
             except Exception:
                 pass
+        if self.context:
+            self.context = False
+            SpoutContext.release()
