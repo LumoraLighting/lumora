@@ -547,3 +547,20 @@ fn indexed_values_survive_idle_and_patch_then_release_on_same_socket() {
     assert_ne!(read(), Some(0x1234));
     assert!(exchange(json!({"Ask":"Look"}), &[]).is_object());
 }
+
+/// Exercise the real Python sending loop and Rust stream reader in cargo test.
+#[test]
+fn python_pixels_use_the_negotiated_stream_and_release_on_failure() {
+    let stage = Stage::new("python indexed dry");
+    let mut desk = Desk::open(stage.play("a.json", &[]));
+    for name in ["mainloop", "observer", "cut", "mixed", "lost"] {
+        desk.say(&format!("plugin {name} values\n"));
+        desk.until("can connect");
+    }
+    let status=Command::new("python3")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"),"/.."))
+        .args(["-c", "import runpy,sys; runpy.run_path('tests/test_pixelwire.py')['dry_stream'](sys.argv[1])"])
+        .arg(stage.home.join("plugins"))
+        .status().unwrap();
+    assert!(status.success());
+}

@@ -132,3 +132,75 @@ class LivePixels(unittest.TestCase):
         sender.say_line.return_value = "Done"
         sender.send_pixels(packet({},new),{},new)
         self.assertIsNone(sender.dictionary)
+
+
+def dry_stream(folder):
+    """Called from desk/tests/plugins.rs with a temporary dry desk."""
+    import os
+    import time
+    from pathlib import Path
+    from unittest.mock import patch
+    from plugins.pixelmap import pixelmap as p
+
+    def connect(name):
+        os.environ["LUMORA_ENGINE"] = (Path(folder)/(name+".json")).read_text()
+        return p.Engine()
+
+    observer = connect("observer")
+    fixture = "iforte-ltx-01"
+    key = (fixture, "dimmer")
+    wanted = {key: 65535}
+
+    def dim():
+        return observer.say({"Ask":"Values"})["Values"]["plain"].get(fixture, {}).get("dimmer", 0)
+
+    before = dim()
+    assert before != 65535
+    client = connect("mainloop")
+    records = []
+    binary = client.binary
+
+    def record(kind, data, **meta):
+        binary(kind, data, **meta)
+        records.append((kind, data[4] if kind == "PixelFrame" else None))
+
+    def step(session, settings, rig, now):
+        if not records:
+            assert not session.held, "main bypassed negotiated binary transport"
+            return p.packet(wanted, {}), wanted, {}
+        assert dim() == 65535
+        if session.held:
+            return p.packet({}, wanted), {}, {}
+        raise AssertionError("unexpected iteration")
+
+    # Stop after the second ACK, before main closes the sender.
+    def accepted(session, values):
+        session.held = values
+        if not values:
+            assert dim() == before
+            raise KeyboardInterrupt
+
+    with patch.object(p, "Engine", return_value=client), patch.object(client, "binary", record), \
+         patch.object(p.Session, "step", step), patch.object(p.Session, "accepted", accepted):
+        p.main()
+    assert records == [("PixelMap", None), ("PixelFrame", w.FULL), ("PixelFrame", w.RELEASE)]
+
+    for failure in ("cut", "mixed", "lost"):
+        sender = connect(failure)
+        sender.send_pixels(p.packet(wanted, {}), wanted, {})
+        assert dim() == 65535
+        if failure == "lost":
+            sender.close()
+        else:
+            sender.socket.settimeout(5)
+            if failure == "cut":
+                sender.socket.sendall(p.encode_record({"SetBatch":{"PixelFrame":{"bytes":70}}}) + b"LPX1")
+            else:
+                sender.socket.sendall(p.encode_record(p.packet({}, wanted)))
+            assert sender.connection.readline() == b"", "invalid stream stayed open"
+            sender.close()
+        deadline = time.monotonic() + 2
+        while dim() != before:
+            assert time.monotonic() < deadline, "disconnected plugin retained values"
+            time.sleep(.01)
+    observer.close()

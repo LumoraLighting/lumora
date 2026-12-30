@@ -93,3 +93,107 @@ fn same_picture_and_release_on_disconnect_cut_wrong_map_and_patch() {
         assert_eq!(stage.frames(), original.frames());
     }
 }
+
+#[test]
+fn full_delta_and_release_have_the_same_priority_as_json() {
+    let keys = vec![
+        ("one".to_owned(), "dimmer".to_owned()),
+        ("two".to_owned(), "dimmer".to_owned()),
+    ];
+    let dictionary = Dictionary::new(keys.clone()).unwrap();
+    let frame = |seq: u64, kind: u8, body: &[u8]| {
+        let mut bytes = b"LPX1".to_vec();
+        bytes.push(kind);
+        bytes.extend([4; 16]);
+        bytes.extend(dictionary.digest());
+        bytes.extend(seq.to_be_bytes());
+        bytes.extend(body);
+        bytes
+    };
+    for remove in [false, true] {
+        let mut binary = Stage::new().unwrap();
+        let mut json = Stage::new().unwrap();
+        for stage in [&mut binary, &mut json] {
+            let Do::Edit(mut edit) = patch() else {
+                unreachable!()
+            };
+            let units = &mut edit.patch.as_mut().unwrap().units;
+            let mut second = units[&1].clone();
+            second.fixture = "two".into();
+            second.universe = 2;
+            units.insert(2, second);
+            stage.act(Do::Edit(edit), 0).unwrap();
+        }
+        let same = |a: &mut Stage, b: &mut Stage, t| {
+            a.tick(t).unwrap();
+            b.tick(t).unwrap();
+            assert_eq!(a.frames(), b.frames());
+        };
+        let row = |i: usize, value| (keys[i].0.clone(), keys[i].1.clone(), value);
+        binary.register_pixels(1, keys.clone(), [4; 16]).unwrap();
+        binary
+            .apply_pixels(1, "map", &frame(1, 1, &[0, 2, 0, 0, 0, 1, 255, 255]))
+            .unwrap();
+        json.set(1, "map", vec![row(0, 1), row(1, 65535)], vec![])
+            .unwrap();
+        for stage in [&mut binary, &mut json] {
+            stage.set(2, "other", vec![row(1, 1000)], vec![]).unwrap();
+            if remove {
+                stage.act(patch(), 1).unwrap();
+            }
+        }
+        same(&mut binary, &mut json, 100);
+        binary
+            .apply_pixels(1, "map", &frame(2, 1, &[0, 2, 0, 0, 128, 0, 255, 255]))
+            .unwrap();
+        json.set(1, "map", vec![row(0, 32768)], vec![]).unwrap();
+        same(&mut binary, &mut json, 200);
+        binary
+            .apply_pixels(1, "map", &frame(3, 2, &[0, 1, 0, 1, 0, 0, 64, 0, 0, 1]))
+            .unwrap();
+        json.set(1, "map", vec![row(0, 16384)], vec![keys[1].clone()])
+            .unwrap();
+        for stage in [&mut binary, &mut json] {
+            stage.leave(2).unwrap();
+        }
+        same(&mut binary, &mut json, 300);
+        binary
+            .apply_pixels(1, "map", &frame(4, 3, &[0; 4]))
+            .unwrap();
+        json.leave(1).unwrap();
+        same(&mut binary, &mut json, 400);
+    }
+}
+
+#[test]
+fn connected_pixel_sender_can_continue_after_takeover() {
+    let keys = vec![("one".to_owned(), "dimmer".to_owned())];
+    let mut sender = Stage::new().unwrap();
+    let mut other = Stage::new().unwrap();
+    for stage in [&mut sender, &mut other] {
+        stage.act(patch(), 0).unwrap();
+        stage.tick(0).unwrap();
+    }
+    let mut frame = b"LPX1\x01".to_vec();
+    frame.extend([5; 16]);
+    frame.extend(Dictionary::new(keys.clone()).unwrap().digest());
+    frame.extend(1u64.to_be_bytes());
+    frame.extend([0, 1, 0, 0, 0, 1]);
+    sender.register_pixels(1, keys, [5; 16]).unwrap();
+    sender.apply_pixels(1, "map", &frame).unwrap();
+    sender
+        .take_over(
+            lumora_engine::stage::Transfer {
+                show: other.loaded().edit(),
+                live: other.keep(),
+                offset_us: 0,
+            },
+            0,
+        )
+        .unwrap();
+    frame[60] = 2;
+    frame[65] = 255;
+    sender.apply_pixels(1, "map", &frame).unwrap();
+    sender.tick(25000).unwrap();
+    assert_ne!(sender.frames(), other.frames());
+}
