@@ -22,9 +22,9 @@ else:
     import psn, gpu, media_ingest, distributed, video, shared_video, ndi
 
 if __package__:
-    from . import osc_tracking
+    from . import osc_tracking, natnet
 else:
-    import osc_tracking
+    import osc_tracking, natnet
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -972,6 +972,8 @@ class TrackingReceiver:
             return
         self.close()
         factory = osc_tracking.Receiver if isinstance(spec,osc_tracking.Config) else psn.PSNReceiver
+        if isinstance(spec,natnet.Config):
+            factory = natnet.Receiver
         self.psn = factory(spec, token, ids)
         self.address = address
 
@@ -1016,6 +1018,8 @@ def tracking_port(raw, token):
 def tracking_request(raw, token):
     if not isinstance(raw, dict) or raw.get("token") != token:
         return None
+    if raw.get("protocol") == "natnet":
+        return natnet.request(raw)
     if raw.get("protocol") == "osc":
         return osc_tracking.request(raw)
     if raw.get("protocol") == "psn":

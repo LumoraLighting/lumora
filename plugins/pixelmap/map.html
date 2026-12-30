@@ -51,7 +51,7 @@
 </details>
 <details><summary>External position tracking</summary>
   <div class="row"><label>Marker ID <input id="markerId" maxlength="48" placeholder="Tracker ID"></label><button id="bindMarker">Bind selected fixture</button><button id="unbindMarker">Remove binding</button></div>
-  <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="osc">OSC</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
+  <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="natnet">NatNet 3.1 · rigid bodies only</option><option value="osc">OSC</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
   <div id="psnOptions" class="row" hidden><label>Interface IPv4 <input id="psnInterface" placeholder="Local NIC IP"></label><label>Sender IPv4 <input id="psnSender" placeholder="Tracker IP"></label><label>OSC pattern <input id="oscPattern" value="/tracker/{id}/xyz"></label><label>Multicast group <input id="psnGroup" value="236.10.10.10" placeholder="Blank for unicast"></label></div>
   <div class="row"><label>World axes <input id="trackerAxes" value="1,2,3" placeholder="1,-3,2"></label><label>Offset XYZ (m) <input id="trackerOffset" value="0,0,0"></label><button id="trackerTransform">Set transform in draft</button></div>
   <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
@@ -210,6 +210,10 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(!validated()||!tracker?.required||tracker.port!==null)return;
     if(!Number.isInteger(port)||port<1024||port>65535){tell("Choose a UDP port from 1024 to 65535.");return;}
     let request={token:tracker.token,port};
+    if($("trackerProtocol").value==="natnet"){
+      request={...request,protocol:"natnet",version:"3.1",interface:$("psnInterface").value.trim(),
+        sender:$("psnSender").value.trim(),group:$("psnGroup").value.trim()};
+    }
     if($("trackerProtocol").value==="osc"){
       request={...request,protocol:"osc",interface:$("psnInterface").value.trim(),
         sender:$("psnSender").value.trim(),group:"",pattern:$("oscPattern").value};
@@ -227,7 +231,9 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("trackerProtocol").onchange=()=>{
     const isPsn=$("trackerProtocol").value==="psn";
     $("psnOptions").hidden=$("trackerProtocol").value==="json";
-    $("trackerPort").value=isPsn?56565:9462;
+    const nat=$("trackerProtocol").value==="natnet";
+    $("psnGroup").value=nat?"239.255.42.99":isPsn?"236.10.10.10":"";
+    $("trackerPort").value=nat?1511:isPsn?56565:9462;
   };
   $("trackerTransform").onclick=()=>{
     try{

@@ -2,6 +2,17 @@
 
 Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. CPU requires only Python 3.9+ (optional GPU setup below); the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
 
+## NatNet tracking
+
+Choose NatNet 3.1 in the part and match that bitstream in Motive. The data
+packet does not advertise a version. Other configured versions and layouts
+are rejected. Stream rigid bodies only. Disable marker sets, unlabelled and
+labelled markers, skeletons, force plates and devices. Bind decimal IDs
+0–65535. Enter the local interface and sender IPv4, port (usually 1511)
+and multicast group or blank for unicast. Invalid or untracked bodies do
+not renew the lease. See [OptiTrack documentation](https://docs.optitrack.com/v3.1/developer-tools/natnet-sdk/natnet-4.0).
+Only synthetic packets tested. No vendor library or sample code is included.
+
 ## OSC tracking
 
 Choose OSC under External position tracking. Set the local IPv4 interface,
