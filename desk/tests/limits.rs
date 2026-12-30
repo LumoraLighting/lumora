@@ -631,6 +631,14 @@ const LINES: &[(&str, &[&str])] = &[
     ),
     ("renumber CUE FREE", &["renumber 1 3"]),
     (
+        "copy cue CUE [thru CUE] FREE",
+        &["copy cue 1 9", "copy cue 1 thru 2 9"],
+    ),
+    (
+        "copy cue CUE [thru CUE] to FREE [LIST]",
+        &["copy cue 1 to 9", "copy cue 1 to 9 2"],
+    ),
+    (
         "renumber cue|list|group|preset|macro|master NUMBER FREE",
         &[
             "renumber cue 1 3",

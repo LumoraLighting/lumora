@@ -943,6 +943,16 @@ pub const ACTIONS: &[Action] = &[
     a(Things, "renumber CUE FREE", "Give a cue another number"),
     a(
         Things,
+        "copy cue CUE [thru CUE] FREE",
+        "Copy cues as they look to free numbers",
+    ),
+    a(
+        Things,
+        "copy cue CUE [thru CUE] to FREE [LIST]",
+        "Copy cues as they look, also to another list",
+    ),
+    a(
+        Things,
         "renumber cue|list|group|preset|macro|master NUMBER FREE",
         "Give another number",
     ),

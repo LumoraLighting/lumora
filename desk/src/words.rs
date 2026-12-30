@@ -105,6 +105,8 @@ fn other_command(original: &[&str]) -> Result<Option<String>, String> {
         _ => Err(wrong(words[0])),
     };
     match words.as_slice() {
+        // `Copy Cue 5 To 12`. In small letters it is the command itself.
+        ["copy", "cue", ..] if lower != original => Ok(Some(lower.join(" "))),
         ["go", "to", "cue", ..] => cue(3),
         ["goto", "cue", ..] => cue(2),
         ["goto", ..] => cue(1),
