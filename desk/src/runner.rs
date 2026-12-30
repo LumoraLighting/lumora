@@ -7962,6 +7962,9 @@ impl Runner {
         let presets = show.presets.iter().map(|(id, p)| {
             let mut out = object(id, &p.about);
             out["type"] = json!(editor::preset_type_word(show, id));
+            let (groups, fits) = self.editor.pool_info(id, &p.holds);
+            out["features"] = json!(groups);
+            out["fits"] = json!(fits);
             // `colour` is the mark that the user put on it, as on all objects.
             if let Some(shows) = preset_colour(&p.holds, show.preset_shared(id)) {
                 out["sets_colour"] = json!(true);
@@ -7972,6 +7975,7 @@ impl Runner {
             out
         });
         let presets: Vec<Value> = presets.collect();
+        let playing_effects = self.editor.pool_effects(&running);
         let library_on = self.editor.library_on(&running);
         let effects = show.effects.iter().map(|(id, e)| {
             let mut out = object(id, &e.about);
@@ -7985,6 +7989,9 @@ impl Runner {
                     numbers(&ids.collect::<Vec<_>>())
                 };
                 out["step_units"] = steps.iter().map(units).collect::<Vec<_>>().into();
+            }
+            if let Some(active) = playing_effects.get(&e.holds.engine_number()) {
+                out["playing"] = json!(active);
             }
             out["effect"] = json;
             if self.left_out().contains(id) {

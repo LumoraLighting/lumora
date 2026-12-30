@@ -875,3 +875,13 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .designer-tools [aria-pressed=true] { outline: 3px solid var(--text); outline-offset: -3px; }
 .designer-tools .row > .slide { flex: 1; min-width: 260px; }
 .designer-value { display: grid; grid-template-columns: minmax(0, 1fr) 7em auto; gap: var(--gap); align-items: center; }
+
+.pool-table section { display: grid; grid-template-columns: 5em 1fr; margin-top: var(--gap); }
+.pool-table section div { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(7em,100%),1fr)); gap: 2px; }
+.pool-table button { text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pool-table button[aria-pressed=true] { border-color: var(--chosen); }
+.pool-table button.unavailable { color: var(--muted); text-decoration: line-through; }
+.pool-table i { float: right; width: .8em; height: .8em; }
+.pool-summary { width: 100%; table-layout: fixed; border-spacing: 0; text-align: left; }
+.pool-summary :is(th,td) { height: var(--press); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
+.pool-summary th { position: sticky; top: 0; background: var(--heading); }
