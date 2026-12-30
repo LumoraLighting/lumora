@@ -1029,6 +1029,7 @@ impl Runner {
     pub fn open(rig: Rig, show: &str, fade_us: i64) -> Result<Runner, String> {
         let mut show = Show::loads(show)?;
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
+        editor::upgrade_recipe_cache(&mut show, &patch, &rig.types)?;
         check_show(&show, &patch, &rig.types)?;
         let fade = FadeSettings {
             delay_us: 0,
@@ -1956,6 +1957,7 @@ impl Runner {
     /// can be loaded with this rig.
     pub fn recover(&mut self, show: &str, now_us: i64) -> Result<(), String> {
         let mut show = Show::loads(show)?;
+        self.editor.upgrade(&mut show)?;
         self.editor.check_recovery(&show)?;
         self.pages = std::mem::take(&mut show.pages);
         self.pages_count += 1;
