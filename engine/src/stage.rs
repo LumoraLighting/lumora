@@ -17,6 +17,8 @@
 //! runs, with a clock of its own, gets the same with [`Stage::take_over`], as
 //! often as it is wanted.
 
+pub mod pixel_session;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
