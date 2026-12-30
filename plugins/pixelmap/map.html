@@ -43,7 +43,14 @@
   <label>Receiver details <textarea id="trackerPacket" readonly rows="3" aria-label="Tracking packet template"></textarea></label>
 </details>
 <details><summary>Local video source</summary>
-  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="file">File via ffmpeg</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div class="row"><button id="addStream">Add video layer</button><label>Stream input <select id="streamInput"><option value="browser">Browser video (16 × 16)</option><option value="multiple">Named files (up to 4)</option><option value="file">File via ffmpeg</option><option value="tcp">Native TCP (256 × 256)</option></select></label><span id="sourceStatus" role="status">No video layer</span></div>
+  <div id="names" hidden>
+    <label>Source name <input id="movieName" value="front" maxlength="24"></label>
+    Use the same name to add a layer and to play its file. Each file accepts up to 127 × 127.
+    <label>On loss <select id="movieLoss"><option value="all">Release all</option><option value="layer">Hide lost layers</option></select></label>
+    In the layer JSON, set "picture" to {"crop":[0,0,1,1],"zoom":[1,1],"turn":0,"move":[0,0]}.
+    Crop is left, top, width, height. Turn uses degrees. Move uses stage fractions.
+  </div>
   <div id="fileMedia" hidden>
     <div class="row"><label>Local path <input id="moviePath" placeholder="Absolute file path"></label>
     <label>Crop <input id="movieCrop" placeholder="x,y,width,height"></label>
@@ -116,6 +123,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const editor = $("mapping");
   function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;
     $("renderer").value=saved?.renderer??"cpu";
+    $("movieLoss").value=saved?.loss??"all";
     $("streamInput").value=saved?.stream_input??"browser";
     $("trackerAxes").value=(saved?.tracking_transform?.axes??[1,2,3]).join(",");
     $("trackerOffset").value=(saved?.tracking_transform?.offset??[0,0,0]).join(",");
@@ -259,29 +267,69 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("stopGeometry").onclick=()=>stopGeometry();
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
-  let movie=null;
+  let movie=null,movieSettings={};
+  function movieSlot(){
+    // Stop remains available while this tab has unsaved edits.
+    const names=[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
+      .filter(l=>l?.kind==="stream").map(l=>l.source))];
+    const slot=names.indexOf($("movieName").value);
+    return slot>=0&&slot<4?"_session_movie_"+slot:null;
+  }
+  function readMovie(){
+    const name=$("movieName").value,token=shows?.source?.token;
+    const item=movieSettings[movieSlot()],legacy=movieSettings._session_movies;
+    if(item&&item.name===name&&item.token===token)return item.command;
+    return legacy&&legacy.token===token&&Object.hasOwn(legacy.files??{},name)?legacy.files[name]:null;
+  }
+  function sendMovie(disarm){
+    const changes=disarm?{_session_arm:null}:{};
+    if(shows?.source?.input==="multiple"){
+      const slot=movieSlot();
+      if(!slot){tell("Choose a source name in the applied mapping.");return;}
+      const item={token:shows.source.token,name:$("movieName").value,command:movie};
+      lumora.set({...changes,[slot]:item});
+    }else lumora.set({...changes,_session_video:movie});
+  }
+  function syncMovie(){
+    const next=readMovie();
+    if(movie?.id!==next?.id&&next)$("moviePath").value=next.path??"";
+    movie=next;
+    $("moviePause").textContent=movie?.paused?"Resume":"Pause";
+  }
+  $("movieName").oninput=()=>{
+    syncMovie();
+    $("moviePath").value=movie?.path??"";
+    refreshSource();
+  };
+  $("movieLoss").onchange=()=>{
+    try{
+      const m=JSON.parse(editor.value);m.loss=$("movieLoss").value;
+      editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
+    }catch(error){tell(error.message);}
+  };
   $("moviePlay").onclick=()=>{
-    if(!validated()||shows?.source?.input!=="file")return;
+    if(!validated()||!["file","multiple"].includes(shows?.source?.input))return;
     const crop=$("movieCrop").value.trim();
     movie={token:shows.source.token,id:newToken(),path:$("moviePath").value,
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
       loop:$("movieLoop").checked,paused:false};
     $("moviePause").textContent="Pause";
-    lumora.set({_session_video:movie,_session_arm:null});
+    sendMovie(true);
   };
   $("moviePause").onclick=()=>{
     if(!movie||movie.token!==shows?.source?.token)return;
     movie={...movie,paused:!movie.paused};
     $("moviePause").textContent=movie.paused?"Resume":"Pause";
-    lumora.set({_session_video:movie});
+    sendMovie(false);
   };
-  $("movieStop").onclick=()=>{movie=null;lumora.set({_session_video:null,_session_arm:null});};
+  $("movieStop").onclick=()=>{movie=null;sendMovie(shows?.source?.input!=="multiple");};
   function refreshSource(){
     const source=shows?.source, native=source?.input==="tcp", draftNative=$("streamInput").value==="tcp";
     $("nativeMedia").hidden=!draftNative;$("browserMedia").hidden=$("streamInput").value!=="browser";
-    $("fileMedia").hidden=$("streamInput").value!=="file";
-    $("moviePlay").disabled=!validated()||source?.input!=="file";
+    $("names").hidden=$("streamInput").value!=="multiple";
+    $("fileMedia").hidden=!["file","multiple"].includes($("streamInput").value);
+    $("moviePlay").disabled=!validated()||!["file","multiple"].includes(source?.input);
     $("moviePause").disabled=!movie||movie.token!==source?.token;
     $("startVideo").disabled=!videoUrl||video.readyState<1||!source?.required||native||!!source.publisher||!validated()||!!videoRun;
     $("stopVideo").disabled=!videoRun;
@@ -290,7 +338,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("mediaPort").disabled=native&&source.port!==null;
     if(native&&source.port!==null)$("mediaPort").value=source.port;
     $("mediaDetails").value=native&&source.port!==null?"127.0.0.1:"+source.port+"\nLMP1 token: "+source.token+"\nRGBA8, up to 256 × 256":"Start receiver to obtain the local bridge token.";
-    $("sourceStatus").textContent=source?.error??(source?.input==="file"?(source.ready?"File "+source.size.join(" × "):"Waiting for video"):source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
+    $("sourceStatus").textContent=source?.error??(["file","multiple"].includes(source?.input)?(source.ready?"File "+source.size.join(" × "):"Waiting for video"):source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
   }
   $("streamInput").onchange=()=>{
     try{const mapping=JSON.parse(editor.value);mapping.stream_input=$("streamInput").value;budget(mapping);
@@ -335,7 +383,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("addStream").onclick=()=>{
     try{
       const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
-      mapping.layers.push({kind:"stream",blend:"over"});budget(mapping);
+      mapping.layers.push({kind:"stream",blend:"over",...(mapping.stream_input==="multiple"?{source:$("movieName").value}:{})});budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();tell("Video layer added. Apply mapping before sampling.");
     }catch(e){tell(e.message);}
   };
@@ -390,7 +438,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       budget(mapping);
       stopVideo();stopGeometry();
       dirty=false; saved=mapping;pending=newToken();
-      lumora.set({mapping,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
+      lumora.set({mapping,_session_movies:null,_session_movie_0:null,_session_movie_1:null,_session_movie_2:null,_session_movie_3:null,_session_config:pending,_session_arm:null,_session_frame:null,_session_geometry:null,_session_tracking:null,_session_media_receiver:null,_session_workers:null});
       workerPending=null;draw();
       tell("Mapping sent for validation. Output released.");
     } catch (e) {tell(e.message);}
@@ -581,6 +629,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       saved=settings.mapping??null;reset();started=true;
     }
     shows=next;
+    movieSettings=settings;
+    if(shows?.source?.input==="multiple")syncMovie();
     const serialized=JSON.stringify(shows?.rig??[]);
     if(serialized!==catalog){
       const chosen=$("fixture").value;catalog=serialized;
