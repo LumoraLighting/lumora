@@ -94,9 +94,9 @@ const APP: &str = "app NAME look, play or change lets a program in. app NAME key
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 15] = [
-    "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats",
-    "spread", "stop", "offset", "size", "follow",
+const EFFECTS: [&str; 16] = [
+    "home", "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed",
+    "beats", "spread", "stop", "offset", "size", "follow",
 ];
 
 /// What a show must be like to be opened with a patch, apart from what
@@ -4884,7 +4884,7 @@ impl Runner {
         let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
         let stale = match word {
             // What is sent, with what is set by hand.
-            "select" => self.unsent || set,
+            "select" => rest.trim() != "last" && (self.unsent || set),
             "update" | "snapshot" => self.unsent,
             // What is set by hand is known, but not what a cue has taken.
             "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
@@ -6041,11 +6041,17 @@ impl Runner {
     /// `select floor`, which goes by what is sent: effects and offsets move a
     /// beam too, and a paused programmer does not.
     fn select_floor(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+        if rest.trim() == "last" {
+            return self.editor.select_last();
+        }
         let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
-        self.editor
-            .select_floor(rest, |unit, name| output.get(unit, name))
+        let now = |unit: &str, name: &str| output.get(unit, name);
+        if rest.trim() == "active" {
+            return Ok(self.editor.select_active(now));
+        }
+        self.editor.select_floor(rest, now)
     }
 
     /// Only the person at the computer brings in files.

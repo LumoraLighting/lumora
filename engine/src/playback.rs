@@ -2921,13 +2921,28 @@ impl Playback {
         };
         let before = self.before(now_us)?;
         let mixed = self.seen_mixed(now_us)?;
-        let seen = self.takeable(list, &before);
+        let mut seen = self.takeable(list, &before);
+        // The newest wins: what the programmer is letting go of, a cue that sets
+        // it takes from where it is seen.
+        let leaving = self.glides.iter();
+        let leaving = leaving.filter(|(_, g)| g.own && g.to.is_none() && !g.is_over(now_us));
+        let leaving = leaving.map(|(k, _)| self.seen(k, now_us, vt));
+        let leaving = leaving.collect::<Result<Vec<_>, _>>()?;
+        seen.extend(leaving.iter().cloned());
         let tracks = self.retarget(list, &target, (true, &seen), vt, time)?;
         // Now, so that nothing that changes the stage later counts.
         let faded = longest_fade(&self.tracks, &tracks, vt);
         self.commit(list, now_us, offset, Some(cue_id.to_string()), tracks);
         self.lists.entry(list).or_default().rate = rate;
         self.expect(list, plan, ready);
+        // Where the cue has taken one over, its fade is all there is.
+        for (k, _) in leaving {
+            let layers = self.tracks.get(&k.0, &k.1).unwrap_or_default();
+            let top = layers.last().filter(|l| l.list == list && l.mix.is_none());
+            if top.is_some_and(|l| l.track.begun_us == vt) {
+                self.glides.remove(&k);
+            }
+        }
         let s = paced(s, rate);
         // One that lets go has no time of its own, unless a part holds it.
         let handed = self.hand_over(before, &seen, now_us, |k| of_part(k).unwrap_or(s))?;

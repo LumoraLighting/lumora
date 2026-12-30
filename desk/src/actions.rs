@@ -148,6 +148,8 @@ pub const ACTIONS: &[Action] = &[
     a(Select, "f next", "Select the next fixture"),
     a(Select, "f last", "Select the previous fixture"),
     a(Select, "f none", "Select nothing"),
+    a(Select, "select last", "Select what was selected before"),
+    a(Select, "select active", "Select the units that are lit"),
     a(Select, "cells", "Select all cells of the selected units"),
     a(
         Select,
@@ -180,6 +182,16 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Values, "offset [ATTRIBUTE] off", "Take offsets away"),
     a(Values, "clear", "Clear the values set by hand"),
+    a(
+        Values,
+        "home [ATTRIBUTE]",
+        "Set the selected units to their default values",
+    ),
+    a(
+        Values,
+        "sneak [SECONDS]",
+        "Let go of what is set by hand on the selected units, with a fade",
+    ),
     a(Values, "gel BOOK NUMBER", "Set the colour of a gel filter"),
     a(
         File,

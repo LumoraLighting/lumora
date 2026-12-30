@@ -1905,11 +1905,15 @@ pub(crate) fn upgrade_recipe_cache(
     Ok(())
 }
 
+/// Selected ids, and the group if it is by reference.
+type Chosen = (Vec<String>, Option<String>);
+
 /// What is worked with: the selected units and the cue list.
 #[derive(Clone)]
 pub struct Place {
     selection: Vec<String>,
     reference: Option<String>,
+    before: Option<Chosen>,
     list: u64,
     applied: Option<Arc<Applied>>,
 }
@@ -2542,6 +2546,7 @@ struct Backup {
     places: BTreeMap<u64, Place>,
     selection: Vec<String>,
     reference: Option<String>,
+    before: Option<Chosen>,
     applied: Option<Arc<Applied>>,
     undo: Vec<Past>,
     redo: Vec<Past>,
@@ -2571,6 +2576,8 @@ pub struct Editor {
     /// Selected ids in the order they were given.
     selection: Vec<String>,
     reference: Option<String>,
+    /// The selection before this one, for `select last`.
+    before: Option<Chosen>,
     state: State,
     /// While a user on the network works, the programmer of the person at the
     /// computer. `state.hand` is then that of the user, or 0 for none.
@@ -2650,6 +2657,9 @@ pub struct Editor {
 }
 
 const MAX_STEPS: usize = 200;
+
+/// How long `sneak` takes if it is not said.
+const SNEAK_US: i64 = 5_000_000;
 
 /// Of all that is kept for Undo, with each piece of a movement.
 const MAX_PIECES: usize = 20 * MAX_UNDO;
@@ -3234,6 +3244,7 @@ impl Editor {
             attributes: Vec::new(),
             selection: Vec::new(),
             reference: None,
+            before: None,
             state: State {
                 taken,
                 show,
@@ -4829,6 +4840,7 @@ impl Editor {
         Place {
             selection: self.selection.clone(),
             reference: self.reference.clone(),
+            before: self.before.clone(),
             list: self.state.list,
             applied: self.applied.clone(),
         }
@@ -4975,6 +4987,7 @@ impl Editor {
         Place {
             selection: Vec::new(),
             reference: None,
+            before: None,
             list: self.state.list,
             applied: None,
         }
@@ -4983,6 +4996,7 @@ impl Editor {
     /// Go there, as far as it still exists.
     pub fn set_place(&mut self, place: Place) {
         self.selection = place.selection;
+        self.before = place.before;
         self.reference = place
             .reference
             .filter(|id| self.state.show.groups.get(id).is_some());
@@ -7083,6 +7097,16 @@ impl Editor {
                 | "timeline" | "map" | "midi" | "sound" | "user" | "users",
                 _,
             ) => Err(actions::wrong_use(word)),
+            // A lamp type with an attribute of this name keeps its lines.
+            ("home", attribute)
+                if attribute.len() <= 1 && (args.is_empty() || !self.sets(word)) =>
+            {
+                self.home(running, attribute.first().copied())
+            }
+            ("sneak", time) if time.len() <= 1 && (args.is_empty() || !self.sets(word)) => {
+                self.sneak(time.first().copied())
+            }
+            ("home" | "sneak", _) if !self.sets(word) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
             ("size", _) if !self.sets(word) => Err(actions::wrong_use(word)),
             _ if self.sets(word)
@@ -8326,6 +8350,61 @@ impl Editor {
         Some((first, units.iter().any(|t| get(t) != first)))
     }
 
+    /// `home [ATTRIBUTE]`: set the selected units by hand to the defaults of
+    /// their profile. An effect there is stopped, as it would move them away.
+    fn home(&mut self, running: &Running, only: Option<&str>) -> Result<String, String> {
+        let mut keys = self.capture_keys()?;
+        if let Some(only) = only {
+            keys.retain(|(_, name)| cells::plain(name).0 == only);
+            if keys.is_empty() {
+                return Err(format!("the selected units have no {only}"));
+            }
+        }
+        let default = |(unit, name): Key| {
+            let value = self.kinds.profile(&unit)?.default(&name)?;
+            Some(((unit, name), u16::try_from(value).ok()?))
+        };
+        let values: Vec<(Key, u16)> = keys.into_iter().filter_map(default).collect();
+        let many = amount(&self.selected());
+        let what = only.map(|only| format!("{only} of ")).unwrap_or_default();
+        self.edit(|s, _, _| {
+            for ((unit, attribute), value) in values {
+                s.end_on(running, &unit, &attribute);
+                s.enter((unit, attribute), value);
+            }
+            Ok(format!("{what}{many} home"))
+        })
+    }
+
+    /// `sneak [SECONDS]`: let go of all that is set by hand on the selected units
+    /// and cells. The light fades to what is under it.
+    fn sneak(&mut self, time: Option<&str>) -> Result<String, String> {
+        let us = time.map_or(Ok(SNEAK_US), seconds)?;
+        let chosen = self.selected();
+        if chosen.is_empty() {
+            return Err("select units first, for example f 1 thru 12".into());
+        }
+        let its = |(unit, name): &Key| {
+            let (_, cell) = cells::plain(name);
+            let of = |t: &Target| &t.unit == unit && t.cell.is_none_or(|c| cell == Some(c));
+            chosen.iter().any(of)
+        };
+        let many = amount(&chosen);
+        let before = self.revision;
+        let reply = self.edit(|s, _, _| {
+            if !s.own().keys().any(its) {
+                return Ok(format!("nothing is set by hand on {many}"));
+            }
+            s.own_mut().retain(|key, _| !its(key));
+            Ok(format!("{many} sneaking in {} s", us as f64 / 1e6))
+        })?;
+        // Without a change it would be the time of the next one.
+        if self.revision != before {
+            self.hands_us = Some(us);
+        }
+        Ok(reply)
+    }
+
     /// Every value that the selected units and cells have, for `capture`.
     pub fn capture_keys(&self) -> Result<Vec<Key>, String> {
         let mut keys = BTreeSet::new();
@@ -8389,8 +8468,7 @@ impl Editor {
         if out.iter().all(|id| self.units.values().any(|u| u == id)) {
             return Err("the selected units have no cells".into());
         }
-        self.selection = out;
-        self.reference = None;
+        self.choose(out, None);
         self.applied = None;
         Ok(format!("{} selected", amount(&self.selected())))
     }
@@ -9230,8 +9308,8 @@ impl Editor {
             spot.is_some_and(|[a, b, _]| (a - x).hypot(b - y) <= radius)
         };
         let found = self.units.values().filter(within);
-        self.selection = found.cloned().collect();
-        self.reference = None;
+        let found = found.cloned().collect();
+        self.choose(found, None);
         self.applied = None;
         Ok(match self.selection.is_empty() {
             true => "no units selected".into(),
@@ -10216,6 +10294,7 @@ impl Editor {
             places: self.places.clone(),
             selection: self.selection.clone(),
             reference: self.reference.clone(),
+            before: self.before.clone(),
             applied: self.applied.clone(),
             undo: self.undo.clone(),
             redo: self.redo.clone(),
@@ -10239,6 +10318,7 @@ impl Editor {
         self.patched();
         self.selection = b.selection;
         self.reference = b.reference;
+        self.before = b.before;
         self.applied = b.applied;
     }
 
@@ -10666,9 +10746,61 @@ impl Editor {
         if selection.is_empty() {
             return Err("cannot program an empty group".into());
         }
-        self.selection = selection;
-        self.reference = Some(id);
+        self.choose(selection, Some(id));
         Ok(format!("group {name} selected by reference"))
+    }
+
+    /// Select these, and keep what was selected for `select last`.
+    fn choose(&mut self, selection: Vec<String>, reference: Option<String>) {
+        let changes = self.selection != selection || self.reference != reference;
+        if changes && !self.selection.is_empty() {
+            let selection = std::mem::take(&mut self.selection);
+            self.before = Some((selection, self.reference.take()));
+        }
+        self.selection = selection;
+        self.reference = reference;
+    }
+
+    /// `select last`: the selection before this one.
+    pub fn select_last(&mut self) -> Result<String, String> {
+        let none = "there is no selection before this one";
+        let (mut selection, reference) = self.before.clone().ok_or(none)?;
+        // A group by reference has what it holds now.
+        let group = reference.as_ref();
+        let group = group.and_then(|id| self.state.show.groups.get(id));
+        let reference = group.and(reference.clone());
+        if let Some(group) = group {
+            selection.clone_from(&group.holds);
+        }
+        selection.retain(|id| self.kinds.target(id).is_some());
+        if selection.is_empty() {
+            return Err(none.into());
+        }
+        self.choose(selection, reference);
+        self.applied = None;
+        Ok(format!("{} selected", amount(&self.selected())))
+    }
+
+    /// `select active`: the units whose dimmer is over 0, in unit order. `now`
+    /// is as for [`Editor::select_floor`].
+    pub fn select_active(&mut self, now: impl Fn(&str, &str) -> Option<u16>) -> String {
+        let lit = |unit: &&String| {
+            let Some(profile) = self.kinds.profile(unit) else {
+                return false;
+            };
+            let mut dimmers = profile.names().filter(|n| cells::plain(n).0 == "dimmer");
+            dimmers.any(|name| {
+                let default = || profile.default(name).and_then(|v| u16::try_from(v).ok());
+                now(unit, name).or_else(default).is_some_and(|v| v > 0)
+            })
+        };
+        let found = self.units.values().filter(lit).cloned().collect();
+        self.choose(found, None);
+        self.applied = None;
+        match self.selection.is_empty() {
+            true => "no units selected".into(),
+            false => format!("{} selected", amount(&self.selected())),
+        }
     }
 
     fn select(&mut self, rest: &str) -> Result<String, String> {
@@ -10726,8 +10858,7 @@ impl Editor {
             }
             _ => self.find_units(rest)?,
         };
-        self.selection = selection;
-        self.reference = None;
+        self.choose(selection, None);
         Ok(match self.selection.is_empty() {
             true => "no units selected".into(),
             false => format!("{} selected", amount(&self.selected())),
@@ -12403,25 +12534,29 @@ impl State {
         for (attribute, units) in found {
             for target in units {
                 let (unit, attribute) = &target.key(attribute);
-                self.own_mut().retain(|(u, name), _| {
-                    let its = |(a, p)| a == attribute && p != Param::Offset;
-                    u != unit || !effects::split(name).is_some_and(its)
-                });
-                let key = (unit.clone(), Param::Amount.of(attribute));
-                if running.get(&key).is_some_and(|&v| v > 0) {
-                    self.put(unit, attribute, Param::Amount, 0);
-                }
-                // The cues can have variables, which a later effect must not get.
-                for p in [Param::Sizeby, Param::Speedby] {
-                    let key = (unit.clone(), p.of(attribute));
-                    if running.get(&key).is_some_and(|&v| v > 0) {
-                        self.put(unit, attribute, p, 0);
-                    }
-                }
+                self.end_on(running, unit, attribute);
             }
         }
         let names: Vec<&str> = found.keys().map(String::as_str).collect();
         format!("stopped {}", names.join(" and "))
+    }
+
+    /// Stop the effect on one attribute of one unit.
+    fn end_on(&mut self, running: &Running, unit: &str, attribute: &str) {
+        let of = |(u, name): &Key| {
+            let part = effects::split(name);
+            u == unit && part.is_some_and(|(a, p)| a == attribute && p != Param::Offset)
+        };
+        if self.own().keys().any(of) {
+            self.own_mut().retain(|key, _| !of(key));
+        }
+        // The cues can have variables, which a later effect must not get.
+        for p in [Param::Amount, Param::Sizeby, Param::Speedby] {
+            let key = (unit.to_string(), p.of(attribute));
+            if running.get(&key).is_some_and(|&v| v > 0) {
+                self.put(unit, attribute, p, 0);
+            }
+        }
     }
 
     /// Take away offsets. One that is only in the programmer is taken out of it.
