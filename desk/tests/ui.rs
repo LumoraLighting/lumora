@@ -294,6 +294,7 @@ fn server_answers_its_own_page_only() {
         ("/theme.css", "text/css"),
         ("/symbols.js", "text/javascript"),
         ("/sheets.js", "text/javascript"),
+        ("/fixtures.js", "text/javascript"),
         ("/sheet/fixtures/selected/sources", "[true,true]"),
         ("/sheet/fixtures/all/values", "[false,false]"),
         ("/sheet/fixtures/invalid/values", "404"),

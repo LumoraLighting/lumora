@@ -4667,6 +4667,11 @@ const parts = {
     make: designerSheet,
   },
 
+  fixtures: {
+    name: "Fixtures", about: "Select rows by feature, source or value", group: LIGHT, size: [950, 330],
+    make: featureTable,
+  },
+
   fixture_sheet: {
     name: "Fixture sheet", about: "Live fixture values and programmer data, with compact ranges", group: LIGHT, size: [800, 420],
     make: fixtureSheet,

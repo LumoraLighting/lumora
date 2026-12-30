@@ -835,6 +835,30 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .program-keyboard .program-kept { margin: 0; }
 #program-keys[aria-pressed=true], .program-shift[aria-pressed=true] { outline: 2px solid currentColor; }
 
+/* Live Fixtures on the free canvas. */
+.features-table { height: 100%; display: flex; flex-direction: column; min-width: 0; }
+.feature-tools { display: flex; gap: var(--gap); align-items: center; overflow-x: auto; white-space: nowrap; flex: none; padding-bottom: var(--gap); }
+.feature-tools [aria-pressed=true] { border-color: var(--chosen); }
+.feature-tools span:first-of-type { margin-left: auto; }
+.features-table .feature-hand { color: var(--held); }
+.features-table .feature-up { color: var(--up); }
+.features-table .feature-down { color: var(--down); }
+.features-table .feature-unchanged { color: var(--unchanged); }
+.features-table .feature-quiet { color: var(--muted); }
+.feature-scroll { overflow: auto; min-height: 0; scrollbar-width: thin; }
+.feature-scroll table { width: 100%; border-spacing: 0; text-align: left; white-space: nowrap; user-select: none; }
+.feature-scroll :is(th,td) { padding: 0 var(--gap); border: solid var(--line); border-width: 0 1px 1px 0; }
+.feature-scroll th { position: sticky; top: 0; z-index: 2; }
+.feature-scroll td:first-child { position: sticky; left: 0; background: var(--panel); z-index: 1; }
+.feature-scroll th:first-child { left: 0; z-index: 3; }
+.feature-scroll td { cursor: pointer; touch-action: none; }
+.feature-scroll td button { min-height: 0; height: calc(var(--press) - 1px); border: none; background: none; padding: 0 var(--gap); }
+.feature-scroll tr.child .feature-select { padding-left: var(--press); }
+.feature-scroll tr:has(.feature-select[aria-pressed=true]) td:first-child { background: var(--chosen); color: var(--on-next); }
+.feature-scroll tr:has(.feature-select[aria-pressed=mixed]) td:first-child { border-left: var(--gap) solid var(--chosen); }
+.feature-scroll tr:focus-within td { border-bottom-color: var(--chosen); }
+.feature-scroll td i { display: inline-block; vertical-align: middle; width: 1em; height: 1em; margin-right: var(--gap); }
+
 /* Step 13: read the provenance in the cell without copying another console. */
 .track > .row { flex-wrap: wrap; }
 .track .show-sources { --column: 148px; }

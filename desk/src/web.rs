@@ -42,7 +42,7 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 27] = [
+const FILES: [(&str, &str, &str); 28] = [
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -52,6 +52,7 @@ const FILES: [(&str, &str, &str); 27] = [
     ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
     ("/why.js", SCRIPT, include_str!("../ui/why.js")),
     ("/sheets.js", SCRIPT, include_str!("../ui/sheets.js")),
+    ("/fixtures.js", SCRIPT, include_str!("../ui/fixtures.js")),
     ("/track.js", SCRIPT, include_str!("../ui/track.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
