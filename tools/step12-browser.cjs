@@ -32,6 +32,7 @@ async function main() {
       part("paletteColor", 660, 350, 320, 320),
       part("paletteBeam", 990, 350, 320, 320),
       part("presets", 730, 0, 320, 340),
+      {...part("fader", 1060, 0, 120, 340), own: {what: {master: "grand"}}},
     ]}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
@@ -172,6 +173,45 @@ async function main() {
     await page.keyboard.press("Backspace");
     assert.equal(await line(), "1 Thru");
     assert.equal(sent, 0);
+    await page.keyboard.press("Escape");
+    // What the keys of Eos send, and that the desk takes it.
+    async function sends(strokes, ...want) {
+      for (const k of strokes) await page.keyboard.press(k);
+      const request = page.waitForRequest(r => r.url().endsWith("/command"));
+      await command(() => page.keyboard.press("Enter"));
+      assert.deepEqual((await request).postDataJSON().lines, want);
+    }
+    await command(() => page.evaluate(() => run("submaster House")));
+    await sends(["1", "T", "4", "A", "8", "0"], "Chan 1 Thru 4 At 80");
+    await sends(["C", "Q", "1", "C", "5"], "Copy Cue 1 To 5");
+    await sends(["Delete", "Q", "5"], "delete cue 5");
+    await sends(["Q", "1", "B"], "block 1");
+    await sends(["S", "1", "A", "5", "0"], "master 1 50");
+    await sends(["S", "1", "F"], "master 1 100");
+    await sends(["S", "1", "O"], "master 1 0");
+    await sends(["1", "Home"], "Chan 1", "home");
+    await sends(["1", "N"], "Chan 1", "sneak");
+    // A submaster without a level would be the grand master, so it is not sent.
+    const before = sent;
+    for (const k of ["S", "5", "0", "Enter"]) await page.keyboard.press(k);
+    await page.waitForTimeout(300);
+    assert.equal(sent, before);
+    assert.equal(await line(), "master 50");
+    await page.keyboard.press("Escape");
+    // A fader or a button that has the focus leaves these keys to the keyboard.
+    for (const focus of [".part [role=slider]", "#edit"]) {
+      await page.locator(focus).first().focus();
+      for (const k of ["1", "PageDown", "Home"]) await page.keyboard.press(k);
+      assert.equal(await line(), "1 Next Home", focus);
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Backspace");
+      assert.equal(await line(), "1", focus);
+      await sends([], "Chan 1");
+      assert.equal(await page.locator("#edit").getAttribute("aria-pressed"), "false");
+    }
+    // A long line does not push Please out of the part.
+    await page.evaluate(() => { for (let i = 0; i < 40; i++) programKey("Thru"); });
+    assert.equal(await page.locator(".program-keyboard").evaluate(b => b.parentElement.scrollHeight - b.parentElement.clientHeight), 0);
     await page.keyboard.press("Escape");
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);

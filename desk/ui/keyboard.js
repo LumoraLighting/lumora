@@ -98,7 +98,9 @@ function drawProgramKeys() {
       b.setAttribute("aria-pressed", String(Boolean(state?.[b.dataset.word.toLowerCase()])));
     }
     const selected = state?.groups?.find(g => g.id === state?.reference_group);
-    box.querySelector("output").textContent = programLine || (selected ? `Reference: Group ${selected.number} ${selected.name}` : " ");
+    const output = box.querySelector("output");
+    setText(output, programLine || (selected ? `Reference: Group ${selected.number} ${selected.name}` : " "));
+    output.scrollTop = output.scrollHeight;
     const shifted = box.querySelector(".program-shift");
     shifted.setAttribute("aria-pressed", String(programShift));
     box.querySelector(".program-main").hidden = programShift;
@@ -134,6 +136,24 @@ function programClear() {
 const AT_ONCE = ["Highlight", "Remdim", "Go", "Back"];
 // Commands of the desk that are written in small letters, and what follows them.
 const SMALL = /^(run|master|block|delete|stop|capture)\b/;
+/** What a line of the keyboard sends, or null if it may not be sent. */
+function linesFor(typed) {
+  const { numbers } = LAYOUTS[layoutName()];
+  let line = numbers && /^[0-9]/.test(typed) ? `${numbers} ${typed}` : typed;
+  if (numbers) {
+    // As Eos has it: the units or the cue first, and then what to do with them.
+    const units = /^((?:Chan|Group)(?: (?:[0-9.]+|Thru|Plus|Minus|Group))+) (Sneak(?: [0-9.]+)?|Home|stop|capture)$/;
+    const [, chosen, then] = units.exec(line) ?? [];
+    if (chosen) return [chosen, then.toLowerCase()]; // the second only if the first is done
+    line = line.replace(/^Cue ([0-9.]+) block$/, "block $1");
+  }
+  if (/^master\b/.test(line)) {
+    // Without a number and a level it would be the grand master.
+    const [, which, level, end] = /^master ([0-9.]+) (?:At ([0-9.]+)|(Full|Out))$/.exec(line) ?? [];
+    return which ? [`master ${which} ${level ?? (end === "Full" ? 100 : 0)}`] : null;
+  }
+  return [SMALL.test(line) ? line.toLowerCase() : line];
+}
 function programKey(word) {
   if (clearWaits) return void clearWaits.push(word);
   // One key of Eos for both words of a copy.
@@ -144,11 +164,10 @@ function programKey(word) {
     // These turn at once, and leave the line.
     ask(word);
   } else if (word === "Please") {
-    let line = programLine.trim();
-    const { numbers } = LAYOUTS[layoutName()];
-    if (numbers && /^[0-9]/.test(line)) line = `${numbers} ${line}`;
-    if (SMALL.test(line)) line = line.toLowerCase();
-    if (line) ask(line);
+    const line = programLine.trim();
+    const lines = line ? linesFor(line) : [];
+    if (!lines) return say("A submaster takes its number, and At with a level, Full or Out.", true);
+    if (lines.length) ask(...lines);
     programLine = "";
   } else if (word === "Backspace") {
     dropWord();
@@ -163,6 +182,13 @@ function programKey(word) {
   }
   drawProgramKeys();
 }
+/** Whether what has the focus uses this key itself. What is written in is left
+ *  alone already, and a fader has only the arrows, which are not used here. */
+function usedBy(target, key) {
+  if (!(target instanceof HTMLElement)) return false;
+  if (key === "Space") return target.matches("button, summary, a[href], [role=button]");
+  return target.dataset.keys?.split(" ").includes(key) ?? false;
+}
 function programPhysical(event) {
   if (event.metaKey || event.isComposing) return false;
   const target = event.target;
@@ -175,7 +201,7 @@ function programPhysical(event) {
   const key = event.key;
   const special = { Enter: "Please", Backspace: "Backspace", Escape: "Escape", "+": "Plus", "-": "Minus" };
   const name = programName(event);
-  if (!name || wanted(target, name)) return false;
+  if (!name || usedBy(target, name)) return false;
   const { idle = [], also = {} } = LAYOUTS[layoutName()];
   if (idle.includes(name)) return true;
   const [, label, other] = layoutKeys().find(([k]) => k === name) ?? [];
