@@ -1241,3 +1241,19 @@ fn update_preset_moves_other_programmers_along() {
     let e = r.command("update preset", 0).unwrap_err();
     assert!(e.contains("from their preset already: 1 value"), "{e}");
 }
+
+#[test]
+fn strip_spreads_in_selection_order_as_one_edit() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "dimmer 40 thru 80"]);
+    assert_eq!(channel(&mut r, 0, 1, 53), 102);
+    run(&mut r, 0, &["f 2 thru 1", "pan -270deg thru 270deg"]);
+    assert_eq!([1, 2].map(|n| channel(&mut r, 0, n, 1)), [255, 0]);
+    run(&mut r, 0, &["undo"]);
+    assert_eq!([1, 2].map(|n| channel(&mut r, 0, n, 1)), [128, 128]);
+    run(&mut r, 0, &["f 6 thru 1", "dimmer 0 thru 100"]);
+    assert_eq!(
+        [6, 5, 4, 3, 2, 1].map(|n| channel(&mut r, 0, n, 53)),
+        [0, 51, 102, 153, 204, 255]
+    );
+}

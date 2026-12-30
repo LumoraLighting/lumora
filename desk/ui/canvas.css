@@ -892,3 +892,6 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .strip-value b { font-size: var(--size-title); white-space: nowrap; }
 .value-rail { position: relative; height: var(--track); background: var(--ground); }
 .value-rail i { position: absolute; height: 100%; background: currentColor; }
+.strip-value b { cursor: text; }
+.strip-value input { width: 100%; }
+.strip-block .pad i { width: 10px; height: 10px; margin: -5px; background: var(--chosen); border-width: 2px; }

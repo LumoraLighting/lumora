@@ -1917,3 +1917,13 @@ fn palettes_and_group_recipes_respect_authored_scope() {
         )
         .is_err());
 }
+
+#[test]
+fn strip_spread_obeys_the_whole_selection_limit() {
+    let mut desk = Desk::limited("spread");
+    desk.work("Kim", &["f 1 thru 4", "dimmer 0 thru 100"])
+        .unwrap();
+    desk.work("Kim", &["f 1 thru 6"]).unwrap();
+    let error = desk.work("Kim", &["dimmer 0 thru 100"]).unwrap_err();
+    assert!(error.contains("limits"), "{error}");
+}
