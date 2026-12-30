@@ -1610,7 +1610,43 @@ class Engine:
         self.socket = socket.create_connection(("127.0.0.1", address["port"]), timeout=2)
         self.connection = self.socket.makefile("rb")
         self.batch_id = 0
-        self.say({"lumora": 40, "key": address["key"]})
+        # A v40 hello also works with older engines. Only the authenticated
+        # welcome can opt this connection into LPX1.
+        welcome = self.say({"lumora": 40, "key": address["key"]})
+        self.indexed = welcome.get("pixelwire") == "LPX1"
+        self.dictionary = None
+
+    def send_pixels(self, message, wanted, held):
+        if __package__:
+            from . import pixelwire
+        else:
+            import pixelwire
+        if not self.indexed or len(wanted)>pixelwire.MAX_KEYS:
+            return self.set_atomic(message)
+        if self.dictionary is None:
+            if held or not wanted:
+                return self.set_atomic(message)
+            try:
+                dictionary = pixelwire.Dictionary(wanted)
+            except ValueError:
+                return self.set_atomic(message)
+            raw = json.dumps(dictionary.keys,ensure_ascii=False,separators=(",",":")).encode()
+            if len(raw)>MAX_BATCH_BYTES:
+                return self.set_atomic(message)
+            self.epoch = secrets.token_bytes(16)
+            self.sequence = 0
+            self.binary("PixelMap",raw,epoch=list(self.epoch))
+            self.dictionary = dictionary
+        frame = pixelwire.encode(self.dictionary,self.epoch,self.sequence+1,wanted,held)
+        self.binary("PixelFrame",frame)
+        self.sequence += 1
+        if not wanted:
+            self.dictionary = None
+
+    def binary(self,kind,data,**meta):
+        header = encode_record({"SetBatch":{kind:{"bytes":len(data),**meta}}})
+        if self.say_line(header+data)!="Done":
+            raise ConnectionError("Pixel frame not acknowledged")
 
     def say(self, value):
         return self.say_line(encode_record(value))
@@ -1662,7 +1698,7 @@ def main():
                 settings["_look"] = engine.say({"Ask":"Look"})["Look"]
             msg, wanted, status = session.step(settings, rig, now)
             if msg["Set"]["values"] or msg["Set"]["gone"]:
-                engine.set_atomic(msg)
+                engine.send_pixels(msg,wanted,session.held)
                 session.accepted(wanted)
             output = settings.get("_session_psn_out")
             enabled = (isinstance(output,dict) and output.get("enabled") is True

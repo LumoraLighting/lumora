@@ -1,4 +1,4 @@
-//! Experimental LPX1 offline decoder. No socket, wire negotiation or mixer access.
+//! LPX1 transactional decoder shared by dry and authenticated sessions.
 //! A prepared transaction does not modify ownership until explicitly committed.
 //! Live integration must authenticate, bind epoch and dictionary to the current
 //! patch, apply atomically to the mixer and ACK, or disconnect/release on failure.
@@ -210,6 +210,15 @@ pub struct Transaction<'a> {
 impl Transaction<'_> {
     pub fn sets(&self) -> &[(u16, u16)] {
         &self.sets
+    }
+
+    /// A FULL packet is a transport optimisation. Reapplying unchanged
+    /// slots would steal precedence from another plugin on the same key.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        self.sets
+            .iter()
+            .copied()
+            .filter(|&(slot, value)| self.receiver.held[usize::from(slot)] != Some(value))
     }
 
     pub fn releases(&self) -> &[u16] {

@@ -111,6 +111,21 @@ def main():
                 setter.set_atomic(release)
                 assert snapshot()==before,"complete batch release did not restore underlying look"
                 assert not observer.say({"Ask":"Look"})["Look"]["plugins"],"plugin still owns output keys"
+                assert setter.indexed and not observer.indexed
+                setter.send_pixels(full,wanted,{})
+                assert snapshot()==wanted
+                newer = dict(wanted)
+                newer[next(iter(wanted))] = 100
+                setter.send_pixels(p.packet(newer,wanted),newer,wanted)
+                assert snapshot()==newer
+                setter.send_pixels(release,{},newer)
+                assert snapshot()==before
+                setter.send_pixels(full,wanted,{})
+                assert snapshot()==wanted
+                setter.socket.sendall(p.encode_record({"SetBatch":{"PixelFrame":{"bytes":70}}})+b"LPX1")
+                setter.close()
+                until(lambda:snapshot()==before)
+                print("LPX1 full, delta, release and truncated disconnect passed.",flush=True)
                 print("Step 15 dry atomic batch: 4096 RGBW pixels / 16384 values / 32 universes; full commit and release passed.",flush=True)
             finally:
                 for client in connections:

@@ -1,8 +1,16 @@
-# Indexed pixel frame experiment (LPX1)
+# Indexed pixel frames (LPX1)
 
-This is **offline research**, not a supported plugin protocol. The active v40 JSON
-Set/SetBatch and authenticated TLS worker protocol are unchanged. Only the
-coordinator owns plugin values; no worker has an engine or DMX output path.
+The pixel plugin sends its v40 hello. Only an authenticated Values welcome
+with `pixelwire: "LPX1"` enables binary records (engine wire 44). Otherwise
+use JSON Set/SetBatch. Only the coordinator connects to the engine.
+
+Send a newline-terminated JSON SetBatch line with either `PixelMap`
+(fields `bytes` and `epoch`, an array of 16 random bytes for this mapping)
+or `PixelFrame` (field `bytes`). Immediately follow it with exactly that
+many raw bytes, without a trailing newline. PixelMap carries the UTF-8 JSON
+array of key pairs (at most 2 MiB), PixelFrame carries one frame below.
+Each body has a two-second deadline. Wait for Done before advancing.
+Static looks have no idle deadline between records.
 
 A dictionary for one mapping has at most 16,384 unique, lexicographically sorted
 (fixture, attribute) pairs; each UTF-8 component is 1–256 bytes. Its SHA-256 digest
@@ -14,22 +22,12 @@ The 65-byte big-endian header is magic LPX1, u8 kind, 16-byte connection epoch,
 * DELTA (2): ordered unique (u16 slot, u16 value) rows followed by ordered u16
   release slots, with no overlap. Release slots must be currently owned.
 * RELEASE (3): no payload; clears all connection-owned values and terminates
-  this offline epoch. A fresh epoch is necessary to resume. Disconnect likewise clears.
+  this epoch. A fresh epoch is necessary to resume. Disconnect likewise clears.
 * Maximum frame is 65 + 4 × 16,384 bytes. Length, bounds, epoch, digest and sequence
-  are validated before the candidate ownership map is published. This model
-  does not parse a stream or provide authentication; malformed input leaves the
-  old map untouched and a future transport must close/release on protocol error.
-
-The receiver is a model, not an engine mixer. In a negotiated live implementation,
-authenticate the existing Values connection, register keys only after rig/attribute
-validation, invalidate dictionary on patch or mapping change, bind epoch to fresh
-arm and connection, read bounded headers/bodies under an absolute deadline, apply
-through a single validated mixer transaction, ACK before advancing sender state,
-and close/release on any malformed, late or lost frame. Never apply shards or
-automatically fall back to CPU on worker loss. Preserve cue/programmer priority,
-overlapping plugin ownership, 16-bit exactness and all existing SetBatch bounds.
-The current limit deliberately does not attempt 65k pixels; larger slot spaces
-would need a new format and resource/latency tests.
+  are validated before the candidate ownership map is published.
+  Invalid or incomplete bodies disconnect and release. Address edits keep
+  stable fixture keys. A changed rig can release and register again on the
+  same connection. The engine validates new values against its current patch.
 
 ## Measurement
 
@@ -57,7 +55,5 @@ unchanged | 32 | 65 | 0.901 | 17.822 | 0.445
 dense | 666465 | 32833 | 77.884 | 28.100 | 5.412
 release | 568161 | 65 | 70.435 | 5.393 | 0.618
 
-Unchanged live frames are not sent at all. The binary prototype validates both
-maps every call and is slower on sparse data: it is not ready for deployment.
-The large dense/release payload reductions justify profiling a Rust-native,
-prevalidated slot path; don't infer end-to-end speed from byte counts.
+Unchanged live frames are not sent at all. Sparse updates can cost
+more CPU than JSON. These historical codec timings exclude transport and mixing.
