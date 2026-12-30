@@ -8,6 +8,8 @@ on:
       - 'engine/examples/pixelwire_bench.rs'
       - 'vectors/pixelwire.json'
       - 'tools/gen-pixelwire-vectors.py'
+      - 'engine/src/profile.rs'
+      - 'engine/tests/stage.rs'
       - 'engine/src/stage.rs'
       - 'engine/examples/pixel_batch_bench.rs'
       - 'plugins/pixelmap/**'
@@ -40,13 +42,15 @@ jobs:
         working-directory: ${{ runner.temp }}/lumora-pixel-baseline
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
-          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 32
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 12 128
       - name: Candidate synthetic wire and engine latency
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
-          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 32
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 12 128
       - name: Candidate experimental offline codec and render delta measurements
         run: |
           if [ -f tools/pixelwire-benchmark.py ]; then
