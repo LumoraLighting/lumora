@@ -21,6 +21,11 @@ if __package__:
 else:
     import psn, gpu, media_ingest, distributed, video, shared_video, ndi
 
+if __package__:
+    from . import osc_tracking
+else:
+    import osc_tracking
+
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
 MAX_KEYS = 4096
@@ -966,7 +971,8 @@ class TrackingReceiver:
         if address == self.address:
             return
         self.close()
-        self.psn = psn.PSNReceiver(spec, token, ids)
+        factory = osc_tracking.Receiver if isinstance(spec,osc_tracking.Config) else psn.PSNReceiver
+        self.psn = factory(spec, token, ids)
         self.address = address
 
     def poll(self):
@@ -1010,6 +1016,8 @@ def tracking_port(raw, token):
 def tracking_request(raw, token):
     if not isinstance(raw, dict) or raw.get("token") != token:
         return None
+    if raw.get("protocol") == "osc":
+        return osc_tracking.request(raw)
     if raw.get("protocol") == "psn":
         return psn.request(raw)
     port = tracking_port(raw, token)
@@ -1499,7 +1507,7 @@ class Session:
                   "tracking": {**self.tracking.status(requires_tracking),
                                "ids": [marker for _, marker in self.plan.external] if requires_tracking else [],
                                "port": self.tracking_port,
-                               "protocol": ("psn" if isinstance(self.tracking_request, psn.PSNConfig)
+                               "protocol": (getattr(self.tracking_request,"protocol","psn") if isinstance(self.tracking_request, psn.PSNConfig)
                                             else "json" if self.tracking_request is not None else None),
                                "endpoint": ({"interface": self.tracking_request.interface,
                                              "sender": self.tracking_request.sender, "group": self.tracking_request.group}

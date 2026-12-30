@@ -2,6 +2,15 @@
 
 Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. CPU requires only Python 3.9+ (optional GPU setup below); the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
 
+## OSC tracking
+
+Choose OSC under External position tracking. Set the local IPv4 interface,
+permitted sender and unicast port. A pattern such as `/tracker/{id}/xyz`
+matches one marker ID. Send a single OSC message per marker with three
+float, double or integer coordinates in metres. All selected markers must
+arrive within 200 ms. Bundles are ignored. Tracking transform, expiry and
+rearming are shared with PSN. Tested with synthetic messages only.
+
 ## Moving zones and scenery
 
 With CPU rendering, use Moving zones and scenery to set a layer's ball radius
