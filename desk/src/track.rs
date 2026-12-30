@@ -178,7 +178,7 @@ pub fn matrix(
     kind: &str,
     page: usize,
 ) -> Result<Value, String> {
-    use lumora_engine::{cues::group_of, rig};
+    use lumora_engine::{cues::group_of, profile::DIMMER, rig};
     use std::collections::BTreeMap;
     let show = editor.show();
     let cues = &show.lists.get(&list).ok_or("the list is gone")?.cues;
@@ -264,6 +264,32 @@ pub fn matrix(
                     if rig::takes(profile, &actual) {
                         keys.insert((unit.clone(), actual));
                     }
+                }
+            }
+        }
+    }
+    // The dimmer of a cell is not that of its lamp. It has no column of its
+    // own above, unless the list sets it, so also give it one where the
+    // programmer of the one who reads has another level than for the lamp.
+    if let Some(hand) = editor.hands().0.get(&editor.hand()) {
+        if kind != "groups" && wanted(DIMMER) {
+            for (key @ (unit, name), entry) in hand.values.iter() {
+                let (plain, cell) = cells::plain(name);
+                let lamp = (unit.clone(), DIMMER.to_string());
+                let listed = selected
+                    || scope == "all"
+                    || keys
+                        .range((unit.clone(), String::new())..)
+                        .next()
+                        .is_some_and(|k| k.0 == *unit);
+                if plain == DIMMER
+                    && cell.is_some()
+                    && listed
+                    && includes(unit, cell)
+                    && editor.profile(unit).is_some_and(|p| rig::takes(p, name))
+                    && hand.values.get(&lamp).map(|e| e.value) != Some(entry.value)
+                {
+                    keys.insert(key.clone());
                 }
             }
         }
