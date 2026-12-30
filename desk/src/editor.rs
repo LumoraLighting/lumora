@@ -926,6 +926,36 @@ struct Kinds {
     types: Arc<Types>,
 }
 
+/// See [`Editor::rig_copy`]. Each does what that of [`Editor`] does.
+pub(crate) struct RigCopy {
+    units: BTreeMap<u64, String>,
+    kinds: Kinds,
+}
+
+impl RigCopy {
+    pub(crate) fn profile(&self, unit: &str) -> Option<&Profile> {
+        self.kinds.profile(unit)
+    }
+
+    pub(crate) fn cells(&self, unit: &str) -> &[u64] {
+        self.profile(unit).map_or(&[], |p| p.cells())
+    }
+
+    pub(crate) fn number(&self, id: &str) -> Option<String> {
+        number_of(&self.units, &self.kinds, id)
+    }
+}
+
+/// The number of a unit or cell, as it is said.
+fn number_of(units: &BTreeMap<u64, String>, kinds: &Kinds, id: &str) -> Option<String> {
+    let t = kinds.target(id)?;
+    let (n, _) = units.iter().find(|(_, u)| **u == t.unit)?;
+    Some(match t.cell {
+        None => n.to_string(),
+        Some(c) => format!("{n}.{c}"),
+    })
+}
+
 impl Kinds {
     fn new(patch: &Units, types: &Arc<Types>) -> Kinds {
         let units = patch.values();
@@ -1043,6 +1073,15 @@ fn preset_level(show: &Show, sources: &Sources, id: &str, attribute: &str) -> li
         Some(&v) if !without && units.values().all(|&other| other == v) => library::Level::Value(v),
         _ => library::Level::Units(Arc::new(units)),
     }
+}
+
+/// On how many attributes of units a preview has something.
+fn edited(draft: &Values) -> usize {
+    let plain = |(unit, name): &Key| {
+        let attribute = effects::split(name).map_or(name.as_str(), |(a, _)| a);
+        (unit.clone(), attribute.to_string())
+    };
+    draft.keys().map(plain).collect::<BTreeSet<_>>().len()
 }
 
 /// What is said when effects do not all fit.
@@ -2532,6 +2571,9 @@ pub struct Editor {
     /// While a user on the network works, the programmer of the person at the
     /// computer. `state.hand` is then that of the user, or 0 for none.
     desk_hand: Option<u64>,
+    /// Whether [`Editor::edit`] only changes the state, see
+    /// [`Editor::delegate_effect`].
+    scratch: bool,
     delegations: crate::delegation::Delegations,
     desk_contexts: BTreeMap<u64, Place>,
     /// Editing context of inactive programmers of the current operator.
@@ -3213,6 +3255,7 @@ impl Editor {
             recording: None,
             desk_hand: None,
             delegations: Default::default(),
+            scratch: false,
             desk_contexts: BTreeMap::new(),
             places: BTreeMap::new(),
             limits: None,
@@ -5247,10 +5290,24 @@ impl Editor {
         if self.delegations.active.is_empty() {
             return Ok(());
         }
-        if before.show.patch != after.show.patch || before.show.groups != after.show.groups {
-            return Err(
-                "finish or cancel designer assignments before changing the patch or groups".into(),
-            );
+        let fixed = || {
+            Err("finish or cancel designer assignments before changing the patch or groups".into())
+        };
+        if before.show.patch != after.show.patch {
+            return fixed();
+        }
+        // A group that an assignment has references to may be changed. Done
+        // then refuses it.
+        if before.show.groups != after.show.groups {
+            let (a, b) = (&before.show.groups, &after.show.groups);
+            let mut all = a.iter().chain(b.iter()).map(|(id, _)| id);
+            let used = |id: &String| {
+                let mut active = self.delegations.active.values();
+                active.any(|r| r.groups.contains_key(id))
+            };
+            if all.any(|id| a.get(id) != b.get(id) && !used(id)) {
+                return fixed();
+            }
         }
         for r in self.delegations.active.values() {
             let blocked = || {
@@ -5261,12 +5318,32 @@ impl Editor {
             };
             let old = before.hands.0.get(&r.hand).ok_or_else(blocked)?;
             let new = after.hands.0.get(&r.hand).ok_or_else(blocked)?;
-            if (old.on, old.priority, old.since, &old.user, &old.recipes)
-                != (new.on, new.priority, new.since, &new.user, &new.recipes)
+            if (old.on, old.priority, old.since, &old.user)
+                != (new.on, new.priority, new.since, &new.user)
             {
                 return Err(blocked());
             }
-            if after.touched.iter().any(|key| r.keys.contains(key)) {
+            // A reference elsewhere in the programmer is not this one's.
+            for id in old.recipes.symmetric_difference(&new.recipes) {
+                let rule = after.show.group_recipes.rules.get(id);
+                let rule = rule.or_else(|| before.show.group_recipes.rules.get(id));
+                let keys = State::recipe_keys(&after.show, &self.kinds, rule.ok_or_else(blocked)?)?;
+                if keys.iter().any(|k| r.covers(k)) {
+                    return Err(blocked());
+                }
+            }
+            let moved = r.groups.keys().any(|id| {
+                let holds = |s: &State| s.show.groups.get(id).map(|g| g.holds.clone());
+                holds(before) != holds(after)
+            });
+            // What a changed group does to the cache of its references.
+            let cache = |e: Option<&Entry>, s: &State| {
+                e.is_none_or(|e| {
+                    let source = e.preset.as_ref();
+                    source.is_some_and(|id| s.show.group_recipes.rules.contains_key(id))
+                })
+            };
+            if after.touched.iter().any(|key| r.covers(key)) {
                 return Err(blocked());
             }
             for n in before
@@ -5283,15 +5360,17 @@ impl Editor {
                 }
                 // A competing source already holding any leased key cannot be
                 // promoted/paused mid-assignment. Unrelated programmers remain free.
-                let affecting = |h: Option<&Hand>| {
-                    h.is_some_and(|h| h.values.keys().any(|k| r.keys.contains(k)))
-                };
+                let affecting =
+                    |h: Option<&Hand>| h.is_some_and(|h| h.values.keys().any(|k| r.covers(k)));
                 let mix = |h: Option<&Hand>| h.map(|h| (h.on, h.priority, h.since));
                 if (affecting(was) || affecting(is)) && mix(was) != mix(is) {
                     return Err(blocked());
                 }
-                for key in &r.keys {
-                    if was.and_then(|h| h.values.get(key)) != is.and_then(|h| h.values.get(key)) {
+                let held = was.into_iter().chain(is).flat_map(|h| h.values.keys());
+                for key in held.filter(|k| r.covers(k)) {
+                    let a = was.and_then(|h| h.values.get(key));
+                    let b = is.and_then(|h| h.values.get(key));
+                    if a != b && !(moved && cache(a, before) && cache(b, after)) {
                         return Err(blocked());
                     }
                 }
@@ -5320,12 +5399,6 @@ impl Editor {
         if !hand.on {
             return Err("activate the originating programmer before delegating live".into());
         }
-        if self.reference.is_some() || !hand.recipes.is_empty() {
-            return Err(
-                "live delegation currently requires a fixed programmer without group recipes"
-                    .into(),
-            );
-        }
         let owner = hand.user.clone();
         if owner
             .as_ref()
@@ -5333,13 +5406,21 @@ impl Editor {
         {
             return Err("choose another user as designer".into());
         }
+        let reference = self.reference.clone();
+        let selection = match &reference {
+            Some(id) => {
+                let group = self.state.show.groups.get(id);
+                group.ok_or("the group is gone")?.holds.clone()
+            }
+            None => self.selection.clone(),
+        };
         let keys: BTreeSet<Key> = self
             .attributes
             .iter()
             .filter(|a| family.allows(a))
             .flat_map(|a| {
                 self.kinds
-                    .having(&self.selection, a)
+                    .having(&selection, a)
                     .into_iter()
                     .map(move |t| t.key(a))
             })
@@ -5364,6 +5445,23 @@ impl Editor {
         {
             return Err(self.deny("the assigned scope"));
         }
+        let mut used: BTreeSet<&String> = reference.iter().collect();
+        for id in &hand.recipes {
+            let rule = self.state.show.group_recipes.rules.get(id);
+            let rule = rule.ok_or("recipe is gone")?;
+            let held = State::recipe_keys(&self.state.show, &self.kinds, rule)?;
+            if held.iter().any(|k| keys.contains(k)) {
+                used.insert(&rule.group);
+            }
+        }
+        let groups = used
+            .into_iter()
+            .map(|id| {
+                let group = self.state.show.groups.get(id);
+                let holds = group.ok_or("the group is gone")?.holds.clone();
+                Ok((id.clone(), holds))
+            })
+            .collect::<Result<_, String>>()?;
         // Keep an otherwise empty local programmer alive while another one is edited.
         if !hand.matters() {
             self.edit(|s, _, _| {
@@ -5384,11 +5482,18 @@ impl Editor {
             owner_account,
             designer_account,
             family,
-            selection: self.selection.clone(),
+            selection,
+            reference,
+            groups,
+            effects: Vec::new(),
+            report: String::new(),
             keys,
             draft: Values::new(),
             edited: 0,
             taken: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            list: self.state.list,
+            time: None,
             asked: self.made.clone(),
         };
         self.delegations.active.insert(id.clone(), request);
@@ -5415,7 +5520,9 @@ impl Editor {
             families: limits.attributes,
             lists: limits.lists,
         };
+        let listed = bound.lists.as_ref();
         r.keys.iter().all(|k| bound.allows(k))
+            && (r.time.is_none() || listed.is_none_or(|all| all.contains(&r.list)))
     }
 
     fn delegate_recipient(&self, r: &crate::delegation::Request) -> bool {
@@ -5536,16 +5643,210 @@ impl Editor {
             .get_mut(id)
             .ok_or("assignment gone")?;
         request.draft.extend(changes);
-        request.edited = request.draft.len();
+        request.edited = edited(&request.draft);
         self.revision += 1;
         Ok(format!("designer assignment {id} preview"))
+    }
+
+    /// `delegate time ID CUE UP [DOWN [DELAY]]`. It is kept with the
+    /// assignment, and no cue changes until the owner gives `delegate done`.
+    pub(crate) fn delegate_time(&mut self, id: &str, words: &[&str]) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if !self.delegate_recipient(r) {
+            return Err("only the assigned designer may edit".into());
+        }
+        let (number, times) = match words {
+            [number, times @ ..] if (1..=3).contains(&times.len()) => (*number, times),
+            _ => return Err("use Delegate Time ID CUE UP DOWN DELAY".into()),
+        };
+        let new = timing(times, None)?;
+        let list = self.state.show.lists.get(&r.list);
+        let list = list.ok_or("the cue list of the assignment is gone")?;
+        let cue = list.cues.find_number(number).map_err(text)?;
+        let cue = cue.ok_or_else(|| format!("no cue {number}"))?;
+        let changes = list.cues.changes(&cue).map_err(text)?;
+        if !changes.keys().any(|k| r.covers(k)) {
+            return Err(format!("cue {number} sets nothing of what was given"));
+        }
+        if let Some(bound) = self.bound(&self.state.show) {
+            if bound.lists.is_some_and(|all| !all.contains(&r.list)) {
+                return Err(self.deny("the cue list of the assignment"));
+            }
+        }
+        // A lock of the owner is no hindrance, as they are the one to take it.
+        let owner = r.owner.clone();
+        let theirs = |by: &Person| match (by, &owner) {
+            (Person::User(name), Some(owner)) => {
+                users::same_name(owner, &users::programmer_name(name))
+            }
+            (Person::Desk, None) => true,
+            _ => false,
+        };
+        let thing = Thing::Cue(r.list, cue.clone());
+        self.locks.expire();
+        let blocked = self.locks.in_the_way(&Person::of(&self.made), &thing);
+        if let Some((thing, by)) = blocked.filter(|(_, by)| !theirs(by)) {
+            let e = has(&by, &thing.call(&[&self.state.show]));
+            return Err(self.locked(e));
+        }
+        let proposed = crate::delegation::CueTime {
+            cue,
+            up_us: new.up_us,
+            down_us: new.down_us,
+            delay_us: times.get(2).map(|_| new.delay_us),
+        };
+        let r = self
+            .delegations
+            .active
+            .get_mut(id)
+            .ok_or("assignment gone")?;
+        r.time = Some(proposed);
+        self.revision += 1;
+        Ok(format!(
+            "designer assignment {id} proposes times for cue {number}"
+        ))
+    }
+
+    /// The proposed times of an assignment, as the owner sees them.
+    pub(crate) fn delegate_times(
+        &self,
+        r: &crate::delegation::Request,
+    ) -> Option<serde_json::Value> {
+        let time = r.time.as_ref()?;
+        let list = self.state.show.lists.get(&r.list);
+        let cue = list.and_then(|l| l.cues.number(&time.cue).ok());
+        let seconds = |us: i64| us as f64 / 1e6;
+        Some(serde_json::json!({
+            "list": list.map(|l| l.number), "list_name": list.map(call_list), "cue": cue, "up": seconds(time.up_us),
+            "down": seconds(time.down_us), "delay": time.delay_us.map(seconds)
+        }))
+    }
+
+    /// The programmer that an assignment came from.
+    pub(crate) fn delegate_origin(&self, id: &str) -> Option<u64> {
+        self.delegations.active.get(id).map(|r| r.hand)
+    }
+
+    /// `delegate effect ID` and the words of an effect command. It is run on a
+    /// copy of the programmer that the assignment came from, with its preview
+    /// and only what is assigned, and what it changes there goes in the
+    /// preview. `running` is as for that programmer.
+    pub(crate) fn delegate_effect(
+        &mut self,
+        id: &str,
+        word: &str,
+        rest: &str,
+        running: &Running,
+    ) -> Result<String, String> {
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        if !self.delegate_recipient(r) {
+            return Err("only the assigned designer may edit".into());
+        }
+        let mut running = running.clone();
+        running.retain(|key, _| r.covers(key));
+        let mut state = self.state.clone();
+        state.hand = r.hand;
+        state.touched.clear();
+        let hand = state.hands.0.get_mut(&r.hand);
+        let values = Arc::make_mut(&mut hand.ok_or("origin programmer gone")?.values);
+        values.extend(r.draft.clone());
+        values.retain(|k, _| r.covers(k) && !r.removed.contains(k));
+        let before = values.clone();
+        let hand = r.hand;
+
+        let selection = std::mem::replace(&mut self.selection, r.selection.clone());
+        let reference = self.reference.take();
+        let own = std::mem::replace(&mut self.state, state);
+        self.scratch = true;
+        let reply = self.command(word, rest, &running);
+        self.scratch = false;
+        let mut after = std::mem::replace(&mut self.state, own);
+        self.selection = selection;
+        self.reference = reference;
+        let reply = reply.ok_or("that is no effect command")??;
+
+        if after.show != self.state.show {
+            return Err("an assignment cannot change the effects of the library".into());
+        }
+        let values = after.hands.0.remove(&hand);
+        let values = values.ok_or("origin programmer gone")?.values;
+        let mut put = std::mem::take(&mut after.touched);
+        let changed = values.iter().filter(|(k, e)| before.get(*k) != Some(*e));
+        put.extend(changed.map(|(k, _)| k.clone()));
+        put.retain(|k| values.contains_key(k));
+        let gone = before.keys().filter(|k| !values.contains_key(*k));
+        let gone: Vec<Key> = gone.cloned().collect();
+        let r = self
+            .delegations
+            .active
+            .get(id)
+            .ok_or("no pending assignment")?;
+        let effect = |k: &&Key| r.covers(k) && effects::split(&k.1).is_some();
+        if !put.iter().chain(&gone).all(|k| effect(&k)) {
+            return Err("attribute is outside the assigned scope".into());
+        }
+        if self
+            .bound(&self.state.show)
+            .is_some_and(|b| put.iter().chain(&gone).any(|k| !b.allows(k)))
+        {
+            return Err(self.deny("the delegated values"));
+        }
+        let held = self.state.hands.0.get(&hand).map(|h| h.values.clone());
+        let held = held.ok_or("origin programmer gone")?;
+        let r = self
+            .delegations
+            .active
+            .get_mut(id)
+            .ok_or("assignment gone")?;
+        for key in &put {
+            r.removed.remove(key);
+            r.draft.insert(key.clone(), values[key].clone());
+        }
+        for key in gone {
+            // What only the preview had is just dropped. What the programmer
+            // has is hidden until Done takes it out.
+            if !held.contains_key(&key) {
+                r.draft.remove(&key);
+                continue;
+            }
+            let Some((attribute, param)) = effects::split(&key.1) else {
+                continue;
+            };
+            let value = param.unset(attribute);
+            let entry = Entry {
+                value,
+                preset: None,
+            };
+            r.draft.insert(key.clone(), entry);
+            r.removed.insert(key);
+        }
+        r.edited = edited(&r.draft);
+        r.effects.retain(|line| *line != format!("{word} {rest}"));
+        r.effects.push(format!("{word} {rest}"));
+        if r.effects.len() > 32 {
+            r.effects.remove(0);
+        }
+        // What is set again goes over a cue that has taken it.
+        put.retain(|k| self.holders(k).first().is_some_and(|(n, ..)| *n == hand));
+        self.put.extend(put);
+        self.revision += 1;
+        Ok(format!("designer assignment {id} preview: {reply}"))
     }
 
     /// Note what cues have now of the pending assignments.
     pub(crate) fn delegate_passed(&mut self, passed: &[Key]) {
         for r in self.delegations.active.values_mut() {
-            let had = passed.iter().filter(|k| r.keys.contains(*k));
-            r.taken.extend(had.cloned());
+            let had = passed.iter().filter(|k| r.covers(k)).cloned();
+            let had: Vec<Key> = had.collect();
+            r.taken.extend(had);
         }
     }
 
@@ -5555,12 +5856,30 @@ impl Editor {
             .active
             .get(id)
             .ok_or("no pending assignment")?;
-        if if done {
+        if done && r.time.is_some() {
+            // It changes a cue, so it is for the owner to take.
+            if !self.delegate_owner(r) {
+                return Err("the owner takes proposed cue times with Delegate Done".into());
+            }
+        } else if if done {
             !self.delegate_recipient(r)
         } else {
             !self.delegate_recipient(r) && !self.delegate_owner(r)
         } {
             return Err("not your designer assignment".into());
+        }
+        if done {
+            for (id, holds) in &r.groups {
+                let group = self.state.show.groups.get(id);
+                let why = match group {
+                    Some(g) if g.holds == *holds => continue,
+                    Some(g) => format!("group {} has changed", g.about.exact()),
+                    None => "a referenced group is gone".into(),
+                };
+                return Err(format!(
+                    "{why} since it was given; the preview is kept: put the group back as it was, or use Delegate Cancel"
+                ));
+            }
         }
         // The preview is only seen where its programmer wins.
         let seen: Vec<Key> = r
@@ -5574,8 +5893,15 @@ impl Editor {
             .active
             .remove(id)
             .ok_or("assignment gone")?;
+        let mut timed = String::new();
+        let mut report = String::new();
         if done {
-            let draft = request.draft.clone();
+            let mut draft = request.draft.clone();
+            // What was taken out stays out. A stop over the effect of a cue
+            // was set as a value of its own, and is not among these.
+            let gone = request.removed.clone();
+            draft.retain(|key, _| !gone.contains(key));
+            let seen: Vec<Key> = seen.into_iter().filter(|k| !gone.contains(k)).collect();
             let hand = request.hand;
             // Do not touch the designer's current programmer, selection or cue list.
             // What is returned is the newest, also where a cue has taken the
@@ -5584,15 +5910,47 @@ impl Editor {
             let mut asked = request.asked.clone();
             asked.what.clone_from(&self.made.what);
             self.on_behalf = Some(asked);
+            let fade = self.fade;
+            let kinds = self.kinds.clone();
             let result = self.edit(|s, _, _| {
+                let mut reply = String::new();
+                if let Some(time) = &request.time {
+                    // The list that the owner works in stays theirs.
+                    let was = s.list;
+                    s.list = request.list;
+                    let timed = s.time_given(time, fade, |k| request.covers(k));
+                    s.list = was;
+                    reply = timed?;
+                }
+                let h = s.hands.0.get(&hand).ok_or("origin programmer gone")?;
+                let dynamic = request.reference.is_some() || !h.recipes.is_empty();
+                let before = dynamic.then(|| s.clone());
                 let h = s.hands.0.get_mut(&hand).ok_or("origin programmer gone")?;
-                Arc::make_mut(&mut h.values).extend(draft);
-                Ok(String::new())
+                let values = Arc::make_mut(&mut h.values);
+                values.retain(|key, _| !gone.contains(key));
+                let rules = &s.show.group_recipes.rules;
+                values.extend(draft.iter().map(|(key, entry)| {
+                    let mut entry = entry.clone();
+                    // What the designer set is fixed until a reference is made.
+                    if entry.preset.as_ref().is_some_and(|p| rules.contains_key(p)) {
+                        entry.preset = None;
+                    }
+                    (key.clone(), entry)
+                }));
+                if let Some(before) = before {
+                    s.forget_removed_recipes(&before, &kinds, false)?;
+                    report = s.return_references(&request, &draft, &kinds)?;
+                    s.rebuild_recipes(&kinds)?;
+                }
+                Ok(reply)
             });
             self.on_behalf = None;
-            if let Err(e) = result {
-                self.delegations.active.insert(id.to_string(), request);
-                return Err(e);
+            match result {
+                Ok(reply) => timed = reply,
+                Err(e) => {
+                    self.delegations.active.insert(id.to_string(), request);
+                    return Err(e);
+                }
             }
             self.put.extend(seen);
         } else {
@@ -5600,9 +5958,18 @@ impl Editor {
             self.kept.extend(taken);
         }
         let status = if done { "returned" } else { "cancelled" };
+        let mut request = request;
+        request.report.clone_from(&report);
         self.delegations.close(request, status);
         self.revision += 1;
-        Ok(format!("designer assignment {id} {status}"))
+        let timed = match timed.is_empty() {
+            true => timed,
+            false => format!(": {timed}"),
+        };
+        if !report.is_empty() {
+            report.insert_str(0, ". ");
+        }
+        Ok(format!("designer assignment {id} {status}{timed}{report}"))
     }
 
     /// How long the change of programmers since the last time takes.
@@ -7717,9 +8084,6 @@ impl Editor {
         if src.user != dst.user {
             return Err("merge requires two programmers of the same operator".into());
         }
-        if !src.recipes.is_empty() || !dst.recipes.is_empty() || self.reference.is_some() {
-            return Err("merge currently requires fixed programmers without group recipes".into());
-        }
         if self
             .delegations
             .active
@@ -7729,13 +8093,21 @@ impl Editor {
             return Err("finish or cancel assignments before merging these programmers".into());
         }
         let values = src.values.clone();
+        let recipes = src.recipes.clone();
         let count = values.len();
+        let kinds = self.kinds.clone();
         self.edit(|s, _, _| {
-            Arc::make_mut(&mut s.hands.0.get_mut(&to).ok_or("destination gone")?.values).extend(
+            let hand = s.hands.0.get_mut(&to).ok_or("destination gone")?;
+            let dynamic = !recipes.is_empty() || !hand.recipes.is_empty();
+            Arc::make_mut(&mut hand.values).extend(
                 values
                     .iter()
                     .map(|(key, entry)| (key.clone(), entry.clone())),
             );
+            if dynamic {
+                s.merge_recipes(to, &recipes, &values, &kinds)?;
+                s.rebuild_recipes(&kinds)?;
+            }
             Ok(format!(
                 "merged {count} values from programmer {from} into {to}"
             ))
@@ -8322,6 +8694,11 @@ impl Editor {
         let mut new = self.state.clone();
         let units: Vec<String> = self.units.values().cloned().collect();
         let reply = change(&mut new, &self.selection, &units)?;
+        // The state is a copy, and the caller takes what it needs of it.
+        if self.scratch {
+            self.state = new;
+            return Ok(reply);
+        }
         if let Some(group) = &self.reference {
             let same_recipes = new.hands.0.get(&new.hand).map(|h| &h.recipes)
                 == self.state.hands.0.get(&self.state.hand).map(|h| &h.recipes);
@@ -8330,12 +8707,18 @@ impl Editor {
             }
         }
 
+        let undoing = self.made.takes.is_some();
         let removed = new.show.patch == self.state.show.patch
-            && new.forget_removed_recipes(&self.state, &self.kinds)?;
+            && new.forget_removed_recipes(&self.state, &self.kinds, undoing)?;
+
+        // Undo can bring back references, or values of one, as they were cached
+        // before a preset or a group changed.
+        let relinked = undoing && new.relinked(&self.state);
 
         // A fixed value written into a cue must take priority now, not only the
         // next time a group happens to be remapped.
         if (removed
+            || relinked
             || new.show.lists != self.state.show.lists
             || new.show.places != self.state.show.places)
             && new.show.patch == self.state.show.patch
@@ -8992,7 +9375,7 @@ impl Editor {
             let gone: usize = lists.map(|l| l.cues.retain(fits)).sum();
             s.show.remove_units(&removed);
             s.show.patch = Some(units.clone());
-            s.follow_layers(&kinds);
+            s.follow_layers(&kinds, &s.show.families.clone());
             s.rebuild_recipes(&kinds)?;
             Ok(match gone {
                 0 => String::new(),
@@ -9161,8 +9544,9 @@ impl Editor {
         };
         let kinds = self.kinds.clone();
         self.edit(|s, _, _| {
+            let before = s.show.families.clone();
             s.show.families.insert(kind.clone(), family.clone());
-            s.follow_layers(&kinds);
+            s.follow_layers(&kinds, &before);
             s.rebuild_recipes(&kinds)?;
             Ok(match &family {
                 Some(family) => format!("{kind} is in family {family}"),
@@ -9992,6 +10376,21 @@ impl Editor {
                 if was.on != is.on && now.on == is.on {
                     (new.on, new.asleep) = (was.on, was.asleep);
                 }
+                // The references go back with the values that are theirs.
+                for id in is.recipes.difference(&was.recipes) {
+                    new.recipes.remove(id);
+                }
+                // Also what the group has had of them since, as for a member
+                // that was added.
+                let added = |e: &Entry| {
+                    let source = e.preset.as_ref();
+                    source.is_some_and(|p| is.recipes.contains(p) && !was.recipes.contains(p))
+                };
+                if new.values.values().any(added) {
+                    Arc::make_mut(&mut new.values).retain(|_, e| !added(e));
+                }
+                let gone = was.recipes.difference(&is.recipes);
+                new.recipes.extend(gone.cloned());
             }
             // One that the step made goes, if nothing else is in it.
             match was.is_none() && new.values.is_empty() && number != self.state.hand {
@@ -10405,12 +10804,15 @@ impl Editor {
 
     /// `25` for a unit and `25.3` for a cell.
     pub fn number(&self, id: &str) -> Option<String> {
-        let t = self.kinds.target(id)?;
-        let (n, _) = self.units.iter().find(|(_, u)| **u == t.unit)?;
-        Some(match t.cell {
-            None => n.to_string(),
-            Some(c) => format!("{n}.{c}"),
-        })
+        number_of(&self.units, &self.kinds, id)
+    }
+
+    /// A copy of the patch for work outside the thread that plays.
+    pub(crate) fn rig_copy(&self) -> RigCopy {
+        RigCopy {
+            units: self.units.clone(),
+            kinds: self.kinds.clone(),
+        }
     }
 
     fn groups(&self) -> String {
@@ -12202,16 +12604,44 @@ impl State {
         Ok(values)
     }
 
+    /// Whether a programmer's references, or what is cached of them, changed
+    /// since `before`, so that they must be compiled again.
+    fn relinked(&self, before: &State) -> bool {
+        let rules = &self.show.group_recipes.rules;
+        self.hands.0.iter().any(|(number, hand)| {
+            let old = before.hands.0.get(number);
+            if old.map(|o| &o.recipes) != Some(&hand.recipes) {
+                return old.is_some() || !hand.recipes.is_empty();
+            }
+            !hand.recipes.is_empty()
+                && old.is_some_and(|old| {
+                    old.values != hand.values
+                        && hand.values.iter().any(|(key, entry)| {
+                            let source = entry.preset.as_ref();
+                            source.is_some_and(|id| rules.contains_key(id))
+                                && old.values.get(key) != Some(entry)
+                        })
+                })
+        })
+    }
+
     /// A group recipe whose values were taken out of the programmer, as by stop,
     /// goes too. Whether anything was taken out of one. It is refused if only a
     /// part of the group would lose it, as the recipe would bring it back.
-    fn forget_removed_recipes(&mut self, before: &State, kinds: &Kinds) -> Result<bool, String> {
+    fn forget_removed_recipes(
+        &mut self,
+        before: &State,
+        kinds: &Kinds,
+        undoing: bool,
+    ) -> Result<bool, String> {
         let mut any = false;
         for (number, hand) in &mut self.hands.0 {
             let Some(old) = before.hands.0.get(number) else {
                 continue;
             };
-            if old.values == hand.values {
+            // Where Undo changes the references themselves, they say what
+            // there is.
+            if old.values == hand.values || undoing && old.recipes != hand.recipes {
                 continue;
             }
             let mut gone = Vec::new();
@@ -12295,6 +12725,327 @@ impl State {
         Ok(keys)
     }
 
+    /// The one rule that gives all of a group these values.
+    fn group_value(
+        &self,
+        rule: &crate::recipes::Rule,
+        keys: &[Key],
+        entries: &[Entry],
+        touched: &BTreeSet<Key>,
+        kinds: &Kinds,
+        command: &str,
+    ) -> Result<crate::recipes::Value, String> {
+        use crate::recipes::Value;
+        let first = &entries[0];
+        let linked = first.preset.as_ref().filter(|source| {
+            self.show.presets.get(source).is_some() || self.show.palettes.get(source).is_some()
+        });
+        // Effect distribution uses cycle phase and library place/count, not
+        // the endpoint of a fan that happened to be in the old selection.
+        let effect_rule = effects::split(&rule.attribute).and_then(|(attribute, param)| {
+            let form = self
+                .own()
+                .get(&(keys[0].0.clone(), Param::Form.of(attribute)))
+                .map(|e| e.value);
+            let made = touched.contains(&(keys[0].0.clone(), Param::Form.of(attribute)));
+            let words: Vec<_> = command
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect();
+            let spread = words
+                .iter()
+                .position(|w| w == "spread")
+                .and_then(|i| words.get(i + 1..))
+                .and_then(|rest| {
+                    use crate::recipes::Spatial;
+                    let by = rest.iter().position(|w| w == "along" || w == "from");
+                    let n = by.map_or_else(
+                        || rest.last(),
+                        |at| at.checked_sub(1).and_then(|i| rest.get(i)),
+                    )?;
+                    let percent = n
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| (0.0..=1000.0).contains(n))?;
+                    let spread = (percent * 1000.0).round() as u32;
+                    if let Some(at) = by {
+                        let space = match rest.get(at..)? {
+                            [way, axis] if way == "along" => match axis.as_str() {
+                                "x" => Spatial::X,
+                                "y" => Spatial::Y,
+                                "z" => Spatial::Z,
+                                _ => return None,
+                            },
+                            [way, x, y, z] if way == "from" => {
+                                Spatial::From([x.clone(), y.clone(), z.clone()])
+                            }
+                            _ => return None,
+                        };
+                        Some(Value::SpatialSpread { spread, by: space })
+                    } else {
+                        Some(Value::Spread(spread))
+                    }
+                });
+            match (param, form) {
+                (Param::Phase, Some(f)) if f == Form::Library.code() => Some(Value::LibraryIndex),
+                (Param::Steps, Some(f)) if f == Form::Library.code() => Some(Value::LibraryCount),
+                (Param::Phase, _) if spread.is_some() => spread,
+                (Param::Phase, _) if made => Some(Value::Spread(100000)),
+                (Param::Width, _) if words.iter().any(|w| w == "chase") => Some(Value::ChaseWidth),
+                _ => None,
+            }
+        });
+        let verified = effect_rule.filter(|value| {
+            let spatial = if matches!(value, Value::SpatialSpread { .. }) {
+                let candidate = crate::recipes::Rule {
+                    value: value.clone(),
+                    ..rule.clone()
+                };
+                Self::recipe_spatial_parts(&self.show, kinds, &candidate)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            entries.iter().enumerate().all(|(i, e)| {
+                let resolved = match value {
+                    Value::SpatialSpread { spread, .. } => spatial
+                        .as_ref()
+                        .and_then(|p| p.get(&keys[i].0))
+                        .map(|part| starts(f64::from(*spread) / 100_000.0 * part)),
+                    _ => value.level(i, entries.len()),
+                };
+                e.preset.is_none() && resolved.is_some_and(|v| v.abs_diff(e.value) <= 1)
+            })
+        });
+        if effects::split(&rule.attribute).is_some_and(|(_, p)| p == Param::Phase)
+            && verified.is_none()
+            && !entries.iter().all(|e| e.value == first.value)
+        {
+            return Err("unsupported effect phase distribution in a group recipe; use a fixed selection or ordinary spread".into());
+        }
+        Ok(if let Some(value) = verified {
+            value
+        } else if let Some(source) =
+            linked.filter(|source| entries.iter().all(|e| e.preset.as_ref() == Some(*source)))
+        {
+            Value::Linked(source.clone())
+        } else if entries
+            .iter()
+            .all(|e| e.preset.is_none() && e.value == first.value)
+        {
+            Value::Constant(first.value)
+        } else if entries.iter().all(|e| e.preset.is_none()) {
+            let fan = Value::Fan {
+                first: first.value,
+                last: entries.last().unwrap().value,
+            };
+            if !entries.iter().enumerate().all(|(i, e)| {
+                fan.level(i, entries.len())
+                    .is_some_and(|v| v.abs_diff(e.value) <= 1)
+            }) {
+                return Err("heterogeneous group values are not a constant or linear fan; use fixed selection".into());
+            }
+            fan
+        } else {
+            return Err(
+                "group recipe requires one link, constant or linear fan for the attribute".into(),
+            );
+        })
+    }
+
+    /// Make references again of what a designer gave all of a group alike, for
+    /// the groups that the assignment has references to. Say what is kept.
+    fn return_references(
+        &mut self,
+        request: &crate::delegation::Request,
+        draft: &Values,
+        kinds: &Kinds,
+    ) -> Result<String, String> {
+        use crate::recipes::{Rule, Value};
+        let given: BTreeSet<&Key> = draft
+            .keys()
+            .filter(|k| !request.removed.contains(*k))
+            .collect();
+        let attributes: BTreeSet<&String> = given.iter().map(|k| &k.1).collect();
+        let number = request.hand;
+        let hand = self.hands.0.get(&number).ok_or("origin programmer gone")?;
+        let old = hand.recipes.clone();
+        // The one that was selected by reference is the newest.
+        let mut groups = Vec::new();
+        for id in &old {
+            let rule = self.show.group_recipes.rules.get(id);
+            let rule = rule.ok_or("recipe is gone")?;
+            if request.groups.contains_key(&rule.group) && attributes.contains(&rule.attribute) {
+                groups.push((rule.group.clone(), rule.attribute.clone()));
+            }
+        }
+        if let Some(group) = &request.reference {
+            for &attribute in &attributes {
+                let one = (group.clone(), attribute.clone());
+                groups.retain(|g| *g != one);
+                groups.push(one);
+            }
+        }
+        let mut made = BTreeSet::new();
+        let mut kept = BTreeMap::<String, Vec<String>>::new();
+        let mut referenced = BTreeSet::<Key>::new();
+        for (group, attribute) in groups {
+            let mut rule = Rule {
+                group: group.clone(),
+                attribute,
+                value: Value::Constant(0),
+            };
+            let keys = Self::recipe_keys(&self.show, kinds, &rule)?;
+            if keys.is_empty() || !keys.iter().all(|k| given.contains(k)) {
+                continue;
+            }
+            let own = &self.hands.0[&number].values;
+            let entries: Vec<Entry> = keys.iter().filter_map(|k| own.get(k).cloned()).collect();
+            let entries: Vec<Entry> = entries
+                .into_iter()
+                .map(|mut e| {
+                    let rules = &self.show.group_recipes.rules;
+                    if e.preset.as_ref().is_some_and(|p| rules.contains_key(p)) {
+                        e.preset = None;
+                    }
+                    e
+                })
+                .collect();
+            if entries.len() != keys.len() {
+                continue;
+            }
+            // A spread is known by the command that made it.
+            let touched: BTreeSet<Key> = given.iter().map(|&k| k.clone()).collect();
+            let was = std::mem::replace(&mut self.hand, number);
+            let mut found = None;
+            let commands = request.effects.iter().rev().map(String::as_str);
+            for command in commands.chain([""]) {
+                let value = self.group_value(&rule, &keys, &entries, &touched, kinds, command);
+                let Ok(value) = value else { continue };
+                let plain = matches!(
+                    value,
+                    Value::Constant(_) | Value::Fan { .. } | Value::Linked(_)
+                );
+                if found.is_none() || !plain {
+                    found = Some(value);
+                }
+                if !plain {
+                    break;
+                }
+            }
+            self.hand = was;
+            let Some(value) = found else { continue };
+            rule.value = value;
+            let name = self.show.groups.get(&group).ok_or("recipe group is gone")?;
+            let name = name.about.exact().to_string();
+            kept.entry(rule.attribute.clone()).or_default().push(name);
+            let id = self.show.group_recipes.add(rule);
+            let hand = self.hands.0.get_mut(&number).ok_or("programmer is gone")?;
+            hand.recipes.insert(id.clone());
+            made.insert(id.clone());
+            let own = Arc::make_mut(&mut hand.values);
+            for (key, mut entry) in keys.into_iter().zip(entries) {
+                entry.preset = Some(id.clone());
+                referenced.insert(key.clone());
+                own.insert(key, entry);
+            }
+        }
+        // A reference that all of the group now has something else than goes.
+        for id in old {
+            let rule = &self.show.group_recipes.rules[&id];
+            let keys = Self::recipe_keys(&self.show, kinds, rule)?;
+            let all = !keys.is_empty() && keys.iter().all(|k| given.contains(k));
+            if !made.contains(&id) && all {
+                let hand = self.hands.0.get_mut(&number).ok_or("programmer is gone")?;
+                hand.recipes.remove(&id);
+            }
+        }
+        if request.groups.is_empty() {
+            return Ok(String::new());
+        }
+        let mut said: Vec<String> = kept
+            .iter()
+            .map(|(attribute, groups)| {
+                let groups = groups.join(" and ");
+                format!("{attribute} stays a reference to group {groups}")
+            })
+            .collect();
+        let fixed: BTreeSet<&str> = given
+            .iter()
+            .filter(|k| !referenced.contains(**k))
+            .map(|k| k.1.as_str())
+            .collect();
+        if !fixed.is_empty() {
+            let fixed: Vec<&str> = fixed.into_iter().collect();
+            said.push(format!("fixed values for {}", fixed.join(", ")));
+        }
+        Ok(said.join("; "))
+    }
+
+    /// The references of a programmer whose values were copied into `to`. They
+    /// win over its own, as the values do.
+    fn merge_recipes(
+        &mut self,
+        to: u64,
+        from: &BTreeSet<String>,
+        values: &Values,
+        kinds: &Kinds,
+    ) -> Result<(), String> {
+        let rules = &self.show.group_recipes;
+        let keys = |id: &String| {
+            let rule = rules.rules.get(id).ok_or("recipe is gone")?;
+            Self::recipe_keys(&self.show, kinds, rule)
+        };
+        let mut covered = Vec::new();
+        for id in from {
+            covered.push((id, keys(id)?));
+        }
+        // Its own reference goes where all of the group got something else.
+        let hand = self.hands.0.get(&to).ok_or("destination gone")?;
+        let mut held = hand.recipes.clone();
+        let mut newer = false;
+        for id in &hand.recipes {
+            if from.contains(id) {
+                continue;
+            }
+            let own = keys(id)?;
+            if !own.is_empty() && own.iter().all(|k| values.contains_key(k))
+                || from.iter().any(|new| rules.same_target(id, new))
+            {
+                held.remove(id);
+                continue;
+            }
+            newer |= covered
+                .iter()
+                .any(|(new, keys)| *new < id && keys.iter().any(|k| own.contains(k)));
+        }
+        // A reference that was made later would be above, so make these later.
+        let mut renamed = BTreeMap::new();
+        for id in from {
+            let new = match newer {
+                true => {
+                    let rule = self.show.group_recipes.rules[id].clone();
+                    self.show.group_recipes.add(rule)
+                }
+                false => id.clone(),
+            };
+            held.insert(new.clone());
+            renamed.insert(id.clone(), new);
+        }
+        let hand = self.hands.0.get_mut(&to).ok_or("destination gone")?;
+        hand.recipes = held;
+        let own = Arc::make_mut(&mut hand.values);
+        for key in values.keys() {
+            if let Some(source) = own.get_mut(key).and_then(|e| e.preset.as_mut()) {
+                if let Some(new) = renamed.get(source) {
+                    source.clone_from(new);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Convert a just-completed edit in reference selection into group intent.
     /// A fixed entry keeps priority; the recipe is also kept independently,
     /// even if every current member is explicitly overridden.
@@ -12333,131 +13084,7 @@ impl State {
             if entries.len() != keys.len() {
                 return Err("group reference requires values for all compatible members; use fixed selection for a partial edit".into());
             }
-            let first = &entries[0];
-            let linked = first.preset.as_ref().filter(|source| {
-                self.show.presets.get(source).is_some() || self.show.palettes.get(source).is_some()
-            });
-            // Effect distribution uses cycle phase and library place/count, not
-            // the endpoint of a fan that happened to be in the old selection.
-            let effect_rule = effects::split(&rule.attribute).and_then(|(attribute, param)| {
-                let form = self
-                    .own()
-                    .get(&(keys[0].0.clone(), Param::Form.of(attribute)))
-                    .map(|e| e.value);
-                let made = self
-                    .touched
-                    .contains(&(keys[0].0.clone(), Param::Form.of(attribute)));
-                let words: Vec<_> = command
-                    .split_whitespace()
-                    .map(str::to_ascii_lowercase)
-                    .collect();
-                let spread = words
-                    .iter()
-                    .position(|w| w == "spread")
-                    .and_then(|i| words.get(i + 1..))
-                    .and_then(|rest| {
-                        use crate::recipes::Spatial;
-                        let by = rest.iter().position(|w| w == "along" || w == "from");
-                        let n = by.map_or_else(
-                            || rest.last(),
-                            |at| at.checked_sub(1).and_then(|i| rest.get(i)),
-                        )?;
-                        let percent = n
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|n| (0.0..=1000.0).contains(n))?;
-                        let spread = (percent * 1000.0).round() as u32;
-                        if let Some(at) = by {
-                            let space = match rest.get(at..)? {
-                                [way, axis] if way == "along" => match axis.as_str() {
-                                    "x" => Spatial::X,
-                                    "y" => Spatial::Y,
-                                    "z" => Spatial::Z,
-                                    _ => return None,
-                                },
-                                [way, x, y, z] if way == "from" => {
-                                    Spatial::From([x.clone(), y.clone(), z.clone()])
-                                }
-                                _ => return None,
-                            };
-                            Some(Value::SpatialSpread { spread, by: space })
-                        } else {
-                            Some(Value::Spread(spread))
-                        }
-                    });
-                match (param, form) {
-                    (Param::Phase, Some(f)) if f == Form::Library.code() => {
-                        Some(Value::LibraryIndex)
-                    }
-                    (Param::Steps, Some(f)) if f == Form::Library.code() => {
-                        Some(Value::LibraryCount)
-                    }
-                    (Param::Phase, _) if spread.is_some() => spread,
-                    (Param::Phase, _) if made => Some(Value::Spread(100000)),
-                    (Param::Width, _) if words.iter().any(|w| w == "chase") => {
-                        Some(Value::ChaseWidth)
-                    }
-                    _ => None,
-                }
-            });
-            let verified = effect_rule.filter(|value| {
-                let spatial = if matches!(value, Value::SpatialSpread { .. }) {
-                    let candidate = crate::recipes::Rule {
-                        value: value.clone(),
-                        ..rule.clone()
-                    };
-                    Self::recipe_spatial_parts(&self.show, kinds, &candidate)
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                };
-                entries.iter().enumerate().all(|(i, e)| {
-                    let resolved = match value {
-                        Value::SpatialSpread { spread, .. } => spatial
-                            .as_ref()
-                            .and_then(|p| p.get(&keys[i].0))
-                            .map(|part| starts(f64::from(*spread) / 100_000.0 * part)),
-                        _ => value.level(i, entries.len()),
-                    };
-                    e.preset.is_none() && resolved.is_some_and(|v| v.abs_diff(e.value) <= 1)
-                })
-            });
-            if effects::split(&rule.attribute).is_some_and(|(_, p)| p == Param::Phase)
-                && verified.is_none()
-                && !entries.iter().all(|e| e.value == first.value)
-            {
-                return Err("unsupported effect phase distribution in a group recipe; use a fixed selection or ordinary spread".into());
-            }
-            rule.value = if let Some(value) = verified {
-                value
-            } else if let Some(source) =
-                linked.filter(|source| entries.iter().all(|e| e.preset.as_ref() == Some(*source)))
-            {
-                Value::Linked(source.clone())
-            } else if entries
-                .iter()
-                .all(|e| e.preset.is_none() && e.value == first.value)
-            {
-                Value::Constant(first.value)
-            } else if entries.iter().all(|e| e.preset.is_none()) {
-                let fan = Value::Fan {
-                    first: first.value,
-                    last: entries.last().unwrap().value,
-                };
-                if !entries.iter().enumerate().all(|(i, e)| {
-                    fan.level(i, entries.len())
-                        .is_some_and(|v| v.abs_diff(e.value) <= 1)
-                }) {
-                    return Err("heterogeneous group values are not a constant or linear fan; use fixed selection".into());
-                }
-                fan
-            } else {
-                return Err(
-                    "group recipe requires one link, constant or linear fan for the attribute"
-                        .into(),
-                );
-            };
+            rule.value = self.group_value(&rule, &keys, &entries, &self.touched, kinds, command)?;
             let id = self.show.group_recipes.add(rule);
             let hand = self
                 .hands
@@ -13543,55 +14170,105 @@ impl State {
         }
     }
 
-    /// Give what comes from a preset its values, in all programmers and cue
-    /// lists. Returns how many values changed in cues.
+    /// Give what comes from a preset or palette its values, in all programmers
+    /// and cue lists. Returns how many values changed in cues.
     fn follow_preset(&mut self, id: &str, kinds: &Kinds) -> usize {
-        let Some(object) = self.show.presets.get(id) else {
+        self.follow_since(id, kinds, None)
+    }
+
+    /// [`State::follow_preset`], but with `was` only for what it gives another
+    /// value than `was` did. The rest keep theirs. Cues lose the link of what
+    /// is left alone, so the caller links that again.
+    fn follow_since(&mut self, id: &str, kinds: &Kinds, was: Option<&Taking>) -> usize {
+        let preset = self.show.presets.get(id);
+        let preset = preset.map(|p| (&p.holds, self.show.preset_shared.get(id)));
+        let palette = || self.show.palettes.get(id);
+        let from = preset.or_else(|| palette().map(|p| (&p.holds.values, Some(&p.holds.layers))));
+        let Some((values, layers)) = from else {
             return 0;
         };
-        let preset = &object.holds;
         let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
-        let taking = sources.of(preset, self.show.preset_shared.get(id));
+        let taking = sources.of(values, layers);
+        let new = |key: &Key| {
+            let value = taking.value(key);
+            value.filter(|&v| was.is_none_or(|was| was.value(key) != Some(v)))
+        };
         let linked = |e: &Entry| e.preset.as_deref() == Some(id);
         for hand in self.hands.0.values_mut() {
             if hand.values.values().any(linked) {
                 for (key, entry) in Arc::make_mut(&mut hand.values) {
                     if linked(entry) {
-                        entry.value = taking.value(key).unwrap_or(entry.value);
+                        entry.value = new(key).unwrap_or(entry.value);
                     }
                 }
             }
         }
         let lists = self.show.lists.values_mut();
-        lists
-            .map(|l| l.cues.update_links(id, |k| taking.value(k)))
-            .sum()
+        lists.map(|l| l.cues.update_links(id, new)).sum()
     }
 
-    /// Give programmers and cues what presets in layers have now that a unit can
-    /// have another type or family. A value that no layer gives any more stays,
-    /// and so does its link, so that opening the show changes nothing.
-    fn follow_layers(&mut self, kinds: &Kinds) {
-        let ids: Vec<String> = self.show.preset_shared.keys().cloned().collect();
+    /// Give presets that use a palette, programmers and cues what presets and
+    /// palettes have now that a unit can have another type or family. A value
+    /// that is not given any more stays, and so does its link, so that opening
+    /// the show changes nothing.
+    ///
+    /// A preset without layers can take from another unit, so a move in the
+    /// patch can change what it gives. It is only followed where the families,
+    /// which were `before`, or its palettes change that.
+    fn follow_layers(&mut self, kinds: &Kinds, before: &Families) {
+        let old = self.show.presets.iter();
+        let old = old.filter(|(id, _)| !self.show.preset_shared.contains_key(*id));
+        let old: BTreeMap<String, Preset> =
+            old.map(|(id, p)| (id.clone(), p.holds.clone())).collect();
+        // First the presets, as what uses them takes their values from them.
+        self.take_from_palettes(kinds);
+        let palettes = self.show.palettes.iter().map(|(_, id, _)| id);
+        let presets = self.show.presets.iter().map(|(id, _)| id);
+        let ids: Vec<String> = presets.chain(palettes).cloned().collect();
         for id in ids {
-            let Some(object) = self.show.presets.get(&id) else {
-                continue;
-            };
-            let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
-            let taking = sources.of(&object.holds, self.show.preset_shared.get(&id));
-            let mut without = Vec::new();
+            let mut linked = Vec::new();
             for (&at, list) in &self.show.lists {
                 for cue in list.cues.order() {
-                    let linked = list.cues.linked(&cue, &id).unwrap_or_default();
-                    let none = linked.into_iter().filter(|k| taking.value(k).is_none());
-                    without.extend(none.map(|k| (at, cue.clone(), k)));
+                    let keys = list.cues.linked(&cue, &id).unwrap_or_default();
+                    linked.extend(keys.into_iter().map(|k| (at, cue.clone(), k)));
                 }
             }
-            self.follow_preset(&id, kinds);
-            for (at, cue, (unit, attribute)) in without {
+            match old.get(&id) {
+                Some(preset) => {
+                    let sources = Sources::new(kinds, before, &self.show.variables);
+                    self.follow_since(&id, kinds, Some(&sources.of(preset, None)));
+                }
+                None => {
+                    self.follow_preset(&id, kinds);
+                }
+            }
+            // Those that got no new value lost their link.
+            for (at, cue, (unit, attribute)) in linked {
                 if let Some(list) = self.show.lists.get_mut(&at) {
                     // It was linked just now, so it can be again.
                     let _ = list.cues.link(&cue, &unit, &attribute, &id);
+                }
+            }
+        }
+    }
+
+    /// Give each preset the values that its palettes have for its units now.
+    fn take_from_palettes(&mut self, kinds: &Kinds) {
+        let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
+        for (preset, units) in &self.show.palette_links {
+            let Some(object) = self.show.presets.get_mut(preset) else {
+                continue;
+            };
+            for (unit, attributes) in units {
+                for (attribute, palette) in attributes {
+                    let Some(palette) = self.show.palettes.get(palette) else {
+                        continue;
+                    };
+                    let taking = sources.of(&palette.holds.values, Some(&palette.holds.layers));
+                    let key = (unit.clone(), attribute.clone());
+                    if let Some(value) = taking.value(&key) {
+                        put_own(&mut object.holds, unit, key.1, value);
+                    }
                 }
             }
         }
@@ -16711,6 +17388,64 @@ impl State {
         data.parts.retain(|_, n| *n != part);
         self.show.group_recipes.set_cue_data(self.list, &id, data);
         Ok(format!("part {part} of cue {number} is gone"))
+    }
+
+    /// Give what a cue of the chosen list sets of `which` the proposed times,
+    /// as a part of the cue.
+    fn time_given(
+        &mut self,
+        time: &crate::delegation::CueTime,
+        fade: FadeSettings,
+        which: impl Fn(&Key) -> bool,
+    ) -> Result<String, String> {
+        let gone = "the cue of the proposed times is deleted; cancel the assignment";
+        let list = self.show.lists.get(&self.list).ok_or(gone)?;
+        let cues = &list.cues;
+        let id = &time.cue;
+        let number = cues.number(id).map_err(|_| gone)?.to_string();
+        let changes = cues.changes(id).map_err(text)?;
+        let given: BTreeSet<Key> = changes.keys().filter(|k| which(k)).cloned().collect();
+        if given.is_empty() {
+            return Err(format!("cue {number} sets nothing of what was given"));
+        }
+        // Each value keeps its curve, and without a proposed one its delay, so
+        // those that differ in these go in parts of their own.
+        let parts = cues.parts(id).map_err(text)?;
+        let own = cues.own_times(id).map_err(text)?;
+        let whole = cues.timing(id).map_err(text)?.unwrap_or(fade);
+        let mut groups: Vec<(FadeSettings, BTreeSet<Key>)> = Vec::new();
+        for key in given {
+            let part = parts.values().find(|p| p.keys.contains(&key));
+            let old = part.map_or_else(|| cues::time_of(own, &key.1, whole), |p| p.time);
+            let new = FadeSettings {
+                up_us: time.up_us,
+                down_us: time.down_us,
+                delay_us: time.delay_us.unwrap_or(old.delay_us),
+                curve: old.curve,
+            };
+            match groups.iter_mut().find(|(t, _)| *t == new) {
+                Some((_, keys)) => {
+                    keys.insert(key);
+                }
+                None => groups.push((new, BTreeSet::from([key]))),
+            }
+        }
+        let mut used = Vec::new();
+        for (new, keys) in groups {
+            // A part with just these is used again.
+            let parts = self.cues().parts(id).map_err(text)?;
+            let same = parts.iter().find(|(_, p)| p.keys == keys).map(|(n, _)| *n);
+            let part = same
+                .or_else(|| (1..=cues::MAX_PART).find(|n| !parts.contains_key(n)))
+                .ok_or_else(|| format!("cue {number} has no free part"))?;
+            self.put_in_part(&number, part, fade, |k| keys.contains(k))?;
+            let cues = self.cues();
+            cues.set_part_time(id, i64::from(part), new).map_err(text)?;
+            used.push(part.to_string());
+        }
+        let parts = if used.len() == 1 { "part" } else { "parts" };
+        let used = used.join(" and ");
+        Ok(format!("time set for {parts} {used} of cue {number}"))
     }
 
     fn time(&mut self, number: &str, times: &[&str]) -> Result<String, String> {

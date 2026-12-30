@@ -2154,6 +2154,7 @@ fn a_restart_during_a_preview_keeps_each_programmer_and_no_preview() {
     for line in ["cyan 90", "magenta 20", "yellow 50"] {
         design(&mut r, &format!("delegate set {id} {line}"));
     }
+    effect(&mut r, id, "wave yellow 100").unwrap();
     assert_ne!(r.view(0).unwrap()["units"], levels);
     let show = r.show();
     drop(r);
@@ -2318,4 +2319,719 @@ fn returns_to_two_users_in_one_movement_are_two_undo_steps() {
         run(&mut r, owner, &["undo"]).unwrap();
     }
     assert_eq!(all_values(&r), before);
+}
+
+/// Cyan of fixture 1 in percent, at eight moments of a second. Each call is a
+/// later second, as an effect moves only as time does.
+fn wave_of(r: &mut Runner) -> Vec<u64> {
+    static SECOND: AtomicU64 = AtomicU64::new(3600);
+    let second = SECOND.fetch_add(1, Ordering::Relaxed) as i64;
+    let at = |k: i64| {
+        let now = second * 1_000_000 + k * 125_000 + 10_000;
+        r.tick(now).unwrap();
+        let view = r.view(now).unwrap();
+        (view["units"][0]["levels"]["cyan"].as_u64().unwrap() * 100 + 32767) / 65535
+    };
+    (0..8).map(at).collect()
+}
+
+fn effect(r: &mut Runner, id: &str, words: &str) -> Result<String, String> {
+    let lines = [format!("delegate effect {id} {words}")];
+    r.work_as("Designer", at("Designer"), Right::Look, None, &lines)
+}
+
+fn moves(samples: &[u64]) -> bool {
+    samples.iter().any(|v| *v != samples[0])
+}
+
+#[test]
+fn a_designer_makes_changes_and_stops_effects_until_done() {
+    let (mut r, id) = delegated_over_cue("effects");
+    let before = all_values(&r);
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+
+    effect(&mut r, &id, "wave cyan 100").unwrap();
+    effect(&mut r, &id, "speed 60").unwrap();
+    let wave = wave_of(&mut r);
+    assert!(moves(&wave), "{wave:?}");
+    // A preview is in no programmer yet.
+    assert_eq!(all_values(&r), before);
+
+    effect(&mut r, &id, "steps cyan 100 0").unwrap();
+    let steps = wave_of(&mut r);
+    assert!(moves(&steps) && steps.iter().all(|v| [0, 100].contains(v)));
+    effect(&mut r, &id, "speed 120").unwrap();
+    let faster = wave_of(&mut r);
+    assert_eq!(faster[..4], faster[4..]);
+    assert_ne!(faster, steps);
+
+    effect(&mut r, &id, "stop").unwrap();
+    assert_eq!(wave_of(&mut r), [10; 8]);
+    assert!(effect(&mut r, &id, "speed 60").is_err());
+
+    // Only what is assigned, and nothing of the library.
+    for words in [
+        "wave dimmer 100",
+        "circle 50",
+        "steps dimmer 100 0",
+        "random cyan 0 100",
+        "effect 1 new linear cyan",
+    ] {
+        assert!(effect(&mut r, &id, words).is_err(), "{words}");
+    }
+    let now: Value = serde_json::from_str(&r.show()).unwrap();
+    assert_eq!(now["effects"], show["effects"]);
+    assert_eq!(all_values(&r), before);
+    // Nor can the operator, meanwhile.
+    assert!(run(&mut r, "Kim", &["wave cyan 50"]).is_err());
+
+    // Done gives it back, and the light goes on as it was.
+    effect(&mut r, &id, "wave cyan 100").unwrap();
+    effect(&mut r, &id, "speed 60").unwrap();
+    let preview = wave_of(&mut r);
+    assert!(moves(&preview));
+    design(&mut r, &format!("delegate done {id}"));
+    assert_eq!(wave_of(&mut r), preview);
+    assert_ne!(all_values(&r), before);
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(all_values(&r), before);
+    assert_eq!(wave_of(&mut r), [10; 8]);
+}
+
+/// [`delegated_over_cue`], with a wave of Kim's on cyan since before.
+fn delegated_wave(name: &str) -> (Runner, String) {
+    let (mut r, id) = delegated_over_cue(name);
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+    run(&mut r, "Kim", &["wave cyan 100", "speed 60"]).unwrap();
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(&mut r, "Kim", &[delegate]).unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    (r, id.as_str().unwrap().to_string())
+}
+
+#[test]
+fn a_designer_stops_an_effect_of_the_operator_without_a_jump() {
+    for done in [false, true] {
+        let (mut r, id) = delegated_wave(&format!("effect-stop-{done}"));
+        let before = all_values(&r);
+        let wave = wave_of(&mut r);
+        assert!(moves(&wave));
+        effect(&mut r, &id, "stop").unwrap();
+        let stopped = wave_of(&mut r);
+        assert_eq!(stopped, [10; 8]);
+        if done {
+            design(&mut r, &format!("delegate done {id}"));
+            assert_eq!(wave_of(&mut r), stopped);
+            // As `stop` of the operator, which takes the effect out.
+            let left = serde_json::to_string(&all_values(&r)).unwrap();
+            assert!(!left.contains("cyan."), "{left}");
+            run(&mut r, "Kim", &["undo"]).unwrap();
+        } else {
+            design(&mut r, &format!("delegate cancel {id}"));
+        }
+        assert_eq!(all_values(&r), before);
+        assert_eq!(wave_of(&mut r), wave);
+    }
+}
+
+/// Cue 2 with steps on cyan between 60 and 40, made after [`delegated_over_cue`],
+/// and colour delegated again.
+fn add_effect_cue(r: &mut Runner, id: &str) {
+    run(r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+    let cue = ["Fixture 1", "cyan 50", "steps cyan 60 40", "speed 60"];
+    run(r, "Bo", &cue).unwrap();
+    run(r, "Bo", &["Store Cue 2", "clear"]).unwrap();
+    run(r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(r, "Kim", &[delegate]).unwrap();
+}
+
+#[test]
+fn a_cancelled_effect_leaves_the_light_to_a_cue() {
+    // A cue of levels, and one with an effect of its own.
+    for with_effect in [false, true] {
+        let (mut r, id) = delegated_over_cue(&format!("effect-cue-{with_effect}"));
+        if with_effect {
+            add_effect_cue(&mut r, &id);
+        }
+        let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        let id = id.as_str().unwrap();
+        effect(&mut r, id, "wave cyan 100").unwrap();
+        effect(&mut r, id, "speed 60").unwrap();
+        go(&mut r);
+        if with_effect {
+            go(&mut r);
+        }
+        design(&mut r, &format!("delegate cancel {id}"));
+        let left = wave_of(&mut r);
+        match with_effect {
+            true => assert!(
+                moves(&left) && left.iter().all(|v| [40, 60].contains(v)),
+                "{left:?}"
+            ),
+            false => assert_eq!(left, [50; 8]),
+        }
+    }
+}
+
+#[test]
+fn done_after_a_stop_of_a_preview_leaves_the_effect_of_a_cue() {
+    // The stop is of a preview alone, or of a wave of Kim's. Then the effect of
+    // the cue is left alone, or changed.
+    for (own, adjust) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut r, id) = delegated_over_cue(&format!("effect-done-{own}-{adjust}"));
+        add_effect_cue(&mut r, &id);
+        let mut id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        if own {
+            let cancel = format!("delegate cancel {}", id.as_str().unwrap());
+            run(&mut r, "Kim", &[&cancel, "wave cyan 100", "speed 60"]).unwrap();
+            let delegate = "Fixture 1 Color Delegate To Designer Please";
+            run(&mut r, "Kim", &[delegate]).unwrap();
+            id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        }
+        let id = id.as_str().unwrap();
+        if !own {
+            effect(&mut r, id, "wave cyan 100").unwrap();
+        }
+        effect(&mut r, id, "stop").unwrap();
+        go(&mut r);
+        go(&mut r);
+        if adjust {
+            effect(&mut r, id, "speed 120").unwrap();
+        }
+        let left = wave_of(&mut r);
+        assert!(moves(&left), "{own} {adjust} {left:?}");
+        design(&mut r, &format!("delegate done {id}"));
+        assert_eq!(wave_of(&mut r), left, "{own} {adjust}");
+    }
+}
+
+#[test]
+fn a_designer_puts_a_library_effect_on_what_was_given() {
+    let (mut r, id) = delegated_over_cue("effect-library");
+    run(&mut r, "Bo", &["effect 1 new linear cyan"]).unwrap();
+    let before = all_values(&r);
+    effect(&mut r, &id, "effect 1").unwrap();
+    assert!(moves(&wave_of(&mut r)));
+    effect(&mut r, &id, "effect size 50").unwrap();
+    effect(&mut r, &id, "effect off").unwrap();
+    assert_eq!(wave_of(&mut r), [10; 8]);
+    effect(&mut r, &id, "effect 1").unwrap();
+    assert!(moves(&wave_of(&mut r)));
+    design(&mut r, &format!("delegate cancel {id}"));
+    assert_eq!(wave_of(&mut r), [10; 8]);
+    assert_eq!(all_values(&r), before);
+}
+
+/// The times of the parts of cue 1: up, down and delay in seconds, and how many
+/// values each part has.
+fn parts_of_cue_1(r: &Runner) -> Vec<(f64, f64, f64, usize)> {
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let parts = show["cues"][0]["parts"].as_object();
+    let seconds = |v: &Value| v.as_f64().unwrap() / 1e6;
+    let one = |p: &Value| {
+        let time = &p["time"];
+        let keys = p["keys"].as_array().unwrap().len();
+        let (up, down) = (seconds(&time["up_us"]), seconds(&time["down_us"]));
+        (up, down, seconds(&time["delay_us"]), keys)
+    };
+    parts
+        .into_iter()
+        .flat_map(|p| p.values())
+        .map(one)
+        .collect()
+}
+
+fn propose(r: &mut Runner, id: &str, words: &str) -> Result<String, String> {
+    let lines = [format!("delegate time {id} {words}")];
+    r.work_as("Designer", at("Designer"), Right::Look, None, &lines)
+}
+
+#[test]
+fn a_designer_proposes_cue_times_that_the_owner_takes() {
+    let (mut r, id) = delegated_over_cue("time");
+    // Cue 2 sets a dimmer as well, which is not given.
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+    let cue = ["Fixture 1", "cyan 30", "dimmer 40", "Store Cue 2", "clear"];
+    run(&mut r, "Bo", &cue).unwrap();
+    run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(&mut r, "Kim", &[delegate]).unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    let before = r.show();
+
+    for words in ["9 2", "2", "2 x", "2 1 2 3 4"] {
+        assert!(propose(&mut r, id, words).is_err(), "{words}");
+    }
+    assert!(run(&mut r, "Kim", &[&format!("delegate time {id} 2 3")]).is_err());
+    propose(&mut r, id, "2 3 4 1").unwrap();
+    assert_eq!(r.show(), before);
+    let seen = state(&mut r, "Kim")["delegations"][0].clone();
+    let time = json!({"list": 1, "list_name": "list 1", "cue": "2", "up": 3.0, "down": 4.0,
+        "delay": 1.0});
+    assert_eq!(seen["time"], time);
+    assert_eq!(seen["may_done"], true);
+    // The designer cannot put it in the cue.
+    let done = [format!("delegate done {id}")];
+    let by_designer = r.work_as("Designer", at("Designer"), Right::Look, None, &done);
+    assert!(by_designer.is_err());
+    assert_eq!(r.show(), before);
+
+    run(&mut r, "Kim", &[&done[0]]).unwrap();
+    let show: Value = serde_json::from_str(&r.show()).unwrap();
+    let part = &show["cues"][1]["parts"]["1"];
+    let time = json!({"curve": "linear", "delay_us": 1_000_000, "down_us": 4_000_000,
+        "up_us": 3_000_000});
+    assert_eq!(part["time"], time);
+    assert_eq!(part["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(part["keys"][0]["attribute"], "cyan");
+    // One undo of the owner takes it all back.
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(r.show(), before);
+}
+
+#[test]
+fn proposed_cue_times_hold_to_locks_deleted_cues_and_cancel() {
+    let (mut r, id) = delegated_over_cue("time-locked");
+    // From here on a lock stays, and what was only changed is free.
+    let now = Instant::now() + Duration::from_secs(86_400);
+    r.set_clock(move || now);
+    let before = r.show();
+    let done = format!("delegate done {id}");
+
+    run(&mut r, "Bo", &["lock cue 1"]).unwrap();
+    assert!(propose(&mut r, &id, "1 2").is_err());
+    run(&mut r, "Bo", &["unlock cue 1"]).unwrap();
+    propose(&mut r, &id, "1 2").unwrap();
+    run(&mut r, "Bo", &["lock cue 1"]).unwrap();
+    let refused = run(&mut r, "Kim", &[&done]).unwrap_err();
+    assert!(refused.contains("Bo"), "{refused}");
+    assert_eq!(parts_of_cue_1(&r), []);
+    assert_eq!(state(&mut r, "Kim")["delegations"][0]["status"], "pending");
+    run(&mut r, "Bo", &["unlock cue 1"]).unwrap();
+
+    // Cancel leaves the cue as it was.
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+    assert!(run(&mut r, "Kim", &[&done]).is_err());
+    assert_eq!(parts_of_cue_1(&r), []);
+    assert_eq!(r.show(), before);
+
+    let delegate = "Fixture 1 Color Delegate To Designer Please";
+    run(&mut r, "Kim", &[delegate]).unwrap();
+    let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    propose(&mut r, id, "1 2").unwrap();
+    // A new number is the same cue.
+    run(&mut r, "Bo", &["renumber cue 1 5"]).unwrap();
+    assert_eq!(state(&mut r, "Kim")["delegations"][0]["time"]["cue"], "5");
+    run(&mut r, "Bo", &["delete cue 5"]).unwrap();
+    let after = r.show();
+    let done = format!("delegate done {id}");
+    let refused = run(&mut r, "Kim", &[&done]).unwrap_err();
+    assert!(refused.contains("deleted"), "{refused}");
+    assert_eq!(r.show(), after);
+    run(&mut r, "Kim", &[&format!("delegate cancel {id}")]).unwrap();
+    assert_eq!(r.show(), after);
+}
+
+#[test]
+fn proposed_cue_times_keep_the_delay_that_each_value_has() {
+    for delay in [None, Some(1.0)] {
+        let (mut r, id) = delegated_over_cue(&format!("time-parts-{}", delay.is_some()));
+        run(&mut r, "Kim", &[&format!("delegate cancel {id}"), "clear"]).unwrap();
+        // In cue 1 magenta is in a part and yellow has a time of its own.
+        let cue = [
+            "Fixture 1",
+            "magenta 20",
+            "yellow 30",
+            "Store Cue 1",
+            "clear",
+        ];
+        run(&mut r, "Bo", &cue).unwrap();
+        let times = ["cuepart 1 1 magenta for 1", "cuepart 1 1 time 2 2 5"];
+        run(&mut r, "Bo", &times).unwrap();
+        run(&mut r, "Bo", &["time 1 yellow 1 1 3"]).unwrap();
+        run(&mut r, "Kim", &["Fixture 1", "cyan 10"]).unwrap();
+        let delegate = "Fixture 1 Color Delegate To Designer Please";
+        run(&mut r, "Kim", &[delegate]).unwrap();
+        let id = state(&mut r, "Kim")["delegations"][0]["id"].clone();
+        let id = id.as_str().unwrap();
+        let before = r.show();
+        let words = delay.map_or("1 7".to_string(), |d| format!("1 7 7 {d}"));
+        propose(&mut r, id, &words).unwrap();
+        run(&mut r, "Kim", &[&format!("delegate done {id}")]).unwrap();
+        let mut parts = parts_of_cue_1(&r);
+        parts.retain(|p| p.3 > 0);
+        parts.sort_by(|a, b| a.2.total_cmp(&b.2));
+        match delay {
+            None => assert_eq!(
+                parts,
+                [(7.0, 7.0, 0.0, 1), (7.0, 7.0, 3.0, 1), (7.0, 7.0, 5.0, 1)]
+            ),
+            Some(d) => assert_eq!(parts, [(7.0, 7.0, d, 3)]),
+        }
+        run(&mut r, "Kim", &["undo"]).unwrap();
+        assert_eq!(r.show(), before);
+    }
+}
+
+/// Kim has these, and delegates what the last line says. The id and the
+/// programmer of the assignment.
+fn given_by_kim(name: &str, lines: &[&str]) -> (Runner, String, u64) {
+    let (mut r, users) = with_users(name, &["Kim", "Bo"]);
+    tell(&users, "add Designer look").unwrap();
+    unhurried(&mut r);
+    run(&mut r, "Kim", lines).unwrap();
+    let delegation = state(&mut r, "Kim")["delegations"][0].clone();
+    let id = delegation["id"].as_str().unwrap().to_string();
+    let number = delegation["programmer"].as_u64().unwrap();
+    (r, id, number)
+}
+
+/// The value and the source of an attribute on a unit in a programmer.
+fn in_hand(r: &Runner, number: u64, unit: u64, attribute: &str) -> Option<(u64, String)> {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let mut units = fixtures.as_object().unwrap().iter();
+    let unit = units.find(|(_, n)| **n == unit).unwrap().0;
+    let values = of_number(r, number);
+    let mut all = values.as_array().unwrap().iter();
+    let entry = all.find(|v| v[0] == *unit && v[1] == attribute)?;
+    let source = entry[3].as_str().unwrap_or_default();
+    Some((entry[2].as_u64().unwrap(), source.to_string()))
+}
+
+fn by_reference(r: &Runner, number: u64, unit: u64, attribute: &str) -> bool {
+    in_hand(r, number, unit, attribute).is_some_and(|(_, s)| s.starts_with("recipe-"))
+}
+
+/// The show opens again as it is.
+fn opens_again(r: &Runner) {
+    Show::loads(&r.show()).unwrap();
+    assert_eq!(all_values(&reopened(&r.show())), all_values(r));
+}
+
+#[test]
+fn what_a_designer_returns_keeps_the_references_of_whole_groups() {
+    // The programmer holds a reference for 1 to 3, and a fixed value on 4.
+    let (mut r, id, number) = given_by_kim(
+        "delegate-both",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference",
+            "cyan 20",
+            "Fixture 4",
+            "magenta 30",
+            "Fixture 1 Thru 4 Color Delegate To Designer Please",
+        ],
+    );
+    let before = all_values(&r);
+    design(&mut r, &format!("delegate set {id} cyan 70"));
+    design(&mut r, &format!("delegate set {id} magenta 40"));
+    assert_eq!(all_values(&r), before, "a preview changes nothing");
+    let reply = effect(&mut r, &id, "wave yellow 100").and_then(|_| {
+        let line = [format!("delegate done {id}")];
+        r.work_as("Designer", at("Designer"), Right::Look, None, &line)
+    });
+    let reply = reply.unwrap();
+    assert!(
+        reply.contains("cyan stays a reference to group 201"),
+        "{reply}"
+    );
+    assert!(reply.contains("fixed values for cyan"), "{reply}");
+    assert!(reply.contains("magenta"), "{reply}");
+    assert_eq!(
+        state(&mut r, "Kim")["delegations"][0]["report"].as_str(),
+        reply.split_once("returned. ").map(|(_, said)| said)
+    );
+    for unit in 1..=3 {
+        assert!(by_reference(&r, number, unit, "cyan"), "{unit}");
+        assert!(!by_reference(&r, number, unit, "magenta"), "{unit}");
+    }
+    assert!(!by_reference(&r, number, 4, "cyan"));
+    assert_eq!(in_hand(&r, number, 4, "cyan"), Some((45875, String::new())));
+    opens_again(&r);
+
+    // The reference follows the group, and the fixed values do not.
+    run(&mut r, "Kim", &["Fixture 2 Thru 5", "Store Group 201"]).unwrap();
+    assert_eq!(in_hand(&r, number, 5, "cyan").map(|v| v.0), Some(45875));
+    assert!(by_reference(&r, number, 5, "cyan"));
+    assert!(!by_reference(&r, number, 1, "cyan"));
+    assert_eq!(in_hand(&r, number, 5, "magenta"), None);
+    opens_again(&r);
+}
+
+#[test]
+fn a_selection_by_reference_returns_references_in_one_undo_step() {
+    let (mut r, id, number) = given_by_kim(
+        "delegate-reference",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference Color Delegate To Designer Please",
+        ],
+    );
+    run(
+        &mut r,
+        "Kim",
+        &["programmer new Other", "Fixture 9", "pan 20"],
+    )
+    .unwrap();
+    let before = all_values(&r);
+    design(&mut r, &format!("delegate set {id} cyan 70"));
+    effect(&mut r, &id, "wave magenta 100").unwrap();
+    effect(&mut r, &id, "spread 50").unwrap();
+    design(&mut r, &format!("delegate done {id}"));
+    for unit in 1..=3 {
+        assert!(by_reference(&r, number, unit, "cyan"), "{unit}");
+        assert!(by_reference(&r, number, unit, "magenta.phase"), "{unit}");
+    }
+    assert_ne!(
+        in_hand(&r, number, 1, "magenta.phase").unwrap().0,
+        in_hand(&r, number, 2, "magenta.phase").unwrap().0
+    );
+    opens_again(&r);
+    run(&mut r, "Bo", &["Fixture 8", "dimmer 45"]).unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert_eq!(in_hand(&r, number, 1, "cyan"), None);
+    let kims = |all: Vec<(String, Value)>| {
+        let mine = all.into_iter().filter(|(n, _)| *n == number.to_string());
+        mine.collect::<Vec<_>>()
+    };
+    assert_eq!(kims(all_values(&r)), kims(before));
+    opens_again(&r);
+}
+
+#[test]
+fn a_changed_group_refuses_done_and_keeps_the_draft() {
+    let (mut r, id, number) = given_by_kim(
+        "delegate-changed",
+        &[
+            "Fixture 8",
+            "Store Group 202",
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference",
+            "cyan 20",
+            "Group 201 Reference Color Delegate To Designer Please",
+        ],
+    );
+    design(&mut r, &format!("delegate set {id} cyan 70"));
+    // A group that the assignment has nothing of stays as it was.
+    assert!(run(&mut r, "Kim", &["Fixture 7", "Store Group 202"]).is_err());
+    run(&mut r, "Kim", &["Fixture 2 Thru 4", "Store Group 201"]).unwrap();
+    let before = all_values(&r);
+    let line = [format!("delegate done {id}")];
+    let done = |r: &mut Runner| r.work_as("Designer", at("Designer"), Right::Look, None, &line);
+    let why = done(&mut r).unwrap_err();
+    assert!(why.contains("group 201 has changed"), "{why}");
+    assert_eq!(all_values(&r), before);
+    let pending = state(&mut r, "Kim")["delegations"][0].clone();
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["edited"], 3);
+    opens_again(&r);
+    run(&mut r, "Kim", &["Fixture 1 Thru 3", "Store Group 201"]).unwrap();
+    done(&mut r).unwrap();
+    assert_eq!(in_hand(&r, number, 1, "cyan").map(|v| v.0), Some(45875));
+    assert!(by_reference(&r, number, 1, "cyan"));
+    opens_again(&r);
+}
+
+#[test]
+fn programmers_with_group_references_are_merged_and_the_source_wins() {
+    let (mut r, _) = with_users("merge-references", &["Kim"]);
+    unhurried(&mut r);
+    let chosen = |r: &mut Runner| {
+        let view = state(r, "Kim");
+        let mut all = view["programmers"].as_array().unwrap().iter();
+        let one = all.find(|h| h["chosen"] == true).unwrap();
+        one["number"].as_u64().unwrap()
+    };
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Fixture 3 Thru 4",
+            "Store Group 202",
+            "programmer new Source",
+            "Group 201 Reference",
+            "cyan 20",
+        ],
+    )
+    .unwrap();
+    let source = chosen(&mut r);
+    // Made later than the reference of the source, and partly on the same.
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "programmer new Into",
+            "Group 202 Reference",
+            "cyan 60",
+            "Fixture 1",
+            "cyan 90",
+        ],
+    )
+    .unwrap();
+    let into = chosen(&mut r);
+    let kept = of_number(&r, source);
+    run(&mut r, "Kim", &[&format!("programmer merge {source}")]).unwrap();
+    assert_eq!(of_number(&r, source), kept);
+    for unit in 1..=3 {
+        assert_eq!(
+            in_hand(&r, into, unit, "cyan").map(|v| v.0),
+            Some(13107),
+            "{unit}"
+        );
+        assert!(by_reference(&r, into, unit, "cyan"), "{unit}");
+    }
+    assert_eq!(in_hand(&r, into, 4, "cyan").map(|v| v.0), Some(39321));
+    assert!(by_reference(&r, into, 4, "cyan"));
+    opens_again(&r);
+}
+
+#[test]
+fn a_designer_stops_an_effect_that_is_a_reference() {
+    let (mut r, id, number) = given_by_kim(
+        "delegate-stop-reference",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference",
+            "wave cyan 100",
+            "Group 201 Reference Color Delegate To Designer Please",
+        ],
+    );
+    let waves = |r: &Runner| {
+        let values = of_number(r, number);
+        let mut all = values.as_array().unwrap().iter();
+        all.any(|v| v[1].as_str().unwrap().starts_with("cyan."))
+    };
+    assert!(waves(&r));
+    effect(&mut r, &id, "stop cyan").unwrap();
+    design(&mut r, &format!("delegate done {id}"));
+    assert!(!waves(&r));
+    opens_again(&r);
+}
+
+/// The percentage that a programmer has for the dimmer of a unit.
+fn dimmed(r: &Runner, number: u64, unit: u64) -> Option<u64> {
+    in_hand(r, number, unit, "dimmer").map(|(v, _)| (v * 100 + 32767) / 65535)
+}
+
+fn chosen_by_kim(r: &mut Runner) -> u64 {
+    let view = state(r, "Kim");
+    let mut all = view["programmers"].as_array().unwrap().iter();
+    let one = all.find(|h| h["chosen"] == true).unwrap();
+    one["number"].as_u64().unwrap()
+}
+
+#[test]
+fn undo_of_a_merge_brings_a_reference_back_with_the_preset_of_now() {
+    let (mut r, _) = with_users("undo-merge-reference", &["Kim", "Bo"]);
+    unhurried(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "dimmer 80",
+            "Store Preset 200.1",
+            "clear",
+            "programmer new Source",
+            "Fixture 1 Thru 3",
+            "dimmer 10",
+        ],
+    )
+    .unwrap();
+    let source = chosen_by_kim(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &["programmer new Into", "Group 201 Reference", "Preset 200.1"],
+    )
+    .unwrap();
+    let into = chosen_by_kim(&mut r);
+    run(&mut r, "Kim", &[&format!("programmer merge {source}")]).unwrap();
+    assert!(!by_reference(&r, into, 1, "dimmer"));
+    run(
+        &mut r,
+        "Bo",
+        &["Fixture 1 Thru 3", "dimmer 40", "Store Preset 200.1"],
+    )
+    .unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert!(by_reference(&r, into, 1, "dimmer"));
+    assert_eq!(dimmed(&r, into, 1), Some(40));
+    opens_again(&r);
+}
+
+#[test]
+fn undo_of_done_brings_a_reference_back_with_the_group_of_now() {
+    let (mut r, id, number) = given_by_kim(
+        "undo-done-group",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference",
+            "dimmer 20",
+            "Group 201 Reference Intensity Delegate To Designer Please",
+        ],
+    );
+    design(&mut r, &format!("delegate set {id} dimmer 70"));
+    design(&mut r, &format!("delegate done {id}"));
+    run(&mut r, "Bo", &["Fixture 1 Thru 4", "Store Group 201"]).unwrap();
+    assert_eq!(dimmed(&r, number, 4), Some(70));
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    for unit in 1..=4 {
+        assert_eq!(dimmed(&r, number, unit), Some(20), "{unit}");
+        assert!(by_reference(&r, number, unit, "dimmer"), "{unit}");
+    }
+    opens_again(&r);
+}
+
+#[test]
+fn a_reference_on_a_group_with_nothing_patched_is_kept() {
+    let (mut r, id, number) = given_by_kim(
+        "keep-empty-reference",
+        &[
+            "Fixture 9",
+            "Store Group 202",
+            "Group 202 Reference",
+            "cyan 20",
+            "unpatch 9 thru 9",
+            "Fixture 1 Color Delegate To Designer Please",
+        ],
+    );
+    let recipes = |r: &Runner| {
+        let show: Value = serde_json::from_str(&r.show()).unwrap();
+        show["programmers"][number.to_string()]["recipes"].clone()
+    };
+    let kept = recipes(&r);
+    assert_eq!(kept.as_array().map(Vec::len), Some(1));
+    design(&mut r, &format!("delegate set {id} cyan 70"));
+    design(&mut r, &format!("delegate done {id}"));
+    assert_eq!(recipes(&r), kept);
+    run(
+        &mut r,
+        "Kim",
+        &["programmer new Source", "Fixture 2", "cyan 10"],
+    )
+    .unwrap();
+    let source = chosen_by_kim(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &[
+            &format!("programmer {number}"),
+            &format!("programmer merge {source}"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(recipes(&r), kept);
+    opens_again(&r);
 }

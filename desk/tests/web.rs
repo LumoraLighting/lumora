@@ -48,6 +48,10 @@ impl Drop for Program {
 }
 
 fn program(name: &str) -> Program {
+    program_with(name, &[])
+}
+
+fn program_with(name: &str, more: &[&str]) -> Program {
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("web-{name}"));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
@@ -59,6 +63,7 @@ fn program(name: &str) -> Program {
         .args(["--rig", "rigs/iforte-ltx-24", "--ui", "0"])
         .args(["--network", "127.0.0.1"])
         .args(["--profile", "profiles/robe-iforte-ltx-mode-1.json"])
+        .args(more)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -932,4 +937,112 @@ fn the_state_has_the_limits_and_what_others_have() {
     // Unknown limits are not none.
     std::fs::write(p.home.join("users.json"), "damaged").unwrap();
     assert_eq!(p.state()["limits"], Value::Null);
+}
+
+/// A made-up show with 200 groups of twelve units, and 500 cues that each
+/// refer to two of them.
+fn big_show() -> String {
+    let unit = |i: usize| format!("iforte-ltx-{:02}", i % 24 + 1);
+    let mut groups = serde_json::Map::new();
+    let mut about = serde_json::Map::new();
+    for g in 1..=200 {
+        let holds: Vec<_> = (g..g + 12).map(unit).collect();
+        groups.insert(format!("group-{g}"), json!(holds));
+        let named = json!({ "name": format!("Group {g}"), "number": g });
+        about.insert(format!("group-{g}"), named);
+    }
+    let mut cues = Vec::new();
+    let mut rules = serde_json::Map::new();
+    let mut at = serde_json::Map::new();
+    for c in 1..=500 {
+        let mut changes = Vec::new();
+        let mut ids = Vec::new();
+        for (half, attribute) in ["dimmer", "pan"].into_iter().enumerate() {
+            let id = format!("recipe-{:020}", c * 2 - 1 + half);
+            let g = (c + half * 100) % 200 + 1;
+            let value = c * 100;
+            let rule = json!({ "attribute": attribute, "group": format!("group-{g}"),
+                "value": { "constant": value } });
+            rules.insert(id.clone(), rule);
+            for fixture in (g..g + 12).map(unit) {
+                changes.push(json!({ "attribute": attribute, "fixture": fixture,
+                    "preset": id, "value": value }));
+            }
+            ids.push(id);
+        }
+        let order = |c: &Value| (c["fixture"].to_string(), c["attribute"].to_string());
+        changes.sort_by_key(order);
+        cues.push(json!({ "block": false, "changes": changes,
+            "id": format!("cue-{c}"), "number": c.to_string() }));
+        at.insert(format!("cue-{c}"), json!(ids));
+    }
+    json!({
+        "cues": cues,
+        "groups": groups,
+        "presets": {},
+        "objects": { "groups": { "about": about } },
+        "group_recipes": { "cues": { "1": at }, "made": 1000, "presets": {},
+            "rules": rules, "shields": {} },
+    })
+    .to_string()
+}
+
+#[test]
+fn sheets_asked_all_the_time_do_not_hold_up_a_command() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("web-big-show.json");
+    std::fs::write(&file, big_show()).unwrap();
+    let p = program_with("sheets", &["--cues", file.to_str().unwrap()]);
+    let port = p.local;
+    let sheet = move || answer(port, "", "/sheet/groups/1/4", None);
+    let started = Instant::now();
+    assert_eq!(sheet()["total"], 1000);
+    let one_sheet = started.elapsed();
+    // Also for a user on the network, whose turn does not wait for it.
+    let (status, text) = p.get(&p.look, "/sheet/groups/1");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"total\":1000"), "{text}");
+
+    let stop = AtomicBool::new(false);
+    let sheets = AtomicUsize::new(0);
+    let mut times = Vec::new();
+    /// Stops the others also when an assertion fails.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        // The last page, which takes longest. Two ask, so that one is always waiting.
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let (_, got) = request(port, "", "/sheet/groups/1/4", None);
+                    if got.contains("\"total\":1000") {
+                        sheets.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+        p.here(&["f 1"]);
+        let started = Instant::now();
+        while times.len() < 40 || sheets.load(Ordering::SeqCst) < 5 {
+            assert!(started.elapsed() < Duration::from_secs(60), "no sheets");
+            // It changes the programmer, so the next sheet needs a new copy.
+            p.here(&[&format!("dimmer {}", times.len() % 90 + 1)]);
+            // At different places in the making of a sheet.
+            std::thread::sleep(Duration::from_millis(7 + times.len() as u64 % 40));
+            // GO. It is quick by itself, so this is mostly the waiting.
+            let asked = Instant::now();
+            p.here(&["g"]);
+            times.push(asked.elapsed());
+        }
+    });
+    times.sort();
+    let (median, most) = (times[times.len() / 2], times[times.len() - 1]);
+    let late = times[times.len() * 3 / 4];
+    println!("one sheet {one_sheet:?}, GO: median {median:?}, 3/4 within {late:?}, most {most:?}");
+    // Not all of them, as a busy machine can hold up any one.
+    assert!(late < Duration::from_millis(50), "{times:?}");
 }
