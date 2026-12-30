@@ -7180,7 +7180,10 @@ impl Editor {
                 self.home(running, attribute.first().copied())
             }
             ("sneak", time) if time.len() <= 1 && (args.is_empty() || !self.sets(word)) => {
-                self.sneak(time.first().copied())
+                self.sneak(time.first().copied(), None)
+            }
+            ("sneak", ["only", attribute]) if !self.sets(word) && self.sets(attribute) => {
+                self.sneak(None, Some(attribute))
             }
             ("home" | "sneak", _) if !self.sets(word) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -8454,14 +8457,17 @@ impl Editor {
 
     /// `sneak [SECONDS]`: let go of all that is set by hand on the selected units
     /// and cells. The light fades to what is under it.
-    fn sneak(&mut self, time: Option<&str>) -> Result<String, String> {
+    fn sneak(&mut self, time: Option<&str>, only: Option<&str>) -> Result<String, String> {
         let us = time.map_or(Ok(SNEAK_US), seconds)?;
         let chosen = self.selected();
         if chosen.is_empty() {
             return Err("select units first, for example f 1 thru 12".into());
         }
         let its = |(unit, name): &Key| {
-            let (_, cell) = cells::plain(name);
+            let (base, cell) = cells::plain(name);
+            if only.is_some_and(|attribute| attribute != base) {
+                return false;
+            }
             let of = |t: &Target| &t.unit == unit && t.cell.is_none_or(|c| cell == Some(c));
             chosen.iter().any(of)
         };
