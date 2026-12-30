@@ -1141,18 +1141,21 @@ impl Runner {
         let tempos = self.tempos(0);
         let loaded = client.welcome.loaded;
         self.link = Link::There(Box::new(client));
-        self.go_over(loaded, tempos)
+        self.go_over(loaded, tempos, true)
     }
 
     /// Get what a `loaded` engine has, and tell it what differs here.
-    fn go_over(&mut self, loaded: bool, tempos: Tempos) -> Result<(), String> {
+    fn go_over(&mut self, loaded: bool, tempos: Tempos, restart: bool) -> Result<(), String> {
         self.sent = Sent::default();
         if loaded {
             let Answer::Programmer(values) = self.link.ask(Ask::Programmer, 0)? else {
                 return Err(ODD.into());
             };
             let values = values.into_iter().map(|(u, a, v)| ((u, a), v));
-            self.editor.hold(values.collect());
+            match restart {
+                true => self.editor.hold(values.collect()),
+                false => self.editor.take_live(values.collect()),
+            }
         }
         if loaded {
             self.levels = [None; VARIABLES as usize];
@@ -1190,7 +1193,7 @@ impl Runner {
             _ => return Err(ODD.into()),
         };
         let tempos = self.tempos(0);
-        self.go_over(true, tempos)
+        self.go_over(true, tempos, false)
             .map_err(|e| format!("{text}. But the desk did not get all of the engine: {e}"))?;
         Ok(text)
     }
@@ -6647,6 +6650,12 @@ impl Runner {
             values_gone: old.into_keys().collect(),
             values_taken: kept.into_iter().collect(),
             values_new: put.into_iter().collect(),
+            previews: self
+                .editor
+                .previews()
+                .into_iter()
+                .map(|((unit, attribute), under, taken)| (unit, attribute, under, taken))
+                .collect(),
             values_us: hands_us.filter(|us| *us > 0),
             patch,
             masters: new_masters.then(|| masters.clone()),
