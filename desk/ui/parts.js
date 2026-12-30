@@ -4597,6 +4597,21 @@ const parts = {
     },
   },
 
+  inside_cue: {
+    name: "Inside the cue", about: "All fixtures or those changing in the chosen cue", group: CUES, size: [550,390], list: true,
+    make: insideCue,
+  },
+
+  cue_changes: {
+    name: "What the cue changes", about: "Compare feature values before and after the cue", group: CUES, size: [420,390], list: true,
+    make: cueChanges,
+  },
+
+  cue_table: {
+    name: "Cue table", about: "Edit and play cues in a list", group: CUES, size: [800, 420], list: true,
+    make: cueTable,
+  },
+
   cues: {
     name: "Cues", about: "The cues of one list. Press one to go to it, or Edit to change it", group: CUES, size: [340, 320], list: true,
     make(body, o) {
@@ -4665,6 +4680,11 @@ const parts = {
   designer: {
     name: "Lighting designer", about: "Follow programmers and assigned live edits", group: LIGHT, size: [900, 520],
     make: designerSheet,
+  },
+
+  fixtures: {
+    name: "Fixtures", about: "Select rows by feature, source or value", group: LIGHT, size: [950, 330],
+    make: featureTable,
   },
 
   fixture_sheet: {

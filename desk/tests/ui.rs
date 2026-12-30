@@ -73,7 +73,7 @@ fn view_shows_what_is_sent() {
     assert_eq!(v["saved"], false);
     let cue = json!({"id": "cue-1", "number": "1", "name": null, "colour": null, "note": "", "tags": [], "presets": [], "current": false, "next": true,
                      "time": [2.0, 4.0, 0.0], "times": {}, "follow": 9.0, "hang": null, "tempo": null,
-                     "shifts": {}, "parts": [], "mib": false, "block": false, "assert": false});
+                     "changed_units": 2, "shifts": {}, "parts": [], "mib": false, "block": false, "assert": false});
     assert_eq!(v["cues"], json!([cue]));
 
     // During a fade the levels match the frames.
@@ -294,6 +294,7 @@ fn server_answers_its_own_page_only() {
         ("/theme.css", "text/css"),
         ("/symbols.js", "text/javascript"),
         ("/sheets.js", "text/javascript"),
+        ("/fixtures.js", "text/javascript"),
         ("/sheet/fixtures/selected/sources", "[true,true]"),
         ("/sheet/fixtures/all/values", "[false,false]"),
         ("/sheet/fixtures/invalid/values", "404"),
