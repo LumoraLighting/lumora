@@ -115,6 +115,9 @@ class Layer:
     blend: str
     mask: tuple | None
     raster: tuple | None
+    source: str = ""
+    slot: int = -1
+    transform: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,7 @@ class Plan:
     tracking_offset: tuple = (0., 0., 0.)
     renderer: str = "cpu"
     stream_input: str = "browser"
+    loss: str = "all"
 
     @property
     def desk_ids(self):
@@ -310,10 +314,11 @@ def parse_places(raw, ids):
 
 
 def parse_layers(raw_layers):
+    names = []
     layers = []
     for layer in array(raw_layers, 1, MAX_LAYERS):
         obj(layer, ("kind", "a", "b", "axis", "scale", "speed", "width",
-                    "opacity", "blend", "mask", "raster"), ("kind",))
+                    "opacity", "blend", "mask", "raster", "source", "picture"), ("kind",))
         kind = choice(layer["kind"], ("solid", "gradient", "checker", "band", "raster", "stream"))
         raster = None
         if kind == "raster":
@@ -335,14 +340,35 @@ def parse_layers(raw_layers):
             travel = vector(area.get("travel", [0, 0, 0]), 3, -1, 1)
             period = num(area.get("period", 1), .1, 3600)
             mask = (lo, hi, travel, period)
+        name = layer.get("source", "")
+        if "source" in layer:
+            if kind != "stream" or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", name):
+                raise ValueError("Choose a short stream source name")
+            if name not in names:
+                names.append(name)
+            if len(names) > 4:
+                raise ValueError("At most four named sources")
+        transform = ()
+        if "picture" in layer:
+            if kind not in ("stream", "raster"):
+                raise ValueError("Picture transform needs a picture")
+            spec = obj(layer["picture"], ("crop", "zoom", "turn", "move"), ())
+            x, y, w, h = vector(spec.get("crop", [0,0,1,1]), 4)
+            if not w or not h or x+w > 1 or y+h > 1:
+                raise ValueError("Crop outside picture")
+            angle = math.radians(num(spec.get("turn", 0), -360, 360))
+            transform = (x,y,w,h, math.cos(angle),math.sin(angle),
+                         vector(spec.get("zoom", [1,1]), 2, .001, 100),
+                         vector(spec.get("move", [0,0]), 2, -10, 10))
         layers.append(Layer(kind, a, b, axis, scale, speed, width,
                             num(layer.get("opacity", 1), 0, 1),
-                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster))
+                            choice(layer.get("blend", "over"), ("over", "add", "multiply", "max")), mask, raster,
+                            name, names.index(name) if name else -1, transform))
     return tuple(layers)
 
 
 def make_plan(mapping, raw_rig):
-    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input"), ("strips", "layers"))
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input", "loss"), ("strips", "layers"))
     renderer = choice(mapping.get("renderer", "cpu"), ("cpu", "gpu", "distributed"))
     pixel_limit = MAX_DISTRIBUTED_PIXELS if renderer == "distributed" else MAX_PIXELS
     key_limit = MAX_DISTRIBUTED_KEYS if renderer == "distributed" else MAX_KEYS
@@ -438,11 +464,16 @@ def make_plan(mapping, raw_rig):
     if {abs(axis) for axis in axes} != {1,2,3}:
         raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
     offset = vector(transform.get("offset", [0,0,0]), 3, -WORLD_LIMIT, WORLD_LIMIT)
-    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp", "file"))
+    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp", "file", "multiple"))
     if stream_input == "tcp" and not any(layer.kind == "stream" for layer in layers):
         raise ValueError("Native TCP input requires a stream layer")
+    streams = [l for l in layers if l.kind == "stream"]
+    if stream_input == "multiple" and (not streams or any(not l.source for l in streams)):
+        raise ValueError("Give each stream layer a source name")
+    if stream_input != "multiple" and any(l.source for l in streams):
+        raise ValueError("Select multiple sources for named layers")
     return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())),
-                axes, offset, renderer, stream_input)
+                axes, offset, renderer, stream_input, choice(mapping.get("loss","all"), ("all","layer")))
 
 
 def raster_index(xyz, w, h):
@@ -453,18 +484,53 @@ def raster_index(xyz, w, h):
     return row * w + col
 
 
+def atlas(frames):
+    """A four-texel directory followed by packed RGBA planes, within worker limits."""
+    raw = bytearray(16)
+    for slot, frame in enumerate(frames):
+        if frame is None:
+            continue
+        w, h, data = frame
+        if slot >= 4 or not (1 <= w <= 127 and 1 <= h <= 127) or len(data) != w*h*4:
+            raise ValueError("Invalid source plane")
+        raw[4*slot:4*slot+4] = bytes((w,h)) + (len(raw)//4).to_bytes(2,"little")
+        raw.extend(data)
+    raw.extend(bytes(-len(raw) % 1024))
+    return 256, len(raw)//1024, bytes(raw)
+
+
+def texel(layer, xyz, raster):
+    if raster is None:
+        return 0xffffffff
+    w, h, raw = raster
+    start = 0
+    if layer.slot >= 0:
+        i = layer.slot*4
+        if len(raw) < 16:
+            return 0xffffffff
+        w, h = raw[i:i+2]
+        start = int.from_bytes(raw[i+2:i+4],"little")
+        if not w or not h or start < 4 or (start+w*h)*4 > len(raw):
+            return 0xffffffff
+    if layer.transform:
+        x,y,cw,ch,c,s,(zx,zy),(dx,dy) = layer.transform
+        a,b = xyz[0]-.5-dx, xyz[1]-.5-dy
+        u,v = (a*c+b*s)/zx+.5, (b*c-a*s)/zy+.5
+        if not (0 <= u <= 1 and 0 <= v <= 1):
+            return 0xffffffff
+        col = min(math.ceil((x+cw)*w)-1, math.floor((x+u*cw)*w))
+        row = min(math.ceil((y+ch)*h)-1, math.floor((y+(1-v)*ch)*h))
+        return start + row*w + col
+    return start + raster_index(xyz,w,h)
+
+
 def media_rows(layers, positions, linear, source):
-    shapes = [(source if layer.kind == "stream" else layer.raster)
-              for layer in layers if layer.kind in ("raster", "stream")]
-    if not shapes:
+    pictures = [(l, source if l.kind == "stream" else l.raster)
+                for l in layers if l.kind in ("raster", "stream")]
+    if not pictures:
         return None
-    shapes = [raster[:2] if raster is not None else None for raster in shapes]
-    unique = set(shapes) - {None}
-    result = []
-    for flag, (xyz, inside) in zip(linear, positions):
-        indexes = {shape: raster_index(xyz, *shape) for shape in unique} if inside else {}
-        result.append((flag, tuple(indexes.get(shape, 0xffffffff) for shape in shapes)))
-    return result
+    return [(flag, tuple(texel(l,xyz,r) if inside else 0xffffffff for l,r in pictures))
+            for flag,(xyz,inside) in zip(linear,positions)]
 
 
 def gpu_media_rows(plan, positions, source):
@@ -477,7 +543,10 @@ def sample(layer, xyz, seconds, source=None, linear=False):
         if raster is None:
             return (0., 0., 0., 0.), 0.
         w, h, raw = raster
-        at = raster_index(xyz, w, h) * 4
+        index = texel(layer, xyz, raster)
+        if index == 0xffffffff:
+            return (0., 0., 0., 0.), 0.
+        at = index * 4
         r, g, b, alpha = raw[at:at + 4]
         rgb = tuple(v / 255 for v in (r, g, b))
         if linear:
@@ -860,6 +929,8 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.movies = {}
+        self.failed_movies = {}
         self.movie = None
         self.movie_id = None
         self.media_receiver = media_receiver
@@ -945,6 +1016,10 @@ class Session:
             self.distributed_error = "Worker pairing, setup or configuration failed; reconnect explicitly"
 
     def stop_media(self):
+        for _, movie in self.movies.values():
+            movie.close()
+        self.movies.clear()
+        self.failed_movies.clear()
         if self.movie:
             self.movie.close()
             self.movie = self.movie_id = None
@@ -953,10 +1028,66 @@ class Session:
         self.media_port = None
         self.source.reset()
 
+    def update_movies(self, settings):
+        commands = settings.get("_session_movies")
+        if not isinstance(commands, dict) or commands.get("token") != self.source.token:
+            commands = {}
+        commands = commands.get("files")
+        if not isinstance(commands, dict):
+            commands = {}
+        names = dict.fromkeys(l.source for l in self.plan.layers if l.source)
+        frames = []
+        errors = []
+        for slot, name in enumerate(names):
+            # Each page updates one slot, so a stale page cannot overwrite
+            # commands for the other three. Accept older pages' combined form.
+            req = commands.get(name)
+            item = settings.get(f"_session_movie_{slot}")
+            if isinstance(item, dict) and item.get("token") == self.source.token and item.get("name") == name:
+                req = item.get("command")
+            key = req.get("id") if isinstance(req, dict) else None
+            previous, movie = self.movies.get(name, (None,None))
+            if movie and previous != key:
+                movie.close()
+                del self.movies[name]
+                movie = None
+            frame = None
+            if isinstance(key, str) and key:
+                failed, reason = self.failed_movies.get(name, (None, None))
+                if failed == key:
+                    errors.append(f"{name}: {reason}")
+                else:
+                    if not movie:
+                        movie = video.FileVideo(req, 127)
+                        self.movies[name] = (key,movie)
+                    try:
+                        movie.pause(req.get("paused") is True)
+                        frame = movie.poll()
+                    except ValueError as exc:
+                        reason = str(exc) or "Decoder stopped"
+                        errors.append(f"{name}: {reason}")
+                        self.failed_movies[name] = (key, reason)
+                        movie.close()
+                        del self.movies[name]
+            frames.append(frame)
+        self.media_error = "Lost source: " + ", ".join(errors) if errors else None
+        # Empty atlas slots are transparent. With nothing underneath, give
+        # control back to the desk instead of taking ownership of black.
+        if self.plan.loss == "layer":
+            ready = any(frames) or any(layer.kind != "stream" for layer in self.plan.layers)
+        else:
+            ready = all(frames)
+        if not ready and self.source.frame is not None:
+            self.arm = self.token()
+        self.source.frame = atlas(frames) if ready else None
+
     def update_source(self, settings, seconds):
         required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if not required:
             return False
+        if self.plan.stream_input == "multiple":
+            self.update_movies(settings)
+            return True
         if self.plan.stream_input == "file":
             request = settings.get("_session_video")
             if (not isinstance(request, dict) or request.get("token") != self.source.token
