@@ -526,3 +526,49 @@ class PixelMapTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NamedSources(unittest.TestCase):
+    def test_loss_policies_and_no_automatic_restart(self):
+        for loss in ("all", "layer"):
+            session = Session()
+            mapping = {"strips":[{"targets":[{"id":"rgb"}]}],
+                       "stream_input":"multiple", "loss":loss,
+                       "layers":[{"kind":"stream","source":"a"},
+                                 {"kind":"stream","source":"b","blend":"add"}]}
+            settings = {"mapping":mapping}
+            _,_,status = session.step(settings,RIG,0)
+            settings["_session_movies"] = {"token":status["source"]["token"],
+                                           "files":{"a":{"id":"a"},"b":{"id":"b"}}}
+            with patch.object(p.video,"FileVideo") as factory:
+                from unittest.mock import Mock
+                a,b = Mock(),Mock()
+                factory.side_effect = [a,b]
+                a.poll.return_value = (1,1,bytes([255,0,0,255]))
+                b.poll.return_value = (1,1,bytes([0,255,0,255]))
+                _,_,status = session.step(settings,RIG,.1)
+                settings["_session_arm"] = status["arm"]
+                _,values,_ = session.step(settings,RIG,.2)
+                self.assertEqual(values["rgb","green"],65535)
+                session.accepted(values)
+                b.poll.side_effect = ValueError()
+                _,values,status = session.step(settings,RIG,.3)
+                if loss == "all":
+                    self.assertFalse(values)
+                    self.assertFalse(status["armed"])
+                else:
+                    self.assertEqual(values["rgb","red"],65535)
+                    self.assertEqual(values["rgb","green"],0)
+                session.step(settings,RIG,.4)
+                self.assertEqual(factory.call_count,2)
+                session.close()
+
+    def test_transform_and_bounds(self):
+        source = p.atlas([(2,1,bytes([255,0,0,255,0,255,0,255])),None])
+        spec = {"kind":"stream","source":"one",
+                "picture":{"turn":180,"zoom":[.5,1],"move":[.1,0],"crop":[.5,0,.5,1]}}
+        layer, = p.parse_layers([spec])
+        self.assertEqual(p.sample(layer,(.5,.5,0),0,source)[0],(0,1,0,0))
+        self.assertEqual(p.sample(layer,(0,.5,0),0,source)[1],0)
+        with self.assertRaises(ValueError):
+            p.parse_layers([dict(spec,source=str(i)) for i in range(5)])
