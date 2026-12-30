@@ -147,6 +147,8 @@ function sheetPoll(path, context, render, period = 750) {
       busy = true; since = performance.now();
       const request = key;
       fetch(path()).then(r => r.json()).then(data => {
+        // Too many sheets wait to be made: keep the one there is.
+        if (answer && data.error === "Lumora is busy") return;
         if (key === request && JSON.stringify([path(), context()]) === request) {
           answer = data;
           draw();
