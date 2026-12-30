@@ -11386,8 +11386,12 @@ type Look = BTreeMap<Key, (u16, Option<String>)>;
 /// The most cues that one `copy cue` takes.
 const MOST_COPIED: usize = 500;
 
-/// Cues times choices of groups that `copy cue` tries.
+/// Cues times choices of groups that `copy cue` tries. With more, it does not
+/// check what later changes of groups would do.
 const MOST_TRIED: usize = 4_000;
+
+/// The most cues that the reply of `copy cue` names.
+const MOST_NAMED: usize = 10;
 
 fn look_of(cues: &CueList, state: &cues::State) -> Look {
     let held = state.iter().map(|(key, (value, from))| {
@@ -16963,7 +16967,8 @@ impl State {
 
     /// `copy cue CUE [thru CUE] FREE` or `... to FREE [LIST]`. Each copy looks as
     /// its original does, also in what that has from cues before it, and the
-    /// cues that were there look as before, also after groups change.
+    /// cues that were there look as before. Where a later change of a group
+    /// could make one of them differ, the reply says so.
     fn copy_cues(
         &mut self,
         words: &[&str],
@@ -17063,6 +17068,7 @@ impl State {
                 ));
             }
         }
+        let mut note = String::new();
         if dynamic {
             // Only cues after a copy can be moved by one.
             let order = self.show.lists[&at].cues.order();
@@ -17072,7 +17078,7 @@ impl State {
                 .filter(|c| originals.contains(c))
                 .collect();
             if !later.is_empty() {
-                self.check_later_groups(&plain, at, &later, units, kinds)?;
+                note = self.check_later_groups(&plain, at, &later, units, kinds)?;
             }
         }
 
@@ -17084,8 +17090,8 @@ impl State {
             ),
         };
         Ok(match at == from {
-            true => what,
-            false => format!("{what} of {}", list_name(&self.show.lists[&at])),
+            true => format!("{what}{note}"),
+            false => format!("{what} of {}{note}", list_name(&self.show.lists[&at])),
         })
     }
 
@@ -17248,9 +17254,10 @@ impl State {
         Ok(())
     }
 
-    /// Refuse a copy if a later change of who is in the groups would make `later`
-    /// cues look otherwise than without it. What a lamp shows depends only on
-    /// the groups it is in, so each choice of groups is tried with all lamps.
+    /// What to add to the reply of a copy, after which a later change of who is
+    /// in the groups could make `later` cues look otherwise than without it.
+    /// What a lamp shows depends only on the groups it is in, so each choice of
+    /// groups is tried with all lamps.
     fn check_later_groups(
         &self,
         plain: &State,
@@ -17258,7 +17265,7 @@ impl State {
         later: &[&String],
         units: &[String],
         kinds: &Kinds,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         // Only this list, so that a try is quick.
         let alone = |state: &State| {
             let mut state = state.clone();
@@ -17279,15 +17286,15 @@ impl State {
             }
         }
         if groups.is_empty() {
-            return Ok(());
+            return Ok(String::new());
         }
         let tries = 1_usize
             .checked_shl(groups.len() as u32)
             .unwrap_or(usize::MAX);
         let size = with.show.lists[&at].cues.order().len();
         if tries.saturating_mul(size) > MOST_TRIED {
-            return Err(format!(
-                "cannot check that the cues after the copy keep their look when groups change: {} groups in {size} cues are too many. Copy to after the last cue instead",
+            return Ok(format!(
+                ". Not checked whether the cues after it keep their look when groups change later: {} groups in {size} cues are too many",
                 groups.len()
             ));
         }
@@ -17311,6 +17318,7 @@ impl State {
                 }
             }
         }
+        let mut differ = BTreeSet::new();
         for choice in 0..tries {
             let (mut before, mut after) = (without.clone(), with.clone());
             for state in [&mut before, &mut after] {
@@ -17328,10 +17336,10 @@ impl State {
             if before.rebuild_recipes(kinds).is_err() {
                 continue;
             }
-            let why = "because a later change of its groups would not move it as before";
-            after
-                .rebuild_recipes(kinds)
-                .map_err(|_| format!("the copy is refused {why}"))?;
+            if after.rebuild_recipes(kinds).is_err() {
+                differ.extend(later.iter().copied());
+                break;
+            }
             let old = looks(&before.show.lists[&at].cues)?;
             let new = looks(&after.show.lists[&at].cues)?;
             for cue in later {
@@ -17340,14 +17348,36 @@ impl State {
                     old.is_some_and(|old| same_look(&after.show.group_recipes, is, old))
                 };
                 if !new.get(*cue).is_some_and(same) {
-                    let number = self.show.lists[&at].cues.number(cue).map_err(text)?;
-                    return Err(format!(
-                        "the copy would change what cue {number} looks like after its groups change. Copy to after the last cue, or use fixed values"
-                    ));
+                    differ.insert(*cue);
                 }
             }
+            if differ.len() == later.len() {
+                break;
+            }
         }
-        Ok(())
+        if differ.is_empty() {
+            return Ok(String::new());
+        }
+        // In the order of the list.
+        let cues = &self.show.lists[&at].cues;
+        let numbers = later.iter().filter(|c| differ.contains(*c));
+        let numbers: Vec<&str> = numbers
+            .map(|c| cues.number(c).map_err(text))
+            .collect::<Result<_, _>>()?;
+        let named = match numbers.as_slice() {
+            [one] => format!("cue {one}"),
+            [some @ .., last] if some.len() < MOST_NAMED => {
+                format!("cues {} and {last}", some.join(", "))
+            }
+            all => format!(
+                "cues {} and {} more",
+                all[..MOST_NAMED].join(", "),
+                all.len() - MOST_NAMED
+            ),
+        };
+        Ok(format!(
+            ". After a later change of the groups, {named} may look otherwise than without the copy"
+        ))
     }
 
     fn cue(&self, number: &str) -> Result<String, String> {

@@ -21,6 +21,13 @@ fn run(r: &mut Runner, lines: &[&str]) {
     }
 }
 
+const LATER: &str = "After a later change of the groups";
+
+fn reply(r: &mut Runner, line: &str) -> String {
+    let done = r.command(line, 0);
+    format!("{:?}", done.unwrap_or_else(|e| panic!("{line}: {e}")))
+}
+
 fn refused(r: &mut Runner, line: &str) -> String {
     let before = r.show();
     let why = match r.command(line, 0) {
@@ -237,11 +244,14 @@ fn group_references_stay_references_and_stay_where_they_were() {
             copies(&mut r, line, (1, 1), &[(original, copy)]);
         }
     }
-    // Cue 6 would need a fixed value to take back the copy, which a lamp
-    // that joins Group 202 would then keep.
+    // Cue 6 needs a fixed value to take back the copy, which a lamp that
+    // joins Group 202 would then keep. It is copied, and the reply says so.
     let mut r = runner("[]");
     run(&mut r, &cues);
-    assert!(refused(&mut r, "copy cue 2 5").contains("after its groups change"));
+    copies(&mut r, "copy cue 2 5", (1, 1), &[("2", "5")]);
+    run(&mut r, &["undo"]);
+    let said = reply(&mut r, "copy cue 2 5");
+    assert!(said.contains(LATER) && said.contains("cue 6 may"), "{said}");
     // The copy and the later cues follow their groups as before.
     let mut r = runner("[]");
     run(&mut r, &cues);
@@ -296,7 +306,8 @@ fn later_group_changes_move_the_cues_after_a_copy_as_before() {
     run(&mut plain, &change);
     let mut r = runner("[]");
     run(&mut r, &cues);
-    run(&mut r, &["copy cue 1 2.5"]);
+    let said = reply(&mut r, "copy cue 1 2.5");
+    assert!(!said.contains(LATER), "{said}");
     run(&mut r, &change);
     assert_eq!(looks(&r, 1)["3"], looks(&plain, 1)["3"]);
 
@@ -325,8 +336,28 @@ fn later_group_changes_move_the_cues_after_a_copy_as_before() {
             "clear",
         ],
     );
-    let why = refused(&mut r, "copy cue 0.5 2.5");
-    assert!(why.contains("after its groups change"), "{why}");
+    let said = reply(&mut r, "copy cue 0.5 2.5");
+    assert!(said.contains(LATER) && said.contains("cue 3 may"), "{said}");
+}
+
+#[test]
+fn with_too_many_groups_the_reply_says_that_later_changes_are_not_checked() {
+    let mut r = runner("[]");
+    for n in 1..=10 {
+        run(
+            &mut r,
+            &[
+                &format!("f {n}"),
+                &format!("Store Group {}", 200 + n),
+                "clear",
+                &format!("Group {} Reference At 50", 200 + n),
+                &format!("Store Cue {n}"),
+                "clear",
+            ],
+        );
+    }
+    let said = reply(&mut r, "copy cue 10 0.5");
+    assert!(said.contains("Not checked"), "{said}");
 }
 
 #[test]
