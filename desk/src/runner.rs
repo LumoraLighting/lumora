@@ -9,7 +9,7 @@
 //! programmer values show at once, and so does an edit of the current cue.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
@@ -568,21 +568,19 @@ pub struct Ran {
     pub failed: bool,
 }
 
-/// MSC messages that come closer than this are one burst.
+/// How long a carried out MSC message counts against those that come after it.
 const MSC_CLOSE: Duration = Duration::from_millis(40);
-/// The most messages of one input that are carried out in a burst.
-const MSC_BURST: u8 = 8;
+/// The most messages of one input that are carried out in [`MSC_CLOSE`].
+const MSC_BURST: usize = 8;
 
 /// What an MSC input sent lately.
+#[derive(Default)]
 struct MscRecent {
-    /// The last one that was carried out, and when it came.
-    last: crate::msc::Heard,
-    at: Instant,
-    /// When the burst began, and how many of it were carried out.
-    since: Instant,
-    count: u8,
-    /// Whether it has been said that one of it was dropped.
-    said: bool,
+    /// Those carried out less than [`MSC_CLOSE`] ago, and when they came. At
+    /// most [`MSC_BURST`].
+    carried: VecDeque<(Instant, crate::msc::Heard)>,
+    /// When it was last said that one was dropped.
+    said: Option<Instant>,
 }
 
 pub struct Runner {
@@ -3618,8 +3616,8 @@ impl Runner {
     }
 
     /// MIDI from a chosen input. Unknown devices and stale messages do nothing.
-    /// One dropped for coming too soon is said in the status, and is an error
-    /// the first time in each burst.
+    /// One dropped for coming too soon is said in the status and is an error,
+    /// at most once in [`MSC_CLOSE`].
     pub fn msc_in(
         &mut self,
         name: &str,
@@ -3637,38 +3635,28 @@ impl Runner {
         {
             return Ok(());
         }
-        let mut recent = MscRecent {
-            last: heard,
-            at,
-            since: at,
-            count: 1,
-            said: false,
+        let close = |from| at.saturating_duration_since(from) < MSC_CLOSE;
+        let what = |h: crate::msc::Heard| (h.command, h.cue, h.list);
+        let recent = self.msc_last.entry(name.to_string()).or_default();
+        recent.carried.retain(|&(from, _)| close(from));
+        let why = if recent.carried.iter().any(|&(_, h)| what(h) == what(heard)) {
+            Some("the same message again")
+        } else if recent.carried.len() >= MSC_BURST {
+            Some("too many messages at once")
+        } else {
+            None
         };
-        if let Some(old) = self.msc_last.get_mut(name) {
-            let close = |from| at.saturating_duration_since(from) < MSC_CLOSE;
-            let what = |h: crate::msc::Heard| (h.command, h.cue, h.list);
-            let in_burst = close(old.since);
-            let why = if close(old.at) && what(old.last) == what(heard) {
-                Some("the same message again")
-            } else if in_burst && old.count >= MSC_BURST {
-                Some("too many messages at once")
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                // Once in a burst, so that a flood does not flood the replies.
-                if std::mem::replace(&mut old.said, true) {
-                    return Ok(());
-                }
-                let said = format!("MSC from {name}: {why}, so it was dropped");
-                self.wrong = (self.wrong.0 + 1, said.clone());
-                return Err(said);
+        if let Some(why) = why {
+            // Now and then, so that a flood does not flood the replies.
+            if recent.said.is_some_and(close) {
+                return Ok(());
             }
-            if in_burst {
-                (recent.since, recent.count, recent.said) = (old.since, old.count + 1, old.said);
-            }
+            recent.said = Some(at);
+            let said = format!("MSC from {name}: {why}, so it was dropped");
+            self.wrong = (self.wrong.0 + 1, said.clone());
+            return Err(said);
         }
-        self.msc_last.insert(name.to_string(), recent);
+        recent.carried.push_back((at, heard));
         let list = match heard.list {
             Some(number) => {
                 let shown = number

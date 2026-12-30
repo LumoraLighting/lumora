@@ -121,6 +121,11 @@ fn stop_resume_load_and_flood() {
     let command = |kind| read(&[0xf0, 0x7f, 3, 2, 1, kind, b'1', 0xf7]).unwrap();
     runner.msc_in("Pad", command(2), at, 0).unwrap();
     assert!(runner.look(0).unwrap().paused);
+    // Repeated packets in a flood don't turn a Stop into a toggle.
+    for _ in 0..100 {
+        let _ = runner.msc_in("Pad", command(2), at, 0);
+    }
+    assert!(runner.look(0).unwrap().paused);
     // Another command close after it is carried out.
     runner
         .msc_in("Pad", command(3), at + Duration::from_millis(5), 0)
@@ -130,9 +135,14 @@ fn stop_resume_load_and_flood() {
         .msc_in("Pad", command(2), at + Duration::from_millis(50), 0)
         .unwrap();
     assert!(runner.look(0).unwrap().paused);
+    for _ in 0..100 {
+        let _ = runner.msc_in("Pad", command(2), at + Duration::from_millis(55), 0);
+    }
+    assert!(runner.look(0).unwrap().paused);
     runner
-        .msc_in("Pad", command(2), at + Duration::from_millis(100), 0)
+        .msc_in("Pad", command(3), at + Duration::from_millis(100), 0)
         .unwrap();
+    assert!(!runner.look(0).unwrap().paused);
     runner
         .msc_in("Pad", command(3), at + Duration::from_millis(150), 0)
         .unwrap();
@@ -214,19 +224,61 @@ fn close_messages_are_dropped_only_when_equal_and_floods_are_limited() {
     assert_ne!(after, before);
     assert_eq!(after[1], serde_json::json!(error));
 
+    // Also with another one between them.
+    let second = cue(&runner);
+    assert!(runner.msc_in("Pad", go("1"), ms(12), 0).is_ok());
+    assert_eq!(cue(&runner), second);
+
     // A flood is carried out only so far, and said once.
-    let count = after[0].as_u64().unwrap();
+    let count = said(&runner)[0].as_u64().unwrap();
     let mut errors = Vec::new();
     for n in 0..1000 {
         let which = if n % 2 == 0 { "1" } else { "2" };
         errors.extend(runner.msc_in("Pad", go(which), ms(100), 0).err());
     }
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("too many"), "{errors:?}");
+    assert!(errors[0].contains("same message again"), "{errors:?}");
     assert_eq!(said(&runner)[0].as_u64().unwrap(), count + 1);
-    // The eighth, which is cue 2, was the last one carried out.
+    // Each was carried out once, and cue 2 was the last.
     assert_ne!(cue(&runner), first);
     // After it, the input is heard again.
     runner.msc_in("Pad", go("1"), ms(140), 0).unwrap();
     assert_eq!(cue(&runner), first);
+}
+
+#[test]
+fn the_limit_slides_and_a_dropped_bare_go_does_not_fire() {
+    let mut runner = Runner::load(PATCH, FIXTURES, PROFILE, "[]", 0).unwrap();
+    runner.command("f 1", 0).unwrap();
+    for n in 1..=10 {
+        runner.command(&format!("dimmer {n}"), 0).unwrap();
+        runner.command(&format!("store {n}"), 0).unwrap();
+    }
+    runner.command("midi Pad msc 3", 0).unwrap();
+    let at = Instant::now() - Duration::from_millis(500);
+    let ms = |n| at + Duration::from_millis(n);
+    let cue = |r: &Runner| r.look(0).unwrap().current;
+    let go = |cue: u32| read(&go(3, &cue.to_string(), None).unwrap()).unwrap();
+
+    runner.msc_in("Pad", go(1), ms(0), 0).unwrap();
+    for n in 2..=8 {
+        runner.msc_in("Pad", go(n), ms(39), 0).unwrap();
+    }
+    // Only the first is old enough to make room for one more.
+    runner.msc_in("Pad", go(9), ms(41), 0).unwrap();
+    let ninth = cue(&runner);
+    let error = runner.msc_in("Pad", go(10), ms(41), 0).unwrap_err();
+    assert!(error.contains("too many"), "{error}");
+    assert_eq!(cue(&runner), ninth);
+
+    let bare = read(&[0xf0, 0x7f, 3, 2, 1, 1, 0xf7]).unwrap();
+    runner.msc_in("Pad", go(1), ms(150), 0).unwrap();
+    let first = cue(&runner);
+    runner.msc_in("Pad", bare, ms(200), 0).unwrap();
+    let once = cue(&runner);
+    assert_ne!(once, first);
+    assert!(runner.msc_in("Pad", bare, ms(205), 0).is_err());
+    assert_eq!(cue(&runner), once);
+    runner.msc_in("Pad", bare, ms(250), 0).unwrap();
+    assert_ne!(cue(&runner), once);
 }
