@@ -497,10 +497,8 @@ fn indexed_values_survive_idle_and_patch_then_release_on_same_socket() {
         reader.read_line(&mut line).unwrap();
         serde_json::from_str::<Value>(&line).unwrap()["Ok"].clone()
     };
-    assert_eq!(
-        exchange(json!({"lumora":40,"key":address["key"]}), &[])["pixelwire"],
-        "LPX1"
-    );
+    let welcome = exchange(json!({"lumora":40,"key":address["key"]}), &[]);
+    assert_eq!(welcome["pixelwire"], "LPX1");
     let keys = vec![("iforte-ltx-01".to_string(), "dimmer".to_string())];
     let map = serde_json::to_vec(&keys).unwrap();
     let epoch = [2u8; 16];
@@ -600,9 +598,10 @@ fn a_plugin_without_values_cannot_send_pixels() {
     writeln!(
         reader.get_mut(),
         "{}",
-        json!({"lumora":40,"key":address["key"]})
+        json!({"lumora":44,"key":address["key"]})
     )
     .unwrap();
+    // 44 is the wire version that brought LPX1; the engine must take it.
     let mut welcome = String::new();
     reader.read_line(&mut welcome).unwrap();
     let welcome: Value = serde_json::from_str(&welcome).unwrap();
@@ -635,6 +634,99 @@ fn a_plugin_without_values_cannot_send_pixels() {
         assert!(!answer.contains("Done"), "{answer}");
     }
     assert_eq!(read(), before);
+}
+
+#[test]
+fn a_bad_pixel_stream_is_cut_and_lets_go() {
+    use lumora_engine::pixelwire::Dictionary;
+    use serde_json::{json, Value};
+    let stage = Stage::new("indexed bad dry");
+    let mut desk = Desk::open(stage.play("a.json", &[]));
+    let observer = join(&stage, &mut desk, "reader", "");
+    let read = || {
+        let Answer::Values { plain, .. } = observer.request(&Request::Ask(Ask::Values)).unwrap()
+        else {
+            panic!()
+        };
+        plain.get("iforte-ltx-01", "dimmer")
+    };
+    let before = read();
+    assert_ne!(before, Some(0x4321));
+
+    let keys = vec![("iforte-ltx-01".to_string(), "dimmer".to_string())];
+    let epoch = [2u8; 16];
+    let map_of = |keys: &[(String, String)]| {
+        let body = serde_json::to_vec(keys).unwrap();
+        let header = json!({"SetBatch":{"PixelMap":{"bytes":body.len(),"epoch":epoch}}});
+        [format!("{header}\n").into_bytes(), body].concat()
+    };
+    let frame_of = |digest: [u8; 32], seq: u64| {
+        let mut body = b"LPX1\x01".to_vec();
+        body.extend(epoch);
+        body.extend(digest);
+        body.extend(seq.to_be_bytes());
+        body.extend([0, 1, 0, 0, 0x43, 0x21]);
+        let header = json!({"SetBatch":{"PixelFrame":{"bytes":body.len()}}});
+        [format!("{header}\n").into_bytes(), body].concat()
+    };
+    let digest = *Dictionary::new(keys.clone()).unwrap().digest();
+    let line = |value: Value| format!("{value}\n").into_bytes();
+    let begin = line(json!({"SetBatch":{"Begin":{"id":1,"values":1,"gone":0}}}));
+    let unknown = vec![("not-patched".to_string(), "dimmer".to_string())];
+
+    // Whether a map and frame went before, and what then ends the stream.
+    let cases: [(&str, bool, Vec<u8>); 6] = [
+        ("rejected map", false, map_of(&unknown)),
+        ("rejected frame", true, frame_of([0; 32], 2)),
+        ("broken line", true, b"nonsense\n".to_vec()),
+        (
+            "JSON set",
+            true,
+            line(json!({"Set":{"values":[],"gone":[]}})),
+        ),
+        ("JSON batch", true, begin.clone()),
+        // The first of the two answers is that of Begin.
+        ("map in a batch", false, [begin, map_of(&keys)].concat()),
+    ];
+    for (i, (what, mapped, bad)) in cases.into_iter().enumerate() {
+        let name = format!("p{i}");
+        desk.say(&format!("plugin {name} values\n"));
+        desk.until("can connect");
+        let address: Value =
+            serde_json::from_slice(&std::fs::read(file(&stage, &name)).unwrap()).unwrap();
+        let socket =
+            TcpStream::connect(("127.0.0.1", address["port"].as_u64().unwrap() as u16)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let answer = |reader: &mut BufReader<TcpStream>| {
+            let mut got = String::new();
+            // A reset is also an end.
+            let _ = reader.read_line(&mut got);
+            got
+        };
+        let hello = line(json!({"lumora":40,"key":address["key"]}));
+        reader.get_mut().write_all(&hello).unwrap();
+        assert!(answer(&mut reader).contains("LPX1"));
+        if mapped {
+            for good in [map_of(&keys), frame_of(digest, 1)] {
+                reader.get_mut().write_all(&good).unwrap();
+                assert!(answer(&mut reader).contains("Done"), "{what}");
+            }
+            assert_eq!(read(), Some(0x4321), "{what}");
+        }
+        reader.get_mut().write_all(&bad).unwrap();
+        if what == "map in a batch" {
+            assert!(answer(&mut reader).contains("Done"), "{what}");
+        }
+        assert_eq!(answer(&mut reader), "", "{what}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while read() != before {
+            assert!(Instant::now() < deadline, "{what}: values not released");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// Exercise the real Python sending loop and Rust stream reader in cargo test.

@@ -1866,6 +1866,62 @@ mod tests {
         assert!(batch.pending.is_none());
     }
 
+    /// What [`pixel_body`] makes of these pieces, sent one by one.
+    fn body(step: SetBatch, active: bool, pieces: Vec<Vec<u8>>) -> io::Result<(SetBatch, bool)> {
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut to = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        let (from, _) = door.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            for piece in pieces {
+                // The reader may have refused and gone.
+                let _ = to.write_all(&piece);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let answer = pixel_body(&from, &mut BufReader::new(&from), &step, active);
+        drop(from);
+        sender.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_pixel_body_has_bounded_size_and_time_and_may_come_in_pieces() {
+        let map = |bytes| SetBatch::PixelMap {
+            bytes,
+            epoch: [1; 16],
+        };
+        // A list of keys, padded to the size.
+        let keys = |len: usize| {
+            let mut all = br#"[["a","b"]]"#.to_vec();
+            all.resize(len, b' ');
+            vec![all]
+        };
+        assert!(body(map(MAX_BATCH_BYTES), false, keys(MAX_BATCH_BYTES)).is_ok());
+        let over = MAX_BATCH_BYTES + 1;
+        assert!(body(map(over), false, keys(over)).is_err());
+
+        let frame = |bytes| SetBatch::PixelFrame { bytes };
+        let (least, most) = (crate::pixelwire::HEADER, crate::pixelwire::MAX_FRAME);
+        for (len, taken) in [
+            (least - 1, false),
+            (least, true),
+            (most, true),
+            (most + 1, false),
+        ] {
+            let answer = body(frame(len), true, vec![vec![1; len]]);
+            assert_eq!(answer.is_ok(), taken, "{len}");
+        }
+        let pieces = vec![vec![1; 10], vec![1; least - 10]];
+        assert_eq!(
+            body(frame(least), true, pieces).unwrap().0,
+            SetBatch::Apply(vec![1; least])
+        );
+        // The sender ends before the body does: no waiting for the deadline.
+        let start = Instant::now();
+        assert!(body(frame(least), true, vec![vec![1; 10]]).is_err());
+        assert!(start.elapsed() < BATCH_TIME / 2);
+    }
+
     #[test]
     fn a_backup_takes_no_command_that_changes_the_light() {
         let take = Request::TakeOver {

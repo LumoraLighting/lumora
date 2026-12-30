@@ -1,9 +1,10 @@
 //! Synthetic frames only. Both paths use the production Stage mixer.
-use lumora_engine::pixelwire::Dictionary;
+use lumora_engine::pixelwire::{Dictionary, Receiver};
 use lumora_engine::profile::Profile;
 use lumora_engine::rig::{Types, Unit, Units};
+use lumora_engine::stage::pixel_session::DryPixelSession;
 use lumora_engine::stage::Stage;
-use lumora_engine::wire::{Do, Edit, Patched};
+use lumora_engine::wire::{Answer, Ask, Do, Edit, Patched};
 
 fn patch() -> Do {
     let unit = Unit {
@@ -196,4 +197,102 @@ fn connected_pixel_sender_can_continue_after_takeover() {
     sender.apply_pixels(1, "map", &frame).unwrap();
     sender.tick(25000).unwrap();
     assert_ne!(sender.frames(), other.frames());
+}
+
+fn patched() -> Stage {
+    let mut stage = Stage::new().unwrap();
+    stage.act(patch(), 0).unwrap();
+    stage
+}
+
+fn one(attribute: &str) -> Vec<(String, String)> {
+    vec![("one".to_owned(), attribute.to_owned())]
+}
+
+fn lamp_frame(keys: &[(String, String)], kind: u8, seq: u64, body: &[u8]) -> Vec<u8> {
+    let mut bytes = b"LPX1".to_vec();
+    bytes.push(kind);
+    bytes.extend([6; 16]);
+    bytes.extend(Dictionary::new(keys.to_vec()).unwrap().digest());
+    bytes.extend(seq.to_be_bytes());
+    bytes.extend(body);
+    bytes
+}
+
+#[test]
+fn only_a_fresh_sender_with_settable_attributes_can_register() {
+    let mut stage = patched();
+    // Not an effect value, a locked attribute or one that is not there.
+    for attribute in ["dimmer.amount", "special_functions", "nothing"] {
+        assert!(
+            stage.register_pixels(1, one(attribute), [6; 16]).is_err(),
+            "{attribute}"
+        );
+    }
+    stage.register_pixels(1, one("dimmer"), [6; 16]).unwrap();
+    assert!(stage.register_pixels(1, one("dimmer"), [6; 16]).is_err());
+    // What was set as JSON is not in a pixel map.
+    let set = vec![("one".into(), "dimmer".into(), 1)];
+    stage.set(2, "json", set, vec![]).unwrap();
+    assert!(stage.register_pixels(2, one("dimmer"), [6; 16]).is_err());
+    stage.register_pixels(3, one("dimmer"), [6; 16]).unwrap();
+}
+
+#[test]
+fn release_and_leave_forget_the_pixel_plugin() {
+    let keys = one("dimmer");
+    let mut stage = patched();
+    let listed = |stage: &Stage| match stage.ask(&Ask::Look, 0).unwrap() {
+        Answer::Look(look) => look.plugins.len(),
+        _ => panic!("no look"),
+    };
+    stage.register_pixels(1, keys.clone(), [6; 16]).unwrap();
+    let full = lamp_frame(&keys, 1, 1, &[0, 1, 0, 0, 0, 9]);
+    stage.apply_pixels(1, "map", &full).unwrap();
+    assert_eq!(listed(&stage), 1);
+    let release = lamp_frame(&keys, 3, 2, &[0; 4]);
+    stage.apply_pixels(1, "map", &release).unwrap();
+    assert_eq!(listed(&stage), 0);
+    // Also a map that has not yet had a frame.
+    stage.register_pixels(1, keys.clone(), [6; 16]).unwrap();
+    stage.leave(1).unwrap();
+    assert!(stage.apply_pixels(1, "map", &full).is_err());
+    stage.register_pixels(1, keys, [6; 16]).unwrap();
+}
+
+#[test]
+fn a_closed_receiver_and_bad_frames_are_refused() {
+    let keys = vec![
+        ("one".to_owned(), "dimmer".to_owned()),
+        ("two".to_owned(), "dimmer".to_owned()),
+    ];
+    let dictionary = || Dictionary::new(keys.clone()).unwrap();
+    let mut receiver = Receiver::new(dictionary(), [6; 16]);
+    for (what, frame) in [
+        ("short full", lamp_frame(&keys, 1, 1, &[0, 1, 0, 0, 0, 9])),
+        ("full that releases", lamp_frame(&keys, 1, 1, &[0, 0, 0, 2])),
+        ("unknown kind", lamp_frame(&keys, 9, 1, &[0; 4])),
+    ] {
+        assert!(receiver.prepare(&frame).is_err(), "{what}");
+    }
+    receiver.disconnect();
+    let full = lamp_frame(&keys, 1, 1, &[0, 2, 0, 0, 0, 1, 0, 2]);
+    assert!(receiver.prepare(&full).is_err(), "closed");
+}
+
+#[test]
+fn saving_the_show_keeps_a_dry_pixel_session() {
+    let keys = one("dimmer");
+    let mut stage = patched();
+    let dictionary = Dictionary::new(keys.clone()).unwrap();
+    let mut session =
+        DryPixelSession::register(&mut stage, 1, "dry".into(), dictionary, [6; 16]).unwrap();
+    let saved = Edit {
+        show: Some("saved".into()),
+        ..Default::default()
+    };
+    session.act(Do::Edit(Box::new(saved)), 0).unwrap();
+    assert!(!session.closed());
+    let full = lamp_frame(&keys, 1, 1, &[0, 1, 0, 0, 0, 9]);
+    session.apply(&full).unwrap();
 }
