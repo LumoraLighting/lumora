@@ -1165,6 +1165,8 @@ impl Stage {
                     *taken && !self.previews.iter().any(still)
                 })
                 .map(|(u, a, ..)| (u, a))
+                // What is set now, as a returned value, is not the cue's.
+                .filter(|key| !set.contains(key))
                 .collect(),
             false => Vec::new(),
         };

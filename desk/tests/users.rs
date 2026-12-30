@@ -2243,3 +2243,79 @@ fn one_undo_of_the_owner_takes_back_what_was_returned() {
         assert_eq!(now["selection"], there["selection"], "{name}");
     }
 }
+
+#[test]
+fn an_overridden_programmer_stays_on_after_a_restart() {
+    for preview in [false, true] {
+        let stage = Stage::new(&format!("engine of an override {preview}"));
+        let mut desk = Desk::open(stage.send("a.json"));
+        desk.say("save\n");
+        desk.until("saved");
+        desk.child.kill().unwrap();
+        drop(desk);
+
+        let name = format!("restart-override-{preview}");
+        let (mut r, users) = with_users(&name, &["Kim", "Bo"]);
+        tell(&users, "add Designer look").unwrap();
+        unhurried(&mut r);
+        let client = Client::find(&stage.home.join("engine.json")).unwrap();
+        r.connect(client.unwrap()).unwrap();
+        run(&mut r, "Kim", &["Fixture 1", "dimmer 30"]).unwrap();
+        run(&mut r, "Bo", &["Fixture 1", "dimmer 50"]).unwrap();
+        let before = all_values(&r);
+        if preview {
+            run(
+                &mut r,
+                "Bo",
+                &["Fixture 1 Intensity Delegate To Designer Please"],
+            )
+            .unwrap();
+            let id = state(&mut r, "Bo")["delegations"][0]["id"].clone();
+            let id = id.as_str().unwrap();
+            design(&mut r, &format!("delegate set {id} dimmer 80"));
+            assert_eq!(output(&r)[0], 80);
+        }
+        let show = r.show();
+        drop(r);
+
+        let mut r = joined(&stage, &show, &name);
+        // The users are those of the other runner.
+        r.set_users(Users::open(&home(&format!("{name}-again"))).0);
+        assert_eq!(all_values(&r), before, "{preview}");
+        assert_eq!(output(&r)[0], 50, "{preview}");
+        run(&mut r, "Bo", &["clear"]).unwrap();
+        assert_eq!(output(&r)[0], 30, "{preview}");
+    }
+}
+
+#[test]
+fn returns_to_two_users_in_one_movement_are_two_undo_steps() {
+    let (mut r, users) = with_users("two-returns", &["Kim", "Bo"]);
+    tell(&users, "add Designer look").unwrap();
+    unhurried(&mut r);
+    let mut ids = Vec::new();
+    for (owner, unit) in [("Kim", "Fixture 1"), ("Bo", "Fixture 2")] {
+        run(&mut r, owner, &[unit, "cyan 10"]).unwrap();
+        let delegate = format!("{unit} Color Delegate To Designer Please");
+        run(&mut r, owner, &[&delegate]).unwrap();
+        let all = state(&mut r, owner)["delegations"].clone();
+        let all = all.as_array().unwrap().iter();
+        let mut new = all.map(|d| d["id"].as_str().unwrap().to_string());
+        let id = new.find(|id| !ids.contains(id)).unwrap();
+        ids.push(id);
+    }
+    let before = all_values(&r);
+    for id in &ids {
+        design(&mut r, &format!("delegate set {id} cyan 90"));
+    }
+    for id in &ids {
+        let line = [format!("delegate done {id}")];
+        r.work_as("Designer", at("Designer"), Right::Look, Some(1), &line)
+            .unwrap();
+    }
+    assert_ne!(all_values(&r), before);
+    for owner in ["Bo", "Kim"] {
+        run(&mut r, owner, &["undo"]).unwrap();
+    }
+    assert_eq!(all_values(&r), before);
+}

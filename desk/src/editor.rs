@@ -3926,17 +3926,21 @@ impl Editor {
             return self.take_live(values);
         }
         let mut hands = self.asleep.clone();
-        // One of which it holds nothing was paused, or cleared, since. It waits
-        // with its values.
+        // One of which it holds nothing that should show was paused, or cleared,
+        // since. It waits with its values. What another wins says nothing of
+        // it: an overridden programmer stays as it was.
         let idle: Vec<u64> = {
             let active = hands.active();
+            let mix = hands.together();
             let other = |number, key, value| {
                 let mut others = active.iter().filter(|(n, _)| *n != number);
                 others.any(|(_, h)| h.values.get(key).is_some_and(|e| e.value == value))
             };
             let idle = active.iter().filter(|(number, h)| {
-                !h.values.is_empty()
-                    && h.values.iter().all(|(key, entry)| {
+                let won = h.values.iter();
+                let mut won = won.filter(|(k, _)| mix.get(k).is_some_and(|(_, n)| n == number));
+                won.clone().next().is_some()
+                    && won.all(|(key, entry)| {
                         let held = values.get(key);
                         held.is_none_or(|&v| v != entry.value && other(*number, key, v))
                     })
@@ -8382,7 +8386,10 @@ impl Editor {
             // Each call of a program is a step of its own, or its task.
             made.movement = self.gesture.filter(|g| g >> 62 != 1);
             let gesture = self.gesture;
-            let same = |p: &&mut Past| p.open && gesture.is_some() && p.gesture == gesture;
+            // A designer can return the values of two users in one movement.
+            let same = |p: &&mut Past| {
+                p.open && gesture.is_some() && p.gesture == gesture && same_person(&p.made, &made)
+            };
             match self.undo.last_mut().filter(same) {
                 Some(past) => {
                     let begun = past.show;
