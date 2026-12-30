@@ -793,6 +793,7 @@ impl Stage {
             speed_masters,
             master: self.playback.master(),
             masters: self.playback.master_levels().clone(),
+            variables: self.playback.variable_levels().clone(),
             blackout: self.playback.is_blackout(),
             freeze: self.playback.is_freeze(),
             passed: self.playback.passed(),

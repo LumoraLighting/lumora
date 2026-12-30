@@ -2339,6 +2339,10 @@ impl Playback {
         Ok(place.and_then(|at| self.clocks.turn_at(at, vt, &self.speed_masters)))
     }
 
+    pub fn variable_levels(&self) -> &Variables {
+        &self.variables
+    }
+
     /// The level of a variable, for the effects that name it. 65535 is 100 %,
     /// which is also what one without a level counts as. Returns whether there
     /// is such a variable.

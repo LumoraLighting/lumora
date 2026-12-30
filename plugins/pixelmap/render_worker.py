@@ -62,6 +62,8 @@ def serve_connection(raw,context,token,renderer):
             job=d.hex_value(config["job"],32)
             count=pixelmap.integer(config["count"],1,d.MAX_SHARD)
             layers=pixelmap.parse_layers(config["layers"])
+            if renderer=="gpu" and any(l.kind=="nodes" for l in layers):
+                raise ValueError("CPU required for node graphs")
             if renderer=="gpu":
                 worker=gpu.Worker()
                 worker.configure(layers,count)
@@ -69,6 +71,11 @@ def serve_connection(raw,context,token,renderer):
             previous=-1;cached=None
             while True:
                 meta,body=d.receive_record(conn,time.monotonic()+d.IDLE_TIMEOUT)
+                if any(l.kind=="nodes" for l in layers):
+                    inputs = pixelmap.nodes.controls(meta.pop("inputs",{}))
+                    for layer in layers:
+                        if layer.kind=="nodes":
+                            layer.raster.inputs = inputs
                 positions,linear,seconds,cached=frame_input(meta,body,job,count,previous,cached)
                 previous=meta["sequence"]
                 rows=pixelmap.compose_linear(layers,positions,linear,seconds,cached,worker)
