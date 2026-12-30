@@ -236,7 +236,7 @@ function spacePaint(g, scene, camera) {
     Object.assign(g, { fillStyle: colour, globalAlpha: 1, textAlign: align, textBaseline: "middle" });
     g.fillText(word, x, y);
   };
-  g.font = `11px ${font}`;
+  g.font = `${style.getPropertyValue("--size")} ${font}`;
 
   // The floor, with the lines through the middle of the stage a little stronger.
   const { floor: [[left, right], [front, back]], step } = scene;
@@ -337,7 +337,7 @@ const spaceViews = new Map();
 function spaceWarn(g, words, w, h) {
   const style = getComputedStyle(g.canvas);
   const [text, font] = ["--text", "--font"].map((name) => style.getPropertyValue(name).trim());
-  Object.assign(g, { strokeStyle: text, fillStyle: text, lineWidth: 2, globalAlpha: 1, font: `12px ${font}`, textAlign: "left", textBaseline: "top" });
+  Object.assign(g, { strokeStyle: text, fillStyle: text, lineWidth: 2, globalAlpha: 1, font: `${style.getPropertyValue("--size")} ${font}`, textAlign: "left", textBaseline: "top" });
   g.setLineDash([8, 6]);
   g.strokeRect(3, 3, w - 6, h - 6);
   g.setLineDash([]);

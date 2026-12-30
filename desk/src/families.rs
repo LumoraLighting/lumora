@@ -81,7 +81,8 @@ pub fn fits(name: &str) -> bool {
 /// The feature table excludes housekeeping channels that the engine
 /// deliberately includes in its catch-all Beam timing group.
 pub(crate) fn feature(name: &str) -> Option<&'static str> {
-    if name == "pan_tilt_speed" {
+    // How fast something moves is not a value of its group.
+    if ["pan_tilt_speed", "colour_time", "beam_time"].contains(&name) {
         return None;
     }
     let group = lumora_engine::cues::group_of(name);
@@ -129,14 +130,15 @@ pub(crate) fn screen_colour(values: &serde_json::Map<String, Value>) -> [u8; 3] 
     };
     let cmy = ["cyan", "magenta", "yellow"];
     let inks = cmy.iter().any(|n| values.contains_key(*n));
-    let white = level("white") + level("white_led");
+    // White LEDs alone are dark until they are turned up.
+    let mixes = inks || !values.contains_key("white");
     std::array::from_fn(|i| {
-        let led = ["red_led", "green_led", "blue_led"][i];
-        let base = if inks {
-            (1. - level(cmy[i])) * (1. - [0., 0.28, 0.58][i] * level("cto"))
+        let warm = [0., 0.28, 0.58][i] * level("cto");
+        let base = if mixes {
+            (1. - level(cmy[i])) * (1. - warm)
         } else {
-            level(led)
+            0.
         };
-        ((base + white).min(1.) * 255.).round() as u8
+        ((base + level("white")).min(1.) * 255.).round() as u8
     })
 }

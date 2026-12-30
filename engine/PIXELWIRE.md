@@ -1,7 +1,8 @@
-# LPX1 Rust decoder (offline experiment)
+# LPX1 Rust decoder and Values sessions
 
-This is the Rust counterpart of the Python codec on #520. No live server, worker,
-DMX, plugin authentication or wire negotiation is changed.
+Wire 44 advertises `pixelwire: "LPX1"` in the authenticated Values welcome.
+The v40 plugin hello keeps JSON Set/SetBatch available on older engines.
+See [framing](../plugins/pixelmap/PIXELWIRE.md).
 
 * Dictionary: sorted unique UTF-8 (fixture, attribute) pairs, 1..16,384 slots,
   each component 1..256 bytes, SHA-256 of length-prefixed components. Reuses
@@ -18,12 +19,12 @@ DMX, plugin authentication or wire negotiation is changed.
   terminal release. Tests also cover replay, truncation, invalid fields,
   duplicate/descending/overlapping rows, absent release, maximum size and
   explicit disconnect. The dry Stage tests apply frames through the mixer and check parity with Set.
-* Before live integration: authenticate the Values connection, register keys
-  against current patch and attributes, bind fresh arm/connection epoch, reject
-  stale dictionary/patch, enforce bounded absolute read deadline, apply through
-  one atomic mixer transaction then commit/ACK. Any error or worker loss must
-  release previously held mixer keys, not just this offline receiver.
-  Never expose mixer ownership to workers.
+* SetBatch PixelMap and PixelFrame lines declare raw byte counts. Read
+  each body within two seconds. There is no idle timeout between frames.
+  Registration validates keys against the current rig. Address edits retain
+  stable keys, the mixer drops missing keys as for Set, and subsequent sets
+  use the current renderer. A rig change can still send a terminal release.
+  ACK follows atomic mixer commit. Connection failure releases ownership.
 
 ## Run on a Mac mini or another dedicated machine
 

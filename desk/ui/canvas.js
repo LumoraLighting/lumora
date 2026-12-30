@@ -262,6 +262,17 @@ function zoom(by, x = $("view").clientWidth / 2, y = $("view").clientHeight / 2)
 }
 
 // The canvas can be held still during a show. That is for each screen.
+const rowKey = "lumora-rows";
+const rootRows = document.documentElement.dataset;
+rootRows.rows = localStorage.getItem(rowKey) === "roomy" ? "roomy" : "dense";
+// A sandboxed plugin cannot read this screen's local storage.
+function sendRows(frame) {
+  frame.contentWindow?.postMessage({ lumora: 1, rows: rootRows.rows }, "*");
+}
+document.addEventListener("load", event => {
+  if (event.target.matches?.("iframe.frame")) sendRows(event.target);
+}, true);
+
 const STILL = "lumora-still";
 let still = localStorage.getItem(STILL) === "yes";
 const held = () => still && !editing;
@@ -1005,7 +1016,18 @@ const menus = {
       if (state) draw();
     });
     units.append(choice);
-    return [units, label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo(), otherPrograms()];
+    const rows = make("label", "", "Rows: ");
+    const density = make("select");
+    density.append(new Option("Dense", "dense"), new Option("Roomy", "roomy"));
+    density.value = rootRows.rows;
+    density.addEventListener("change", () => {
+      rootRows.rows = density.value;
+      localStorage.setItem(rowKey, density.value);
+      document.querySelectorAll("iframe.frame").forEach(sendRows);
+      if (state) draw();
+    });
+    rows.append(density);
+    return [rows, units, label, make("p", "", "Then a hand that slips cannot move it. Jump buttons, pages and the zoom buttons still do."), keysThatDo(), otherPrograms()];
   },
 };
 for (const [name, content] of Object.entries(menus)) {

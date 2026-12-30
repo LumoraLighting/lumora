@@ -268,10 +268,20 @@ timeline NUMBER go TIME
 - On disconnect the preview is held until explicit Done/Cancel; a removed or recreated account or changed limits prevents further editing/Done. The desk can revoke it. Grants are session-only and not recovered on restart/show load: a desk that starts again on an engine that goes on gets its programmers back, each with its own values and the newest of what was set by hand, and no preview. What `delegate done` returns is one undo step of the one who asked. Recent pending/returned/cancelled status appears in `/state.delegations` and the designer sheet. A returned color can then be stored in a palette or preset by switching back to the original programmer.
 - Boundaries of this increment: raw attribute and gel controls are integrated; the dedicated effect editor, other timing delegation than cue part times, rich Spectra editor integration, and shared persisted viewing groups are not implemented. Physical/show-scale acceptance remains outstanding.
 
-
 The page on the network starts with `lumora-play --cues shows/my-show.json --ui 7070 --network 192.168.1.20`. `--ui` serves the page to this computer only, and `--network` also serves it on that address. The program prints one link per network address, with a placeholder, such as `http://192.168.1.20:7070/#key=THEIR-KEY`. Each user puts their own key in place of `THEIR-KEY`.
 
 `lock cue CUE [LIST]`, `lock list LIST` and `lock group|preset|effect|macro|snapshot NUMBER` keep that thing from being changed by others, and `unlock` with the same words opens it.
+
+### Designer tools on the page (Step 14)
+
+The Lighting Designer part shows the tools of an assignment only to the one who may edit it. There are four:
+
+- Gels, for colour: a gel book, search by number or name, sorting by number, hue or name, and Apply gel. The fader moves the applied filter from Brightest to Best match. It does nothing for lamps with cyan, magenta and yellow flags.
+- Values: a slider and a typed value for each attribute of the family, such as `50` or `45deg`.
+- Effects: wave, ramp, step and chase, with circle for pan and tilt, and a size in percent. Speed is in BPM, spread in percent, and Stop effects stops them.
+- Times: up, down and delay in seconds, for a cue of the list the owner was in. Times are only proposed. No cue changes until the owner takes them with Done.
+
+Gels, values and effects are previews until Done. Done and Cancel are large buttons. Done returns the draft to the operator's programmer, and Cancel discards it.
 
 ## Undo for each user
 `undo` takes back the last change of the one who asks, and `redo` the last one of theirs that was taken back. Nobody undoes a change of another user, and a program (`app`) undoes only what it did itself. `undo all` takes back the latest step of anyone, and only the person at the computer can give it. What you change is yours for 30 seconds after your last change of it, and others cannot change it, also not by undo. `lock cue CUE [LIST]`, `lock list LIST` and `lock group|preset|effect|macro|snapshot NUMBER` keep that thing from being changed by others, and `unlock` with the same words opens it. For the person at the computer, `undo` also takes back what programs did, unless the program has locked it. Nothing is taken back if a later change of another is in the way.
@@ -450,6 +460,79 @@ when another show is opened.
   on the engine between desk polls may not be observed.
 - No physical MSC device has been tested. macOS/Windows output uses midir;
   Linux has no physical MIDI backend in this project.
+
+## Words of other desks (step 14)
+
+Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. None of these names is a command, and none is in `help`: `help Chan` answers unknown command. The line reader turns them into Lumora commands before a line runs. The first two notes below say where they go on a line.
+
+| Name | Desk | In Lumora |
+|---|---|---|
+| Chan | Eos | `Fixture UNITS` |
+| Channel | grandMA | `Fixture UNITS` |
+| Record | Eos | `Store`, with what follows: `Store Cue CUE`, `Store Group NUMBER`, `Store Preset NUMBER`, `Store Palette FAMILY NUMBER` |
+| Enter | Eos | `Please`, at the end of the lines that the notes list |
+| Oops | grandMA | `undo` |
+| Previous | grandMA | `Last` |
+| Label | Eos | `name CUE [NAME]` and the other `name` forms |
+| Go | Eos | `g [LIST]` |
+| Go+ | grandMA | `g [LIST]` |
+| Go- | grandMA | `b [LIST]` |
+| Back | Eos | `b [LIST]` |
+| Goto | grandMA | `c CUE [LIST]` |
+| Go To Cue | Eos | `c CUE [LIST]` |
+| Pause | grandMA | `p` |
+| Off | grandMA | `r [LIST]` |
+| Cue Only | Eos | `store CUE only`, after a cue number |
+| IP | Eos | `Intensity Palette NUMBER` |
+| FP | Eos | `Position PALETTE` |
+| CP | Eos | `Color PALETTE` |
+| BP | Eos | `Beam PALETTE` |
+| At + 10 | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
+| At - 10 | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
+| +% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
+| -% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
+
+- `Record`, `Oops`, `Previous`, `Label`, `Go`, `Go+`, `Go-`, `Back`, `Goto`, `Go To Cue`, `Pause` and `Off` begin a line. `Chan` and `Channel` begin a line, and in a selection they can also follow `Plus` or `Minus`, as in `Fixture 1 Plus Chan 2`.
+- `IP`, `FP`, `CP` and `BP` come before a palette number where a palette is recalled (`CP 1`, `Fixture 1 CP 1`) or stored (`Record CP 4`). `At +`, `At -`, `+%` and `-%` are values, as in `At + 10` and `Fixture 1 At + 10`. `Cue Only` comes after the cue number on a line that stores a cue.
+- The names in the table can be written with small or capital letters (`chan 1`, `CHAN 1`). Names that you give keep the letters that were typed.
+- A line that begins `Record` and goes on with something other than `off` is read as `Store`. So `Record Group 7` saves group 7, `Record Preset 3` saves preset 3 and `Record Cue 6` stores cue 6. `record 9` stores cue 9 too. In small letters, `record` alone starts a macro and `record off` stops it (`help record`). `Record` alone and `Record off` with a capital are unknown.
+- `Enter` at the end of these lines counts as `Please`, in small or capital letters:
+  - a line that begins with a name in the table, such as `Record Group 7 Enter` or `Go Enter`;
+  - a line that begins `Fixture`, `At`, `Intensity`, `Color`, `Position`, `Beam`, `Palette`, `Full`, `Out`, `Next`, `Last`, `Cue` or `Store Cue`;
+  - a line that begins `Clear`, `Undo` or `Update`, or `store` with a cue number, and the lines `effect NUMBER` and `effect off` with nothing else before `Enter`;
+  - a line that begins `Group` or `Preset`, if that word has a capital letter. `Group 5 Enter` selects group 5, while `group 5 Enter` saves a group named Enter.
+- After `Delegate To` on a `Fixture` or `Group` line, `Enter` is part of the name of who gets it. End that line with `Please`.
+- On other lines, leave `Enter` out. It can end up in a name, as with `name group 3 Front Enter`, `Store Group 12 Enter` or `Store Palette Position 2 Enter`, or the line is refused, as with `g Enter` or `home Enter`.
+- Storing a Position, Color or Beam palette needs values in that family in the selection. Recalling a palette number that does not exist says so.
+
+## Selection and copy commands (step 14)
+
+Each line below is in `help`. `home`, `sneak` and `copy cue` are undo steps. The selection commands, `highlight` and `remdim` are not.
+
+- `home [ATTRIBUTE]` sets the selected units to their default values, and stops their effects. Offsets stay until `offset off`.
+- `sneak [SECONDS]` lets go of what is set by hand on the selected units, fading to what is under it, in 5 seconds unless said.
+- `select last` selects what was selected before. `select active` selects the units that are lit.
+- `highlight [on|off]` shows the selected units at full, open and white. `remdim [on|off]` takes the other units to 0. Both are laid over the output only: they are not stored and are not undo steps.
+- `f next` and `f last` go through the selection one unit at a time, when more than one unit is selected. `select all of them` selects them all again.
+- `copy cue CUE [thru CUE] FREE` copies cues as they look to free numbers. With `to FREE LIST` the copies go to another cue list.
+
+## Keyboard layouts (step 14)
+
+The Keyboard part and the Settings menu have a Key layout list with three layouts. Each user chooses their own, which is kept in their browser.
+
+- **Lumora** is the layout as before.
+- **Eos** has the letters that ETC lists for a computer keyboard on Windows, for what Lumora has: Q Cue, R Record, F Full, N Sneak. Keys for things Lumora does not have do nothing (E, J, K, L, P, V, W, Y, Z, `;`, `'`, `/`, `[` and `]`). A line that begins with a number is read as Chan. Where the browser keeps a key, such as Ctrl+L, Lumora uses another, Alt+L here, and the page shows which.
+- **MA3** has the names of grandMA3 on the keys, and a Shift layer with Go+, Go-, Pause, Goto, Copy and Cue Only.
+
+The Keyboard part shows whether Highlight, Rem Dim, Blackout and Freeze are on, whichever layout is chosen. `tools/step12-browser.cjs` checks the three layouts in a browser. `test.sh` does not run it.
+
+## Step 14: not tried yet
+
+- Nothing has run with real lamps or DMX. The tests and dry runs send nothing.
+- The designer's tools, and the layouts, have not been used with a real operator or designer on real equipment. Physical and show-scale acceptance of the designer is still open (#511).
+- The layouts have not been tried on a real Eos or grandMA3 keyboard.
+- Two keyboard tests are still missing (#592).
+- Left out of step 14 by choice 5 of #511: Blind and Preview, Park, Solo in cues, Query, Trace, Make Null, Recall From, At filters, Assign and Align. The list is also in ROADMAP.md.
 
 ## Step 12: palettes, presets and travelling groups (draft #507)
 

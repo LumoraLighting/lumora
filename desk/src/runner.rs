@@ -7280,7 +7280,7 @@ impl Runner {
                         "hand"
                     } else if then == before {
                         "unchanged"
-                    } else if family == "dimmer" && then < before {
+                    } else if then < before {
                         "down"
                     } else {
                         "up"
@@ -7294,11 +7294,15 @@ impl Runner {
                 }
                 for (cell, features) in by_cell {
                     let row_id = cells::id(&id, cell);
+                    // The narrowest group that holds it, so that "All" does
+                    // not hide the others. A cell is in the groups of its unit.
                     let group = show
                         .groups
                         .iter()
-                        .find(|(_, g)| g.holds.len() == 1 && g.holds.contains(&row_id))
-                        .map(|(_, g)| &g.about.name);
+                        .map(|(_, g)| g)
+                        .filter(|g| g.holds.contains(&row_id) || g.holds.contains(&id))
+                        .min_by_key(|g| (g.holds.len(), g.about.exact()))
+                        .map(|g| &g.about.name);
                     let called =
                         cell.map_or_else(|| number.to_string(), |c| format!("{number}.{c}"));
                     let mut groups = serde_json::Map::new();
