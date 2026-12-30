@@ -17,9 +17,9 @@ import socket
 import time
 
 if __package__:
-    from . import psn, gpu, media_ingest, distributed, video, shared_video
+    from . import psn, gpu, media_ingest, distributed, video, shared_video, ndi
 else:
-    import psn, gpu, media_ingest, distributed, video, shared_video
+    import psn, gpu, media_ingest, distributed, video, shared_video, ndi
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -931,6 +931,7 @@ class Session:
         self.source = FrameLease(token)
         self.shared = None
         self.shared_id = None
+        self.ndi = self.ndi_id = None
         self.cameras = None
         self.scan_id = None
         self.movies = {}
@@ -1033,9 +1034,14 @@ class Session:
         if self.media_receiver is not None:
             self.media_receiver.close()
         self.media_port = None
+        if self.ndi:
+            self.ndi.close()
+            self.ndi = None
         self.source.reset()
 
     def open_movie(self, request, limit):
+        if request.get("input") == "ndi":
+            return ndi.Receiver(self.ndi,request,limit)
         if request.get("input") == "shared":
             directory = self.shared if request.get("listing") == self.shared_id else None
             return shared_video.Receiver(directory,request,limit)
@@ -1103,6 +1109,18 @@ class Session:
         required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if not required:
             return False
+        discovery = settings.get("_session_ndi")
+        if (isinstance(discovery,dict) and discovery.get("token") == self.source.token
+                and isinstance(discovery.get("id"),str) and discovery["id"] != self.ndi_id):
+            self.ndi_id = discovery["id"]
+            if not self.ndi:
+                self.ndi = ndi.Directory()
+            elif self.ndi.api:
+                if not self.ndi.finder:
+                    self.ndi.finder = self.ndi.api.NDIlib_find_create_v2(None)
+                self.ndi.until = time.monotonic()+3
+        if self.ndi:
+            self.ndi.refresh()
         listing = settings.get("_session_shared")
         if (isinstance(listing,dict) and listing.get("token") == self.source.token
                 and isinstance(listing.get("id"),str) and listing["id"] != self.shared_id):
@@ -1338,6 +1356,8 @@ class Session:
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
                             "listing": self.shared_id,
+                            "ndi_names": [n.decode("utf8","replace") for n in self.ndi.items] if self.ndi else [],
+                            "ndi_status": self.ndi.message if self.ndi else "",
                             "senders": [name[:80] for name,_ in self.shared.items] if self.shared else [],
                             "shared": self.shared.message if self.shared else "",
                             "cameras": [name[:80] for name,_ in self.cameras.items] if self.cameras else [],
