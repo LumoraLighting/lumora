@@ -39,6 +39,16 @@
   <label>Load Spectra calibration <input id="calibration" type="file" accept=".json,application/json"></label><label>Draft depth <input id="depth" type="number" min="0" max="1" step=".01" value=".5"></label>
 </div>
 <div class="row"><button id="startGeometry" disabled>Start placement tracking</button><button id="stopGeometry" disabled>Stop tracking</button><span id="geometryStatus" role="status">No followed fixtures</span></div>
+<details><summary>Moving zones and scenery</summary>
+  <div class="row"><label>Layer <input id="zoneLayer" type="number" min="1" value="1"></label>
+  <label>Target <input id="zoneTarget" placeholder="Placed ID or tracker alias"></label>
+  <select id="zoneShape"><option>ball</option><option>box</option></select>
+  <label>Radius or half-sizes (m) <input id="zoneSize" value="1"></label>
+  <label>Soft edge (m) <input id="zoneEdge" type="number" min="0" value=".1"></label>
+  <label>Lost tracker <select id="zoneLoss"><option>release</option><option>hold</option><option>fade</option></select></label>
+  <button id="zoneAdd">Set zone in draft</button></div>
+  For scenery enter target, heading and local offsets in the strip JSON. See README for room coordinates.
+</details>
 <details><summary>External position tracking</summary>
   <div class="row"><label>Marker ID <input id="markerId" maxlength="48" placeholder="Tracker ID"></label><button id="bindMarker">Bind selected fixture</button><button id="unbindMarker">Remove binding</button></div>
   <div class="row"><label>Protocol <select id="trackerProtocol"><option value="json">Local JSON</option><option value="psn">PSN 2.x</option></select></label><label>UDP port <input id="trackerPort" type="number" min="1024" max="65535" value="9462"></label><button id="startTracker" disabled>Start receiver</button><button id="stopTracker" disabled>Stop receiver</button><span id="trackerStatus" role="status">No external bindings</span></div>
@@ -196,7 +206,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const mapping=JSON.parse(editor.value),axes=values("trackerAxes"),offset=values("trackerOffset");
       if(axes.length!==3||!axes.every(v=>Number.isInteger(v)&&Math.abs(v)>=1&&Math.abs(v)<=3)||new Set(axes.map(Math.abs)).size!==3||
         offset.length!==3||!offset.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))throw Error("Use signed axes 1, 2, 3 once each, and three metre offsets");
-      mapping.tracking_transform={axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
+      mapping.tracking_transform={...mapping.tracking_transform,axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
       tell("External coordinate transform set in draft. Apply to validate.");
     }catch(error){tell(error.message);}
   };
@@ -421,6 +431,18 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       if(!(length>0&&per_metre>0&&Math.round(length*per_metre)>0))throw Error("Check strip length and density");
       appendDraft({targets:[{id:$("fixture").value,first,length,per_metre}]});
       tell(Math.round(length*per_metre)+" cells added. Apply to validate.");
+    }catch(error){tell(error.message);}
+  };
+  $("zoneAdd").onclick=()=>{
+    try{
+      const m=JSON.parse(editor.value),layer=+$("zoneLayer").value;
+      const zone={layer,target:$("zoneTarget").value,shape:$("zoneShape").value,
+        size:$("zoneSize").value.split(",").map(Number),edge:+$("zoneEdge").value};
+      const motion=m.tracking_transform??={};
+      motion.zones=[...(motion.zones??[]).filter(z=>z.layer!==layer),zone];
+      motion.on_loss=$("zoneLoss").value;budget(m);
+      editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
+      tell("Zone added. Bind the target in tracking or start placement tracking after Apply.");
     }catch(error){tell(error.message);}
   };
   $("placed").onclick=()=>{
