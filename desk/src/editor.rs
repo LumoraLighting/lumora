@@ -6203,6 +6203,10 @@ impl Editor {
             {
                 self.change_parts(which, part, words)
             }
+            ("copy", ["cue", words @ ..]) if !words.is_empty() => {
+                let kinds = self.kinds.clone();
+                self.edit(|s, _, _| s.copy_cues(words, &kinds))
+            }
             ("copy", ["effect", words @ ..]) if !words.is_empty() => {
                 let kinds = self.kinds.clone();
                 self.edit(|s, _, _| s.copy_effect(words, &kinds))
@@ -11374,6 +11378,32 @@ fn check_snapshot_name(name: &str) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// What a cue has, set there or before: the value and where it comes from.
+type Look = BTreeMap<Key, (u16, Option<String>)>;
+
+fn look(cues: &CueList, id: &str) -> Result<Look, String> {
+    let state = cues.state_at(id).map_err(text)?;
+    let held = |(key, (value, from)): (Key, (u16, String))| {
+        let link = cues.link_in(&from, &key);
+        (key, (value, link))
+    };
+    Ok(state.into_iter().map(held).collect())
+}
+
+/// [`look`] of every cue.
+fn looks(cues: &CueList) -> Result<BTreeMap<String, Look>, String> {
+    let mut state = cues::State::new();
+    let mut all = BTreeMap::new();
+    for id in cues.order() {
+        state = cues.step(&state, &id).map_err(text)?;
+        let held = state
+            .iter()
+            .map(|(key, (value, from))| (key.clone(), (*value, cues.link_in(from, key))));
+        all.insert(id, held.collect());
+    }
+    Ok(all)
 }
 
 pub fn list_name(list: &List) -> String {
@@ -16907,6 +16937,214 @@ impl State {
         let id = self.cue(old)?;
         self.cues().renumber(&id, new).map_err(text)?;
         Ok(format!("cue {old} is now cue {new}"))
+    }
+
+    /// `copy cue CUE [thru CUE] FREE` or `... to FREE [LIST]`. Each copy looks as
+    /// its original does, also in what that has from cues before it, and the
+    /// cues that were there look as before.
+    fn copy_cues(&mut self, words: &[&str], kinds: &Kinds) -> Result<String, String> {
+        const USAGE: &str = "copy cue CUE [thru CUE] FREE, or to FREE LIST for another list";
+        let (first, rest) = words.split_first().ok_or(USAGE)?;
+        let (last, rest) = match rest {
+            ["thru", last, rest @ ..] => (*last, rest),
+            _ => (*first, rest),
+        };
+        let (free, list) = match rest {
+            ["to", free, list @ ..] => (*free, list.join(" ")),
+            [free] => (*free, String::new()),
+            _ => return Err(USAGE.into()),
+        };
+        let from = self.list;
+        let at = match list.as_str() {
+            "" => from,
+            word => self.find_list(word)?,
+        };
+        let source = self.the_list(from).clone();
+        let order = source.cues.order();
+        let place = |number: &str| {
+            let id = self.cue(number)?;
+            order.iter().position(|c| *c == id).ok_or("cue gone".into())
+        };
+        let (start, end): (usize, usize) = match (place(first), place(last)) {
+            (Ok(start), Ok(end)) if start <= end => (start, end),
+            (Ok(_), Ok(_)) => return Err(format!("cue {last} is before cue {first}")),
+            (Err::<_, String>(e), _) | (_, Err(e)) => return Err(e),
+        };
+        let lowest = source.cues.number(&order[start]).map_err(text)?;
+        let mut copies = Vec::new();
+        for id in &order[start..=end] {
+            let number = source.cues.number(id).map_err(text)?;
+            let number = match id == &order[start] {
+                true => free.to_string(),
+                false => cues::number_from(number, lowest, free)
+                    .ok_or_else(|| format!("{free} is not a cue number"))?,
+            };
+            let there = &self.the_list(at).cues;
+            if there.find_number(&number).map_err(text)?.is_some() {
+                return Err(format!("cue {number} is there already"));
+            }
+            copies.push((id.clone(), number));
+        }
+
+        let rules = self.show.group_recipes.clone();
+        let dynamic = [from, at]
+            .iter()
+            .any(|l| rules.cues.contains_key(l) || rules.shields.contains_key(l));
+        let before = looks(&self.the_list(at).cues)?;
+        let mut made = BTreeMap::new();
+        for (id, number) in &copies {
+            let want = look(&source.cues, id)?;
+            let mut own = source.cues.only(id).map_err(text)?;
+            if dynamic {
+                Self::strip_recipe_cache(&mut own, &rules, from)?;
+            }
+            let list = self.the_list(at);
+            let mut new = format!("cue-{number}");
+            while list.cues.number(&new).is_ok() || list.gone.contains(&new) {
+                new.push('x');
+            }
+            list.cues.add_copy(&own, id, &new, number).map_err(text)?;
+            if let Some(marks) = source.cue_marks.get(id) {
+                list.cue_marks.insert(new.clone(), marks.clone());
+            }
+            let next = list.cues.after(&new);
+            if dynamic {
+                let end = order.iter().position(|c| c == id).ok_or("cue gone")?;
+                let active = rules.active_rules(from, &order[..=end], |c| {
+                    source.cues.is_block(c).unwrap_or(false)
+                });
+                let data = rules.cue_data(from, id);
+                self.copy_references(at, &new, active, data)?;
+            }
+            self.settle(at, &new, &want, kinds)?;
+            if let Some(next) = next {
+                if let Some(want) = before.get(&next) {
+                    self.settle(at, &next, want, kinds)?;
+                }
+            }
+            made.insert(new, (id, want));
+        }
+
+        // Group references can reach further than a cue. Rather say so than
+        // change the light.
+        let after = looks(&self.the_list(at).cues)?;
+        let copied = made.iter().map(|(new, (_, want))| (new, want));
+        for (cue, want) in before.iter().chain(copied) {
+            if after.get(cue) != Some(want) {
+                let list = &self.show.lists[&at];
+                let number = list.cues.number(cue).map_err(text)?;
+                return Err(format!(
+                    "the copy would change what cue {number} looks like, because of its group references"
+                ));
+            }
+        }
+
+        let what = match copies.as_slice() {
+            [(_, number)] => format!("cue {first} copied to cue {number}"),
+            _ => format!(
+                "cues {first} thru {last} copied to cues {free} thru {}",
+                copies[copies.len() - 1].1
+            ),
+        };
+        Ok(match at == from {
+            true => what,
+            false => format!("{what} of {}", list_name(&self.show.lists[&at])),
+        })
+    }
+
+    /// Give the copy `new` the group references that are `active` in its
+    /// original, and let the cue after it keep those that it had.
+    fn copy_references(
+        &mut self,
+        at: u64,
+        new: &str,
+        active: Vec<String>,
+        original: crate::recipes::CueRecipes,
+    ) -> Result<(), String> {
+        let cues = &self.show.lists[&at].cues;
+        let order = cues.order();
+        let pos = order.iter().position(|c| c == new).ok_or("cue gone")?;
+        let block = cues.is_block(new).map_err(text)?;
+        let rules = &mut self.show.group_recipes;
+        let before = rules.active_rules(at, &order[..pos], |c| cues.is_block(c).unwrap_or(false));
+        let of = |all: &[String], rules: &crate::recipes::Recipes, rule: &str| {
+            all.iter().find(|r| rules.same_target(r, rule)).cloned()
+        };
+        let ids: Vec<String> = active
+            .iter()
+            .filter(|r| block || original.ids.contains(*r) || !before.contains(r))
+            .cloned()
+            .collect();
+        let shields = before
+            .iter()
+            .filter(|r| !block && of(&active, rules, r).is_none())
+            .map(|r| {
+                let shield = crate::recipes::Shield {
+                    restore: None,
+                    releases: BTreeSet::new(),
+                };
+                (r.clone(), shield)
+            })
+            .collect();
+        let mut parts = original.parts;
+        parts.retain(|r, _| ids.contains(r));
+        let data = crate::recipes::CueRecipes {
+            ids: ids.iter().cloned().collect(),
+            order: ids,
+            shields,
+            parts,
+        };
+        rules.set_cue_data(at, new, data);
+        let Some(next) = order.get(pos + 1) else {
+            return Ok(());
+        };
+        if cues.is_block(next).map_err(text)? {
+            return Ok(());
+        }
+        let data = rules.cue_data(at, next);
+        for rule in active.iter().chain(&before) {
+            let (was, is) = (of(&before, rules, rule), of(&active, rules, rule));
+            let mut said = data.ids.iter().chain(data.shields.keys());
+            if was != is && !said.any(|r| rules.same_target(r, rule)) {
+                rules.shield(at, next, rule, was);
+            }
+        }
+        Ok(())
+    }
+
+    /// Change what a cue itself says until it has `want`.
+    fn settle(&mut self, at: u64, cue: &str, want: &Look, kinds: &Kinds) -> Result<(), String> {
+        // A group reference that is given to the cue can need one more round.
+        for _ in 0..3 {
+            self.rebuild_recipes(kinds)?;
+            let rules = &self.show.group_recipes.rules;
+            let cues = &mut self.show.lists.get_mut(&at).ok_or("list gone")?.cues;
+            let now = look(cues, cue)?;
+            if now == *want {
+                break;
+            }
+            let mut assign = BTreeSet::new();
+            let keys: BTreeSet<&Key> = now.keys().chain(want.keys()).collect();
+            for key in keys.into_iter().filter(|k| now.get(*k) != want.get(*k)) {
+                let (unit, name) = key;
+                match want.get(key) {
+                    None => cues.release(cue, unit, name).map_err(text)?,
+                    Some((_, Some(link))) if rules.contains_key(link) => {
+                        cues.unset(cue, key).map_err(text)?;
+                        assign.insert(link.clone());
+                    }
+                    Some((value, link)) => {
+                        cues.set_value(cue, unit, name, i64::from(*value), false)
+                            .map_err(text)?;
+                        if let Some(link) = link {
+                            cues.link(cue, unit, name, link).map_err(text)?;
+                        }
+                    }
+                }
+            }
+            self.show.group_recipes.assign(at, cue, &assign);
+        }
+        Ok(())
     }
 
     fn cue(&self, number: &str) -> Result<String, String> {
