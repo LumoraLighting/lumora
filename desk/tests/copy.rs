@@ -40,7 +40,11 @@ fn looks(r: &Runner, list: u64) -> BTreeMap<String, Look> {
         let state = cues.state_at(&id).unwrap().into_iter();
         let look: Look = state
             .map(|(key, (value, from))| {
-                let link = cues.link_in(&from, &key);
+                // A copy of a group reference is the same reference.
+                let link = cues.link_in(&from, &key).map(|link| {
+                    let rule = show.group_recipes.rules.get(&link);
+                    rule.map_or(link, |rule| format!("{rule:?}"))
+                });
                 (key, (value, link))
             })
             .collect();
@@ -220,11 +224,12 @@ fn group_references_stay_references_and_stay_where_they_were() {
     ];
     for tracking in ["tracking on", "tracking off"] {
         for (line, original, copy) in [
+            // Before and after its original, and after all.
             ("copy cue 2 0.5", "2", "0.5"),
-            ("copy cue 2 5", "2", "5"),
-            ("copy cue 1 2.5", "1", "2.5"),
+            ("copy cue 1 1.5", "1", "1.5"),
+            ("copy cue 3 2.5", "3", "2.5"),
+            ("copy cue 4 2.5", "4", "2.5"),
             ("copy cue 3 7", "3", "7"),
-            ("copy cue 4 1.5", "4", "1.5"),
         ] {
             let mut r = runner("[]");
             run(&mut r, &[tracking]);
@@ -232,6 +237,11 @@ fn group_references_stay_references_and_stay_where_they_were() {
             copies(&mut r, line, (1, 1), &[(original, copy)]);
         }
     }
+    // Cue 6 would need a fixed value to take back the copy, which a lamp
+    // that joins Group 202 would then keep.
+    let mut r = runner("[]");
+    run(&mut r, &cues);
+    assert!(refused(&mut r, "copy cue 2 5").contains("after its groups change"));
     // The copy and the later cues follow their groups as before.
     let mut r = runner("[]");
     run(&mut r, &cues);
@@ -258,6 +268,90 @@ fn group_references_stay_references_and_stay_where_they_were() {
         ],
     );
     copies(&mut r, "copy cue 2 to 2 2", (1, 2), &[("2", "2")]);
+}
+
+#[test]
+fn later_group_changes_move_the_cues_after_a_copy_as_before() {
+    let cues = [
+        "f 1 thru 3",
+        "Store Group 201",
+        "clear",
+        "f 4",
+        "Store Group 202",
+        "clear",
+        "Group 201 Reference At 80",
+        "Store Cue 1",
+        "clear",
+        "Group 202 Reference At 40",
+        "Store Cue 2",
+        "clear",
+        "f 8",
+        "dimmer 10",
+        "Store Cue 3",
+        "clear",
+    ];
+    let change = ["f 4", "f 1", "Store Group 202", "clear"];
+    let mut plain = runner("[]");
+    run(&mut plain, &cues);
+    run(&mut plain, &change);
+    let mut r = runner("[]");
+    run(&mut r, &cues);
+    run(&mut r, &["copy cue 1 2.5"]);
+    run(&mut r, &change);
+    assert_eq!(looks(&r, 1)["3"], looks(&plain, 1)["3"]);
+
+    // The lamp that leaves its group would show the fixed value of the copy.
+    let mut r = runner("[]");
+    run(
+        &mut r,
+        &[
+            "f 1",
+            "Store Group 201",
+            "clear",
+            "f 1",
+            "dimmer 30",
+            "Store Cue 1",
+            "clear",
+            "f 8",
+            "dimmer 10",
+            "Store Cue 2",
+            "clear",
+            "Group 201 Reference At 80",
+            "Store Cue 3",
+            "clear",
+            "f 1",
+            "dimmer 60",
+            "Store Cue 0.5 only",
+            "clear",
+        ],
+    );
+    let why = refused(&mut r, "copy cue 0.5 2.5");
+    assert!(why.contains("after its groups change"), "{why}");
+}
+
+#[test]
+fn a_long_list_is_copied_at_once() {
+    let mut r = runner("[]");
+    for n in 1..=501 {
+        run(
+            &mut r,
+            &[
+                &format!("f {}", n % 8 + 1),
+                &format!("dimmer {}", n % 90 + 1),
+                &format!("store {n}"),
+                "clear",
+            ],
+        );
+    }
+    assert!(refused(&mut r, "copy cue 1 thru 501 2000").contains("at most 500"));
+    let before = looks(&r, 1);
+    let start = std::time::Instant::now();
+    run(&mut r, &["copy cue 1 thru 500 0.001"]);
+    println!("500 cues copied in {:?}", start.elapsed());
+    let after = looks(&r, 1);
+    assert_eq!(after.len(), 1001);
+    assert_eq!(after["499.001"], before["500"]);
+    assert_eq!(after["501"], before["501"]);
 }
 
 #[test]
