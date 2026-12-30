@@ -1568,6 +1568,7 @@ def main():
     engine = Engine()
     receiver = TrackingReceiver()
     session = Session(receiver=receiver, media_receiver=media_ingest.Receiver())
+    sender = psn.Sender()
     start = time.monotonic()
     rig, settings = [], {}
     next_poll, next_show = 0., 0.
@@ -1582,6 +1583,12 @@ def main():
             if msg["Set"]["values"] or msg["Set"]["gone"]:
                 engine.set_atomic(msg)
                 session.accepted(wanted)
+            output = settings.get("_session_psn_out")
+            enabled = (isinstance(output,dict) and output.get("enabled") is True
+                       and output.get("token")==session.geometry.token and session.geometry.frame)
+            active = bool(enabled) and engine.say({"Ask":"Look"})["Look"]["sending"]
+            status["psn_out"] = sender.step(output,session.geometry.token,session.geometry.frame,
+                                            dict(session.plan.external) if session.plan else {},active)
             if now >= next_show:
                 engine.say({"Show": status})
                 next_show = now + .25
@@ -1590,6 +1597,7 @@ def main():
         pass
     finally:
         # Disconnect itself removes this plugin's values. Never send to DMX.
+        sender.close()
         receiver.close()
         engine.close()
         session.close()

@@ -236,3 +236,69 @@ class PSNReceiver:
 
     def close(self):
         self.socket.close()
+
+
+def data_packet(places, frame, timestamp):
+    """One bounded PosiStageNet 2.02 position snapshot, in metres."""
+    def chunk(tag, payload, nested=False):
+        return struct.pack("<HH",tag,len(payload)|(0x8000 if nested else 0))+payload
+
+    if not 1 <= len(places) <= 24:
+        raise ValueError("Choose 1–24 desk positions")
+    rows = bytearray()
+    for name, point in places.items():
+        if len(point)!=3 or any(not math.isfinite(x) or abs(x)>WORLD_LIMIT for x in point):
+            raise ValueError("Invalid desk position")
+        rows.extend(chunk(marker_number(name),chunk(0,struct.pack("<fff",*point)),True))
+    head = chunk(0,struct.pack("<QBBBB",timestamp,2,2,frame%256,1))
+    return chunk(0x6755,head+chunk(1,rows,True),True)
+
+
+class Sender:
+    """The input consists only of the independently leased desk geometry."""
+    def __init__(self):
+        self.socket = None
+        self.endpoint = None
+        self.sequence = 0
+
+    def close(self):
+        if self.socket:
+            self.socket.close()
+        self.socket = self.endpoint = None
+
+    def step(self, raw, token, desk, external, sending):
+        if (sending is not True or not desk or not isinstance(raw,dict)
+                or raw.get("token") != token or raw.get("enabled") is not True):
+            self.close()
+            return False
+        try:
+            interface = ipaddress.IPv4Address(raw.get("interface",""))
+            dest = ipaddress.IPv4Address(raw.get("destination",""))
+            port = raw.get("port")
+            if (interface.is_unspecified or interface.is_multicast or interface.is_reserved
+                    or dest.is_unspecified or dest.is_reserved
+                    or type(port) is not int or not 1024<=port<=65535):
+                raise ValueError("Invalid output endpoint")
+            ids = raw.get("markers")
+            if not isinstance(ids,dict) or not ids or not set(ids)<=desk.keys() or set(ids)&set(external):
+                raise ValueError("Only desk geometry may be sent")
+            points = {marker:desk[unit] for unit,marker in ids.items()}
+            if len(points)!=len(ids):
+                raise ValueError("Duplicate output marker")
+            packet = data_packet(points,self.sequence,time.monotonic_ns()//1000)
+            endpoint = (str(interface),str(dest),port)
+            if self.endpoint != endpoint:
+                self.close()
+                self.socket = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+                self.socket.setblocking(False)
+                self.socket.bind((str(interface),0))
+                if dest.is_multicast:
+                    self.socket.setsockopt(socket.IPPROTO_IP,socket.IP_MULTICAST_IF,interface.packed)
+                    self.socket.setsockopt(socket.IPPROTO_IP,socket.IP_MULTICAST_TTL,1)
+                self.endpoint = endpoint
+            self.socket.sendto(packet,endpoint[1:])
+            self.sequence += 1
+            return True
+        except (ValueError,TypeError,OSError):
+            self.close()
+            return False
