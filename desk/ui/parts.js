@@ -5212,6 +5212,7 @@ const parts = {
       const t = target(o.to);
       if (t?.area) b.style.setProperty("--mark", mark(t.area.colour));
       b.append(make("span", "", o.text || t?.name || "Choose where to"));
+      b.classList.toggle("unset", !o.text && !t);
       if (t?.area) b.append(make("small", "", t.page.name));
       body.append(b);
       return {};

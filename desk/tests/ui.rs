@@ -1009,10 +1009,19 @@ fn canvas_colours_are_put_together_readably() {
         }
     }
     readable("on-go", "text");
+    for (selector, declared) in rules(CANVAS) {
+        let off = selector.contains(".off") || selector.contains(".lack");
+        let drawn = selector.contains(" i") || selector.contains("input[type=range]");
+        assert!(
+            !off || drawn || declared.iter().all(|(name, _)| *name != "opacity"),
+            "{selector}: words that are off must stay readable"
+        );
+    }
     // What is inside a selected or hovered row does not keep its own quiet ink,
     // and by hand stays marked on a selected unit.
     for rule in [
-        ".find li:hover:not([aria-selected=true]) :is(span, em) { color: inherit; }",
+        ".find li[aria-selected=true] :is(span, em) { color: inherit; }",
+        ".bar .held[aria-pressed=true] { background: var(--held); color: var(--on-held); }",
         ":is(.cues .on, .object.on, .choose[aria-pressed=true], .sheet .on, .sheet .reached) :is(span, small, .note, .level) { color: inherit; }",
         ".unit.held[aria-pressed=true] .level { padding: 0 2px; background: var(--held); color: var(--on-held); }",
         ".act:is(.live, .down) small { color: inherit; }",
@@ -1073,16 +1082,6 @@ fn canvas_and_plugin_parts_have_the_look() {
     // Dense is the rows of theme.css and Roomy larger ones. The choice is kept
     // in the browser and told to the plugin parts, and the track sheet counts
     // with the height of a row.
-    let theme = include_str!("../ui/theme.css");
-    for value in [
-        "--round: 2px;",
-        "--size: 13px;",
-        "--press: 22px;",
-        "--heading-height: 24px;",
-        ":root[data-rows=\"roomy\"] {\n  --press: 36px;",
-    ] {
-        assert!(theme.contains(value), "{value}");
-    }
     let canvas = include_str!("../ui/canvas.js");
     for part in [
         "localStorage.getItem(rowKey)",
@@ -1093,4 +1092,139 @@ fn canvas_and_plugin_parts_have_the_look() {
     }
     assert!(include_str!("../ui/part.js").contains("dataset.rows = event.data.rows"));
     assert!(include_str!("../ui/track.js").contains("getPropertyValue(\"--press\")"));
+}
+
+const THEME: &str = include_str!("../ui/theme.css");
+
+/// What the last rule with just this selector gives for `name`.
+fn declared(css: &'static str, selector: &str, name: &str) -> &'static str {
+    rules(css)
+        .into_iter()
+        .filter(|(s, _)| s == selector)
+        .flat_map(|(_, declared)| declared)
+        .filter(|(n, _)| *n == name)
+        .map(|(_, value)| value)
+        .next_back()
+        .unwrap_or_else(|| panic!("{selector} has no {name}"))
+}
+
+#[test]
+fn canvas_look_is_as_specified() {
+    for (name, value) in [
+        ("ground", "#0b0c0e"),
+        ("panel", "#16181b"),
+        ("heading", "#212429"),
+        ("button", "#2f3338"),
+        ("line", "#34373d"),
+        ("text", "#f1f2f3"),
+        ("muted", "#b9bdc4"),
+        ("next", "#f2c230"),
+        ("chosen", "var(--next)"),
+        ("on-next", "#2c1d00"),
+        ("go", "#3fae6b"),
+        ("held", "#ff8a7f"),
+        ("up", "#74b9ff"),
+        ("down", "#62d58d"),
+        ("unchanged", "#d9a3d4"),
+        ("round", "2px"),
+        ("round-panel", "var(--round)"),
+        ("size", "13px"),
+        ("press", "22px"),
+        ("heading-height", "24px"),
+        (
+            "font",
+            "\"Avenir Next Condensed\", Bahnschrift, \"Arial Narrow\", \
+             \"Liberation Sans Narrow\", system-ui, sans-serif",
+        ),
+    ] {
+        assert_eq!(
+            declared(THEME, ":root", &format!("--{name}")),
+            value,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        declared(THEME, ":root[data-rows=\"roomy\"]", "--press"),
+        "36px"
+    );
+    // And that the values are what the page is made with.
+    for (css, selector, name, value) in [
+        (
+            BASE,
+            ":root",
+            "font",
+            "var(--weight) var(--size)/1.2 var(--font)",
+        ),
+        (BASE, ":root", "font-variant-numeric", "tabular-nums"),
+        (BASE, "body", "color", "var(--text)"),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "background",
+            "var(--button)",
+        ),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "border",
+            "1px solid var(--line)",
+        ),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "border-radius",
+            "var(--round)",
+        ),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "min-height",
+            "var(--press)",
+        ),
+        (
+            BASE,
+            "button[aria-pressed=true]",
+            "background",
+            "var(--chosen)",
+        ),
+        (BASE, "button[aria-pressed=true]", "color", "var(--on-next)"),
+        (CANVAS, "body", "background", "var(--ground)"),
+        (CANVAS, ".part", "background", "var(--panel)"),
+        (CANVAS, ".part", "border-radius", "var(--round-panel)"),
+        (CANVAS, ".part > h2", "background", "var(--heading)"),
+        (CANVAS, ".part > h2", "height", "var(--heading-height)"),
+        (CANVAS, ".part > h2", "line-height", "var(--heading-height)"),
+        (CANVAS, ".part > h2", "white-space", "nowrap"),
+        (CANVAS, ".sheet .line", "height", "var(--press)"),
+        (CANVAS, ".sheet .line", "background", "var(--heading)"),
+        (CANVAS, ".go", "background", "var(--go)"),
+        (CANVAS, ".fader.held span", "color", "var(--held)"),
+        (
+            CANVAS,
+            ".find li[aria-selected=true]",
+            "background",
+            "var(--chosen)",
+        ),
+        (CANVAS, ".find li:hover", "background", "var(--button)"),
+        (
+            CANVAS,
+            ".bar [aria-pressed=true]",
+            "background",
+            "var(--chosen)",
+        ),
+        (
+            CANVAS,
+            ".plan-unit[aria-pressed=true] b",
+            "background",
+            "var(--chosen)",
+        ),
+        (
+            CANVAS,
+            ".unit[aria-pressed=true] .label",
+            "background",
+            "var(--chosen)",
+        ),
+    ] {
+        assert_eq!(declared(css, selector, name), value, "{selector}: {name}");
+    }
 }
