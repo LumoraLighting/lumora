@@ -251,7 +251,7 @@ fn what_cannot_be_done_with_the_setlist_is_refused() {
         "song 1 do song 2 off",
         "song 1 do song add a",
         "song 1 do fly",
-        "song 1 do off",
+        "song 1 do offf",
         "song 1 do help",
         "song 1 do key F5 g",
         "song 1 do wait 2",

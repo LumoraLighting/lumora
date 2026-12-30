@@ -594,5 +594,129 @@ class PixelMapTests(unittest.TestCase):
                          {"Set": {"values": [["a", "red", 2]], "gone": [["b", "blue"]]}})
 
 
+class NamedSources(unittest.TestCase):
+    def test_loss_policies_and_no_automatic_restart(self):
+        for loss in ("all", "layer"):
+            session = Session()
+            mapping = {"strips":[{"targets":[{"id":"rgb"}]}],
+                       "stream_input":"multiple", "loss":loss,
+                       "layers":[{"kind":"stream","source":"a"},
+                                 {"kind":"stream","source":"b","blend":"add"}]}
+            settings = {"mapping":mapping}
+            _,_,status = session.step(settings,RIG,0)
+            settings["_session_movies"] = {"token":status["source"]["token"],
+                                           "files":{"a":{"id":"a"},"b":{"id":"b"}}}
+            with patch.object(p.video,"FileVideo") as factory:
+                from unittest.mock import Mock
+                a,b = Mock(),Mock()
+                factory.side_effect = [a,b]
+                a.poll.return_value = (1,1,bytes([255,0,0,255]))
+                b.poll.return_value = (1,1,bytes([0,255,0,255]))
+                _,_,status = session.step(settings,RIG,.1)
+                settings["_session_arm"] = status["arm"]
+                _,values,_ = session.step(settings,RIG,.2)
+                self.assertEqual(values["rgb","green"],65535)
+                session.accepted(values)
+                b.poll.side_effect = ValueError()
+                _,values,status = session.step(settings,RIG,.3)
+                if loss == "all":
+                    self.assertFalse(values)
+                    self.assertFalse(status["armed"])
+                else:
+                    self.assertEqual(values["rgb","red"],65535)
+                    self.assertEqual(values["rgb","green"],0)
+                session.step(settings,RIG,.4)
+                self.assertEqual(factory.call_count,2)
+                session.close()
+
+    def test_transform_and_bounds(self):
+        source = p.atlas([(2,1,bytes([255,0,0,255,0,255,0,255])),None])
+        spec = {"kind":"stream","source":"one",
+                "picture":{"turn":180,"zoom":[.5,1],"move":[.1,0],"crop":[.5,0,.5,1]}}
+        layer, = p.parse_layers([spec])
+        self.assertEqual(p.sample(layer,(.5,.5,0),0,source)[0],(0,1,0,0))
+        self.assertEqual(p.sample(layer,(0,.5,0),0,source)[1],0)
+        with self.assertRaises(ValueError):
+            p.parse_layers([dict(spec,source=str(i)) for i in range(5)])
+
+    def test_last_movie_lost_keeps_background_and_decoder_reason(self):
+        session = Session()
+        self.addCleanup(session.close)
+        settings = {"mapping":{"strips":[{"targets":[{"id":"rgb"}]}],
+                    "stream_input":"multiple","loss":"layer",
+                    "layers":[{"kind":"solid","a":[1,0,0,0]},
+                              {"kind":"stream","source":"front"}]}}
+        _,_,status = session.step(settings,RIG,0)
+        settings["_session_movie_0"] = {"token":status["source"]["token"],
+                                        "name":"front","command":{"id":"1"}}
+        settings["_session_arm"] = status["arm"]
+        with patch.object(p.video,"FileVideo") as factory:
+            movie = factory.return_value
+            movie.poll.return_value = (1,1,bytes([0,255,0,255]))
+            _,values,_ = session.step(settings,RIG,.1)
+            self.assertEqual(values["rgb","green"],65535)
+            session.accepted(values)
+            movie.poll.side_effect = ValueError("Install ffmpeg or configure its path")
+            for t in (.2,.3):
+                _,values,status = session.step(settings,RIG,t)
+                self.assertTrue(status["armed"])
+                self.assertEqual(values["rgb","red"],65535)
+                self.assertEqual(values["rgb","green"],0)
+                self.assertIn("front: Install ffmpeg",status["source"]["error"])
+            factory.assert_called_once()
+
+    def test_stream_only_releases_last_source_and_rejects_empty_arm(self):
+        session = Session()
+        self.addCleanup(session.close)
+        settings = {"mapping":{"strips":[{"targets":[{"id":"rgb"}]}],
+                    "stream_input":"multiple","loss":"layer",
+                    "layers":[{"kind":"stream","source":"front"}]}}
+        _,_,status = session.step(settings,RIG,0)
+        settings["_session_arm"] = status["arm"]
+        _,values,status = session.step(settings,RIG,.1)
+        self.assertFalse(status["armed"])
+        self.assertFalse(values)
+        settings["_session_movie_0"] = {"token":status["source"]["token"],
+                                        "name":"front","command":{"id":"1"}}
+        with patch.object(p.video,"FileVideo") as factory:
+            movie = factory.return_value
+            movie.poll.return_value = (1,1,bytes([0,255,0,255]))
+            _,_,status = session.step(settings,RIG,.2)
+            self.assertFalse(status["armed"])
+            settings["_session_arm"] = status["arm"]
+            _,held,status = session.step(settings,RIG,.3)
+            self.assertTrue(status["armed"])
+            self.assertTrue(held)
+            session.accepted(held)
+            movie.poll.side_effect = ValueError("Video ended")
+            change,values,status = session.step(settings,RIG,.4)
+            self.assertFalse(values)
+            self.assertFalse(status["armed"])
+            self.assertNotEqual(status["arm"],settings["_session_arm"])
+            self.assertEqual(set(map(tuple,change["Set"]["gone"])),set(held))
+
+    def test_stop_one_slot_preserves_another(self):
+        session = Session()
+        self.addCleanup(session.close)
+        settings = {"mapping":{"strips":[{"targets":[{"id":"rgb"}]}],
+                    "stream_input":"multiple","loss":"layer",
+                    "layers":[{"kind":"stream","source":name} for name in ("front","back")]}}
+        _,_,status = session.step(settings,RIG,0)
+        for i,name in enumerate(("front","back")):
+            settings[f"_session_movie_{i}"] = {"token":status["source"]["token"],
+                                               "name":name,"command":{"id":name}}
+        with patch.object(p.video,"FileVideo") as factory:
+            from unittest.mock import Mock
+            front,back = Mock(),Mock()
+            factory.side_effect = [front,back]
+            front.poll.return_value = back.poll.return_value = (1,1,bytes([255,0,0,255]))
+            session.step(settings,RIG,.1)
+            settings["_session_movie_1"]["command"] = None
+            session.step(settings,RIG,.2)
+            back.close.assert_called_once()
+            front.close.assert_not_called()
+            self.assertEqual(front.poll.call_count,2)
+
+
 if __name__ == "__main__":
     unittest.main()
