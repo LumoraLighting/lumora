@@ -4,6 +4,7 @@ on:
     paths:
       - 'engine/src/playback.rs'
       - 'engine/src/pixelwire.rs'
+      - 'engine/src/stage/pixel_session.rs'
       - 'engine/src/offer.rs'
       - 'engine/examples/pixelwire_bench.rs'
       - 'vectors/pixelwire.json'
@@ -65,6 +66,7 @@ jobs:
         run: |
           python3 tools/gen-pixelwire-vectors.py --check
           cargo test --locked --release -p lumora-engine --lib pixelwire
+          cargo test --locked --release -p lumora-engine --lib pixel_session
           cargo run --locked --release -p lumora-engine --example pixelwire_bench -- 100
       - name: Release build dry engine atomic SetBatch acceptance
         env:
