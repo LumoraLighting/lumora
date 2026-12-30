@@ -916,3 +916,230 @@ function effectEditor(done) {
   const close = () => { o = null; drawnAs = ""; pad.stop(); };
   return { e, draw, close };
 }
+
+// -- the gel search, and the tools of a lighting designer ----------------------
+
+const gelWords = (f) => `${f.number} ${f.name}`;
+
+/** Book, search, order and swatches of the gel books, as this user has them.
+ *  Choosing changes no light. All that comes from the books is set as text. */
+function gelSearch() {
+  const book = make("select");
+  book.ariaLabel = "Gel book";
+  book.addEventListener("change", () => { run(`gels book ${book.value}`); book.blur(); });
+  const find = field("Search number or name", { type: "search", maxLength: 200 });
+  // A newer text takes the place of one that still waits to be sent.
+  find.addEventListener("input", () => send([`gels find ${find.value}`], 0, "gels find"));
+  const sorts = [["number", "Number"], ["hue", "Hue"], ["name", "Name"]].map(([value, text]) => {
+    const b = button(text, () => run(`gels sort ${value}`));
+    b.value = value;
+    return b;
+  });
+  const top = make("div", "row");
+  top.append(book, find, ...sorts);
+  const swatches = make("div", "swatches");
+  let books;
+  let listed;
+  const draw = () => {
+    const { gels } = state;
+    const text = JSON.stringify(gels.books);
+    if (text !== books) {
+      books = text;
+      book.replaceChildren(...gels.books.map((name) => new Option(name, name)));
+    }
+    // Not while it is used, or older than what was sent.
+    if (settled()) {
+      if (document.activeElement !== book) book.value = gels.book ?? "";
+      if (document.activeElement !== find) find.value = gels.find;
+      for (const b of sorts) b.ariaPressed = b.value === gels.sort;
+    }
+    const now = JSON.stringify([gels.book, gels.filters]);
+    if (now !== listed) {
+      listed = now;
+      const all = gels.filters.map((f) => {
+        const b = button("", () => run(`gels choose ${f.number}`));
+        b.value = f.number;
+        b.title = f.colour ? gelWords(f) : `${gelWords(f)}: no curve`;
+        const patch = make("i", f.colour ? "" : "unknown");
+        if (f.colour) patch.style.background = f.colour;
+        b.append(patch, make("b", "", f.number), make("span", "", f.name));
+        return b;
+      });
+      const none = !gels.books.length ? "No gel books. Put them in the folder colour/books beside the show." : "No filter has that number or name.";
+      swatches.replaceChildren(...(all.length ? all : [make("p", "none", none)]));
+    }
+    const { chosen: is } = gels;
+    for (const b of swatches.querySelectorAll("button")) b.ariaPressed = is?.book === gels.book && is.number === b.value;
+  };
+  return { top, swatches, draw };
+}
+
+// What goes in a command from a field must be one of these, and nothing else.
+const A_VALUE = /^-?\d+(\.\d+)?(deg|k)?$/i;
+const AN_AMOUNT = /^\d+(\.\d+)?$/;
+const FAMILY_TOOLS = { color: "Colour", position: "Position", beam: "Beam", intensity: "Dimmer" };
+
+/** The tools of one pending assignment, as the state gives them in `tools`: the
+ *  gels for colour, the values of its attributes, effects and cue times. All
+ *  they send is a preview, and Lumora decides what each user may do. */
+function designerTools() {
+  const e = make("div", "designer-tools");
+  let r = null;
+  const tell = (words) => { if (r?.tools) run(`delegate ${words}`); };
+  const section = (name, ...inside) => {
+    const s = make("section");
+    s.ariaLabel = name;
+    s.append(make("h3", "", name), ...inside);
+    return s;
+  };
+  const amount = (input, what, shape = AN_AMOUNT) => {
+    const text = input.value.trim();
+    if (shape.test(text)) return text;
+    say(`Give ${what} as a number.`, true);
+    return null;
+  };
+
+  // -- gels, and the fader between most light and best match --
+  const search = gelSearch();
+  const chosen = make("p");
+  chosen.role = "status";
+  const gel = () => state.gels.chosen;
+  const apply = button("Apply gel", () => {
+    if (!gel()) return;
+    tell(`gel ${r.id} ${gel().book} ${gel().number}`);
+    fader.set(50);
+  });
+  const fader = slider("Brightest–Best match", "designer blend", { min: 0, max: 100, step: 1 },
+    (n) => (r?.tools && gel() ? [`delegate blend ${r.id} ${n} ${gel().book} ${gel().number}`] : null),
+    (n) => (n === 0 ? "Brightest" : n === 100 ? "Best match" : `${n}%`));
+  const gelAct = make("div", "row");
+  gelAct.append(apply, fader.e);
+  const gels = section("Gels", search.top, search.swatches, chosen, gelAct,
+    make("p", "about", "The fader does nothing for lamps with cyan, magenta and yellow flags."));
+
+  // -- the values of the assigned attributes --
+  const list = make("div", "designer-values");
+  const values = section("Values", list);
+  let rows = new Map(); // by attribute
+  const rowOf = (name) => {
+    const row = make("div", "designer-value");
+    const f = slider(title(name), `designer ${name}`, { min: 0, max: 100, step: 0.1 },
+      (v) => (r?.tools ? [`delegate set ${r.id} ${name} ${v}`] : null), (v) => `${Number(v.toFixed(1))}%`);
+    const typed = field(`${title(name)} value`, { size: 8, placeholder: "50, 45deg" });
+    const set = button("Set", () => {
+      const value = amount(typed, "the value", A_VALUE);
+      if (value === null) return;
+      tell(`set ${r.id} ${name} ${value}`);
+      typed.value = "";
+    });
+    set.ariaLabel = `Set ${title(name)}`;
+    typed.addEventListener("keydown", (event) => { if (event.key === "Enter") set.click(); });
+    row.append(f.e, typed, set);
+    return { e: row, f };
+  };
+
+  // -- effects --
+  const kind = make("select");
+  kind.ariaLabel = "Effect";
+  const on = make("select");
+  on.ariaLabel = "Effect attribute";
+  const size = field("Effect size, %", { size: 6, inputMode: "decimal" });
+  const start = button("Start effect", () => {
+    const n = amount(size, "the size");
+    if (n === null) return;
+    tell(`effect ${r.id} ${kind.value}${kind.value === "circle" ? "" : ` ${on.value}`} ${n}`);
+  });
+  const rate = field("Speed, BPM", { size: 6, inputMode: "decimal" });
+  const setRate = button("Set speed", () => {
+    const n = amount(rate, "the speed");
+    if (n !== null) tell(`effect ${r.id} speed ${n}`);
+  });
+  const spread = field("Spread, %", { size: 6, inputMode: "decimal" });
+  const setSpread = button("Set spread", () => {
+    const n = amount(spread, "the spread");
+    if (n !== null) tell(`effect ${r.id} spread ${n}`);
+  });
+  const stop = button("Stop effects", () => tell(`effect ${r.id} stop`));
+  const startRow = make("div", "row");
+  startRow.append(kind, on, size, start);
+  const paceRow = make("div", "row");
+  paceRow.append(rate, setRate, spread, setSpread, stop);
+  const effects = section("Effects", startRow, paceRow);
+
+  // -- cue times --
+  const cue = make("select");
+  cue.ariaLabel = "Cue for the times";
+  const [up, down, delay] = ["Up, s", "Down, s", "Delay, s"].map((text) => field(text, { size: 6, inputMode: "decimal" }));
+  const propose = button("Propose times", () => {
+    if (!cue.value) return say("Choose a cue.", true);
+    const first = amount(up, "the up time");
+    if (first === null) return;
+    const words = [first];
+    if (down.value.trim() || delay.value.trim()) {
+      const second = down.value.trim() ? amount(down, "the down time") : first;
+      if (second === null) return;
+      words.push(second);
+    }
+    if (delay.value.trim()) {
+      const third = amount(delay, "the delay");
+      if (third === null) return;
+      words.push(third);
+    }
+    tell(`time ${r.id} ${cue.value} ${words.join(" ")}`);
+  });
+  const proposed = make("p", "about");
+  const timeRow = make("div", "row");
+  timeRow.append(cue, up, down, delay, propose);
+  const times = section("Times", timeRow, proposed);
+
+  e.append(gels, values, effects, times);
+  let built = "";
+  let cuesFor = ""; // the assignment that the cue was chosen for
+  const fillCues = filled(cue, (n) => new Option(`Cue ${n}`, n));
+  /** `request` is the chosen assignment, or nothing. */
+  const draw = (request) => {
+    r = request?.tools ? request : null;
+    e.hidden = !r;
+    if (!r) return;
+    const now = JSON.stringify([r.id, r.family, r.attributes]);
+    if (now !== built) {
+      built = now;
+      rows = new Map(r.attributes.map((name) => [name, rowOf(name)]));
+      list.replaceChildren(...[...rows.values()].map((row) => row.e));
+      setText(values.firstChild, FAMILY_TOOLS[r.family] ?? "Values");
+      values.ariaLabel = values.firstChild.textContent;
+      const kinds = ["wave", "ramp", "step", "chase"];
+      if (["pan", "tilt"].every((a) => r.attributes.includes(a))) kinds.push("circle");
+      kind.replaceChildren(...kinds.map((k) => new Option(title(k), k)));
+      on.replaceChildren(...r.attributes.map((a) => new Option(title(a), a)));
+      on.hidden = false;
+      for (const input of [size, rate, spread, up, down, delay]) input.value = "";
+      fader.set(50);
+    }
+    on.hidden = kind.value === "circle";
+    gels.hidden = !r.tools.includes("gel");
+    if (!gels.hidden) {
+      search.draw();
+      const is = gel();
+      setText(chosen, is ? `Chosen: ${gelWords(is)}, from ${is.book}` : "No filter is chosen.");
+      apply.disabled = fader.input.disabled = !is;
+    }
+    // Not older than what was sent.
+    if (settled()) {
+      for (const [name, row] of rows) {
+        const level = r.values[name];
+        row.f.set(level === null ? 0 : (level / FULL) * 100, level === null ? "–" : undefined);
+      }
+    }
+    // The chosen cue stays when the cues change, and is cleared if it is gone.
+    const was = cue.value;
+    const same = cuesFor === r.id;
+    cuesFor = r.id;
+    if (fillCues(r.cues) || !same) cue.value = !same ? r.cues[0] ?? "" : r.cues.includes(was) ? was : "";
+    setText(proposed, r.time
+      ? `Proposed for cue ${r.time.cue ?? "(deleted)"}: up ${r.time.up} s, down ${r.time.down} s${r.time.delay == null ? "" : `, delay ${r.time.delay} s`}. The one who asked takes it with Done.`
+      : "No cue changes until the one who asked takes the times with Done.");
+  };
+  kind.addEventListener("change", () => { on.hidden = kind.value === "circle"; });
+  return { e, draw };
+}
