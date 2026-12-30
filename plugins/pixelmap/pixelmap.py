@@ -929,6 +929,8 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.cameras = None
+        self.scan_id = None
         self.movies = {}
         self.failed_movies = {}
         self.movie = None
@@ -1028,6 +1030,14 @@ class Session:
         self.media_port = None
         self.source.reset()
 
+    def open_movie(self, request, limit):
+        if request.get("input") == "camera":
+            index = request.get("camera")
+            items = self.cameras.items if self.cameras else []
+            device = items[index][1] if type(index) is int and 0 <= index < len(items) else None
+            request = {**request, "_device": device}
+        return video.FileVideo(request, limit)
+
     def update_movies(self, settings):
         commands = settings.get("_session_movies")
         if not isinstance(commands, dict) or commands.get("token") != self.source.token:
@@ -1058,7 +1068,7 @@ class Session:
                     errors.append(f"{name}: {reason}")
                 else:
                     if not movie:
-                        movie = video.FileVideo(req, 127)
+                        movie = self.open_movie(req, 127)
                         self.movies[name] = (key,movie)
                     try:
                         movie.pause(req.get("paused") is True)
@@ -1085,6 +1095,11 @@ class Session:
         required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if not required:
             return False
+        scan = settings.get("_session_cameras")
+        if (isinstance(scan, dict) and scan.get("token") == self.source.token
+                and scan.get("id") != self.scan_id and isinstance(scan.get("id"),str)):
+            self.scan_id = scan["id"]
+            self.cameras = video.CameraList()
         if self.plan.stream_input == "multiple":
             self.update_movies(settings)
             return True
@@ -1104,7 +1119,7 @@ class Session:
                 self.media_error = None
                 self.movie_id = request["id"]
                 limit = 1024 if self.plan.renderer == "cpu" else media_ingest.MAX_SIDE
-                self.movie = video.FileVideo(request, limit)
+                self.movie = self.open_movie(request, limit)
             try:
                 self.movie.pause(request.get("paused") is True)
                 self.source.frame = self.movie.poll()
@@ -1307,6 +1322,8 @@ class Session:
                                   "frame_ms": self.coordinator.last_ms if self.coordinator else None},
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
+                            "cameras": [name[:80] for name,_ in self.cameras.items] if self.cameras else [],
+                            "scan": self.cameras.message if self.cameras else "",
                             "port": self.media_port, "error": self.media_error,
                             "size": list(self.source.frame[:2]) if self.source.frame is not None else None},
                   "geometry": {**self.geometry.status(requires_geometry),
