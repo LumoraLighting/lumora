@@ -17,6 +17,8 @@
 //! runs, with a clock of its own, gets the same with [`Stage::take_over`], as
 //! often as it is wanted.
 
+pub mod pixel_session;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
@@ -670,10 +672,17 @@ impl Stage {
         values: Vec<(String, String, u16)>,
         gone: Vec<(String, String)>,
     ) -> Result<Answer, String> {
-        for (unit, attribute, value) in &values {
-            let can = self.playback.can_set_value(unit, attribute, *value);
-            can.map_err(|e| format!("{unit} {attribute}: {e}"))?;
-        }
+        // Preflight the complete frame before touching any plugin ownership.
+        // Keep resolved places only for this call; a patch can never change
+        // between preflight and apply.
+        let places = values
+            .iter()
+            .map(|(unit, attribute, value)| {
+                self.playback
+                    .checked_place(unit, attribute, *value)
+                    .map_err(|e| format!("{unit} {attribute}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         self.drawn = None;
         self.plugins.insert(id, name.to_string());
         for key in &gone {
@@ -682,11 +691,10 @@ impl Stage {
             }
         }
         let mut pins_changed = false;
-        for (unit, attribute, v) in values {
+        for ((unit, attribute, v), place) in values.into_iter().zip(places) {
             let key = (unit, attribute);
             if !self.values.contains_key(&key) || self.playback.is_lost(&key) {
-                let set = self.playback.set_programmer(&key.0, &key.1, v.into());
-                set.map_err(text)?;
+                self.playback.apply_checked_plugin_value(&key, v, place);
             }
             let all = self.plugin_values.entry(key).or_default();
             pins_changed |= all.is_empty();
