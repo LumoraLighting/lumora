@@ -25,7 +25,6 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 #tabs { padding-top: 2px; min-height: calc(var(--press) + var(--gap)); }
 #pages { display: flex; gap: 2px; overflow-x: auto; }
 #pages button { background: none; color: var(--muted); border-radius: var(--round) var(--round) 0 0; white-space: nowrap; }
-#pages [aria-current] { background: var(--ground); color: var(--text); }
 #page-tools { display: flex; gap: var(--gap); padding: 0 var(--pad); }
 #page-tools > * { min-height: var(--press); white-space: nowrap; }
 #hint { color: var(--muted); margin-left: auto; padding: 0 var(--gap); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -389,7 +388,7 @@ body { background: var(--ground); display: flex; flex-direction: column; }
 .clock [hidden] { display: none; }
 .clock p { font-size: var(--size-small); color: var(--muted); overflow-wrap: anywhere; }
 .clock p.error { color: var(--held); }
-.speed { display: grid; grid-template-columns: 2ch minmax(0, 1fr) 14px 6em 4em 4em 6.5em; gap: var(--gap); align-items: center; padding: 2px 0; }
+.speed { display: grid; grid-template-columns: 2ch minmax(0, 1fr) 14px 6em 4em 4em 6.5em; gap: var(--gap); align-items: center; }
 .speed[hidden] { display: none; }
 .speed .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .speed input, .speed select { width: 100%; min-width: 0; }
@@ -499,6 +498,7 @@ label { display: flex; align-items: center; gap: var(--gap); }
   .editor .chart .line, .editor .chart.step .line { grid-template-columns: 56px repeat(2, minmax(0, 1fr)); padding: 4px 0; }
   .editor .chart .which { grid-row: 1 / span 4; }
   .editor .chart .line > span[data-name]::before { content: attr(data-name) " "; color: var(--muted); }
+  .editor .chart .picked > span[data-name]::before { color: inherit; }
 }
 .editor .relative, .editor .random { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
 .editor .relative[hidden], .editor .random[hidden] { display: none; }
@@ -652,8 +652,11 @@ label { display: flex; align-items: center; gap: var(--gap); }
 .sound-step[aria-pressed=true] { background: var(--go); color: var(--on-go); }
 #following, #clocking, #hearing { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .master-setup { display: grid; gap: var(--gap); }
-.picked { display: flex; justify-content: space-between; align-items: center; gap: var(--gap); min-height: var(--press); }
-.picked span { color: var(--muted); overflow-wrap: anywhere; min-width: 0; }
+/* A pressed button of a part is yellow with dark text, also one that has no
+   ground of its own. These have other colours for being on. */
+.part button[aria-pressed=true]:not(.unit, .plan-unit, .mark, .controls-switch, .sound-step) { background: var(--chosen); color: var(--on-next); }
+.row.picked { display: flex; justify-content: space-between; align-items: center; gap: var(--gap); min-height: var(--press); }
+.row.picked span { color: var(--muted); overflow-wrap: anywhere; min-width: 0; }
 .racked form.row, .master-setup .row { display: flex; gap: var(--gap); }
 .racked form.row input, .master-setup .row input { flex: 1; width: 0; }
 .over { display: grid; grid-template-columns: 6.5em minmax(0, 1fr) auto; gap: 8px; align-items: center; }
@@ -818,15 +821,15 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .raw { height: 100%; overflow: auto; }
 .raw p { margin: 0; }
 .raw [hidden] { display: none; }
-.raw-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 5.5em; gap: 0 8px; align-items: center; }
+.raw-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 5.5em auto; gap: 0 8px; align-items: center; }
 .raw-row > i { width: 18px; height: 18px; border: 1px solid var(--muted); border-radius: 50%; }
 .raw-row > i.unknown { border-style: dashed; }
 .raw-row > input { min-width: 0; width: 100%; }
-.raw-row > small { grid-column: 2 / -1; color: var(--muted); }
+.raw-row > small { color: var(--muted); white-space: nowrap; }
 .raw-row > small:empty { display: none; }
 .raw-row.lack > :not(small), .raw-row.lack output { color: var(--muted); }
 .raw-row.lack > i, .raw-row.lack input[type=range] { opacity: .5; }
-.raw-row .fader.slide { grid-template-columns: minmax(5em, 9em) minmax(40px, 1fr) 4.6em; }
+.raw-row .fader.slide { grid-template-columns: minmax(5em, 12em) minmax(40px, 1fr) 4.6em; }
 
 /* The operator keyboard is its own canvas part. */
 /* All of it is in a part of 720 by 340, which saved pages have. */

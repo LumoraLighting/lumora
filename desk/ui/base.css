@@ -18,7 +18,7 @@ button:hover { border-color: var(--muted); }
 button:active { background: var(--line); }
 button:disabled, input:disabled { color: var(--muted); background: var(--panel); cursor: default; }
 /* What is selected, and what is pressed in, is yellow with dark text. */
-button[aria-pressed=true] { background: var(--chosen); color: var(--on-next); }
+button[aria-pressed=true], button[aria-pressed=true]:disabled { background: var(--chosen); color: var(--on-next); }
 button[aria-pressed=true] :is(span, small, kbd) { color: inherit; }
 input, textarea { background: var(--well); border-color: var(--line); min-width: 0; }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }

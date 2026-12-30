@@ -1183,11 +1183,16 @@ fn canvas_look_is_as_specified() {
         ),
         (
             BASE,
-            "button[aria-pressed=true]",
+            "button[aria-pressed=true], button[aria-pressed=true]:disabled",
             "background",
             "var(--chosen)",
         ),
-        (BASE, "button[aria-pressed=true]", "color", "var(--on-next)"),
+        (
+            BASE,
+            "button[aria-pressed=true], button[aria-pressed=true]:disabled",
+            "color",
+            "var(--on-next)",
+        ),
         (CANVAS, "body", "background", "var(--ground)"),
         (CANVAS, ".part", "background", "var(--panel)"),
         (CANVAS, ".part", "border-radius", "var(--round-panel)"),
@@ -1224,7 +1229,74 @@ fn canvas_look_is_as_specified() {
             "background",
             "var(--chosen)",
         ),
+        (CANVAS, ".cues button", "background", "var(--heading)"),
+        (CANVAS, ".find li", "background", "var(--heading)"),
+        (CANVAS, ".sheet .cue", "background", "var(--heading)"),
+        (
+            CANVAS,
+            ".fixture-sheet-grid td",
+            "background",
+            "var(--heading)",
+        ),
+        (
+            CANVAS,
+            ".setlist-songs button",
+            "background",
+            "var(--heading)",
+        ),
+        (CANVAS, ".calendar-pick", "background", "var(--heading)"),
+        (
+            CANVAS,
+            ".editor .chart .picked",
+            "background",
+            "var(--chosen)",
+        ),
+        (CANVAS, ".editor .chart .picked", "color", "var(--on-next)"),
     ] {
         assert_eq!(declared(css, selector, name), value, "{selector}: {name}");
+    }
+}
+
+/// Rows are 19 to 24 px. These have two lines and may be higher, as may the
+/// rows of the timecode tracks, which have a clock: a cue list with its fader
+/// in Cue lists, and the header of Cue times. step12-browser.cjs measures the
+/// rows of one line, and forces what is selected on all parts.
+#[test]
+fn canvas_selected_is_yellow() {
+    // On, held or on stage, which have colours of their own, and the colour of
+    // a mark, which is the button itself.
+    const OTHER: [&str; 6] = ["go", "held", "live", "heading", "dark", "mark"];
+    for (selector, declared) in rules(CANVAS).into_iter().chain(rules(BASE)) {
+        let selects = [
+            "[aria-pressed=true]",
+            "[aria-selected=true]",
+            "[aria-current=\"true\"]",
+            "[aria-current]",
+            ".picked",
+        ];
+        if !selects.iter().any(|s| selector.contains(s)) || selector.contains(".row.picked") {
+            continue;
+        }
+        for (name, value) in declared {
+            if name == "background" || name == "background-color" {
+                let paper = value.strip_prefix("var(--").unwrap_or(value);
+                let paper = paper.split([',', ')']).next().unwrap();
+                assert!(
+                    paper == "chosen" || OTHER.contains(&paper),
+                    "{selector}: {value} where what is selected is yellow"
+                );
+            }
+        }
+    }
+    // The rule that all pressed buttons get is not taken back for these.
+    for part in [".tags", ".picks", ".gels", ".designer"] {
+        for (selector, declared) in rules(CANVAS) {
+            assert!(
+                !selector.contains(part)
+                    || !selector.contains("aria-pressed=true")
+                    || declared.iter().all(|(_, v)| !v.contains("--text")),
+                "{selector}"
+            );
+        }
     }
 }
