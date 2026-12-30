@@ -1,13 +1,30 @@
 {
   "about": "Map layered colour sources to explicitly selected RGB or RGBW fixture cells.",
-  "run": ["python3", "pixelmap.py"],
-  "may": ["values"],
+  "run": [
+    "python3",
+    "pixelmap.py"
+  ],
+  "may": [
+    "values"
+  ],
   "parts": {
     "map": {
       "name": "Pixel mapping",
       "about": "Build a 2D/3D mapping, inspect the preview and explicitly arm the session",
       "page": "map.html",
-      "size": [760, 600]
+      "size": [
+        760,
+        600
+      ]
+    },
+    "nodes": {
+      "name": "Pixel nodes",
+      "about": "Build and preview CPU node layers",
+      "page": "nodes.html",
+      "size": [
+        900,
+        650
+      ]
     }
   }
 }

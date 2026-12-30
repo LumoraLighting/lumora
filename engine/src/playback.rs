@@ -71,6 +71,8 @@
 //!   lets go. With
 //!   [`Playback::set_freeze`] the programmer goes before all lists.
 //! * Then come the masters, see [`crate::masters`].
+//! * What [`Playback::set_over`] has laid over the output goes before all of
+//!   these but the next, and is not saved.
 //! * The grand master and blackout come last. They scale `dimmer` on every fixture
 //!   that has one, whatever cues, effects and the programmer say, and they work
 //!   while paused. No stored value changes.
@@ -966,6 +968,8 @@ pub struct Playback {
     /// 65535 is full.
     master: u16,
     blackout: bool,
+    /// See [`Playback::set_over`].
+    over: BTreeMap<Key, u16>,
     holding: Holding,
     /// That of the show before, until its light has faded out.
     leaving: Option<(Holding, i128)>,
@@ -995,6 +999,7 @@ impl Playback {
             library: library::Held::default(),
             master: u16::MAX,
             blackout: false,
+            over: BTreeMap::new(),
             holding: Holding::default(),
             leaving: None,
         }
@@ -2383,6 +2388,10 @@ impl Playback {
         Ok(place.and_then(|at| self.clocks.turn_at(at, vt, &self.speed_masters)))
     }
 
+    pub fn variable_levels(&self) -> &Variables {
+        &self.variables
+    }
+
     /// The level of a variable, for the effects that name it. 65535 is 100 %,
     /// which is also what one without a level counts as. Returns whether there
     /// is such a variable.
@@ -2453,6 +2462,18 @@ impl Playback {
         let old = self.leaving.as_ref();
         let old = old.filter(|(_, until)| i128::from(vt) < *until);
         old.map(|(h, _)| h).into_iter().chain([&self.holding])
+    }
+
+    /// Lay these values over what is sent, in place of those from before. Those
+    /// that the patch does not have do nothing.
+    pub fn set_over(&mut self, values: Vec<(String, String, u16)>) {
+        let values = values.into_iter();
+        self.over = values.map(|(u, a, v)| ((u, a), v)).collect();
+    }
+
+    /// The units that something is laid over.
+    pub fn laid_over_units(&self) -> impl Iterator<Item = &str> {
+        self.over.keys().map(|(unit, _)| unit.as_str())
     }
 
     pub fn is_blackout(&self) -> bool {
@@ -2593,7 +2614,7 @@ impl Playback {
     }
 
     /// With effects, the master and blackout.
-    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64) -> Drawn {
+    fn finish(&self, plain: Vec<Option<u16>>, running: &Running, vt: i64, over: bool) -> Drawn {
         let names = self.renderer.places();
         let defaults = self.renderer.defaults();
         let mut out = plain.clone();
@@ -2609,6 +2630,11 @@ impl Playback {
         );
         for holding in self.held_by(vt) {
             holding.hold(&mut out, defaults);
+        }
+        for ((unit, attribute), &value) in self.over.iter().filter(|_| over) {
+            if let Some(at) = names.find(unit, attribute) {
+                out[at] = Some(value);
+            }
         }
         self.holding.darken(
             &mut out,
@@ -2640,6 +2666,15 @@ impl Playback {
 
     /// What a frame at `now_us` would show. Changes nothing.
     pub fn drawn_at(&self, now_us: i64) -> Result<Drawn, Error> {
+        self.drawn(now_us, true)
+    }
+
+    /// The same without what [`Playback::set_over`] has laid over it.
+    pub fn drawn_under(&self, now_us: i64) -> Result<Drawn, Error> {
+        self.drawn(now_us, false)
+    }
+
+    fn drawn(&self, now_us: i64, over: bool) -> Result<Drawn, Error> {
         let vt = self.virtual_time(now_us)?;
         let mut course = self.course();
         self.go_on(&mut course, vt);
@@ -2647,7 +2682,7 @@ impl Playback {
         for holding in self.held_by(vt) {
             holding.damp(&mut running);
         }
-        Ok(self.finish(plain, &running, vt))
+        Ok(self.finish(plain, &running, vt, over))
     }
 
     /// Merge playback values with programmer values and render one frame per
@@ -2676,7 +2711,7 @@ impl Playback {
             &self.speed_masters,
         );
         self.clocks = clocks;
-        let drawn = self.finish(plain, &running, vt);
+        let drawn = self.finish(plain, &running, vt, true);
         self.renderer.draw(drawn.output.values(), frames)?;
         Ok(drawn)
     }

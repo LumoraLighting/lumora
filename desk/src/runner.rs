@@ -56,7 +56,7 @@ use crate::colour;
 use crate::colour_import::{self, Imported};
 use crate::controls::{check_input, Control, Fader, Moved};
 use crate::editor::RigCopy;
-use crate::editor::{self, Editor, InMacro, Place, Seat, Target};
+use crate::editor::{self, Editor, InMacro, Place, Seat, Shows, Target};
 use crate::families::Families;
 use crate::gels::{self, Book};
 use crate::hands::Hand;
@@ -617,6 +617,14 @@ pub struct Runner {
     /// The revision that the trial began at.
     tried: u64,
     seats: HashMap<String, Seat>,
+    /// `highlight` and `remdim` that are on, of the person at the computer and
+    /// of users on the network. Never kept.
+    lights: BTreeMap<Option<String>, Shows>,
+    /// While the editor holds a selection that is not a person's, as that of
+    /// the calendar or of a program, what the person has selected.
+    real: Option<Vec<String>>,
+    /// What the engine has of them, see [`Runner::lay`].
+    laid: Vec<(String, String, u16)>,
     /// Those that `programmer give` can give to.
     users: Option<users::Users>,
     link: Link,
@@ -1074,6 +1082,9 @@ impl Runner {
             unsure: false,
             skipped: Vec::new(),
             unsent: false,
+            lights: BTreeMap::new(),
+            real: None,
+            laid: Vec::new(),
             tried: 0,
             seats: HashMap::new(),
             users: None,
@@ -1214,6 +1225,8 @@ impl Runner {
             ),
             _ => return Err(ODD.into()),
         };
+        // What was taken over has none laid over it.
+        self.lights.clear();
         let tempos = self.tempos(0);
         self.go_over(true, tempos, false)
             .map_err(|e| format!("{text}. But the desk did not get all of the engine: {e}"))?;
@@ -1445,6 +1458,9 @@ impl Runner {
         self.link = Link::There(Box::new(client));
         self.watch.failures = [0; 2];
         self.sent = Sent::default();
+        // The engine let go of them when the desk was lost.
+        self.lights.clear();
+        self.laid.clear();
         self.told_playing = None;
         self.tell_settings();
         let look = self.look(0).ok();
@@ -1736,10 +1752,13 @@ impl Runner {
         std::mem::swap(&mut self.link, &mut next.link);
         next.id = Some(id.to_string());
         next.sent = Sent::default();
+        // The show that comes has none, so that the engine lets go of these.
+        next.laid = self.laid.clone();
         if let Err(e) = next.tell(now_us, true) {
             std::mem::swap(&mut self.link, &mut next.link);
             // It may have got it all the same.
             self.sent = Sent::default();
+            self.laid.clear();
             return Err(e);
         }
         // The show has come, so there is no way back.
@@ -2703,6 +2722,7 @@ impl Runner {
     fn scheduled<T>(&mut self, timeline: Option<&str>, what: impl FnOnce(&mut Runner) -> T) -> T {
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let gesture = self.editor.gesture();
+        let real = self.borrow_from(&here);
         self.editor.set_place(self.editor.nowhere());
         self.editor.set_who(match timeline {
             Some(_) => "a timeline",
@@ -2717,7 +2737,16 @@ impl Runner {
         self.editor.set_gesture(gesture);
         self.editor.set_made(made);
         self.editor.set_place(here);
+        self.real = real;
         done
+    }
+
+    /// The editor is to hold another selection than that of `here` for a while.
+    /// Returns what to set `real` back to.
+    fn borrow_from(&mut self, here: &Place) -> Option<Vec<String>> {
+        let before = self.real.clone();
+        self.real.get_or_insert_with(|| here.selected().to_vec());
+        before
     }
 
     fn set_scheduled(&mut self, now: bool, timeline: Option<String>) {
@@ -4538,6 +4567,7 @@ impl Runner {
         }
         let (here, made) = (self.editor.place(), self.editor.made().clone());
         let there = place.take().unwrap_or_else(|| self.editor.nowhere());
+        let real = self.borrow_from(&here);
         self.editor.set_place(there);
         self.editor.set_from(&format!("app {name}"));
         let who = Person::Program(name.to_string());
@@ -4548,6 +4578,7 @@ impl Runner {
         };
         *place = Some(self.editor.place());
         self.editor.set_place(here);
+        self.real = real;
         self.editor.set_made(made);
         json!({ "done": done, "error": error })
     }
@@ -4590,7 +4621,12 @@ impl Runner {
         make: bool,
         what: impl FnOnce(&mut Runner) -> T,
     ) -> Result<T, String> {
-        self.editor.locks.seen(&Person::User(name.to_string()));
+        let who = Person::User(name.to_string());
+        // One who was away does not get back what was on.
+        if self.editor.locks.away(&who) {
+            self.lights.remove(&Some(name.to_string()));
+        }
+        self.editor.locks.seen(&who);
         self.in_seat(name, from, make, what)
     }
 
@@ -4641,6 +4677,8 @@ impl Runner {
     pub fn forget_user(&mut self, name: &str) {
         let is_it = |other: &str| users::same_name(other, name);
         self.seats.retain(|user, _| !is_it(user));
+        self.lights
+            .retain(|user, _| !user.as_deref().is_some_and(is_it));
         self.editor.locks.forget(&Person::User(name.to_string()));
         let gone = Person::User(name.to_string());
         self.gel_choices.retain(|(who, _)| !who.is(&gone));
@@ -4884,7 +4922,7 @@ impl Runner {
         let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
         let stale = match word {
             // What is sent, with what is set by hand.
-            "select" => rest.trim() != "last" && (self.unsent || set),
+            "select" => !matches!(rest.trim(), "last" | "all of them") && (self.unsent || set),
             "update" | "snapshot" => self.unsent,
             // What is set by hand is known, but not what a cue has taken.
             "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
@@ -5156,6 +5194,10 @@ impl Runner {
         let moved = job.calendar || here != job.place;
         // Where they are the same, what `gel` applied last holds.
         let there = if moved { job.place } else { here.clone() };
+        let real = self.real.clone();
+        if moved {
+            self.borrow_from(&here);
+        }
         self.editor.set_place(there);
         self.editor.set_made(job.made.clone());
         self.editor.set_gesture(job.gesture);
@@ -5176,6 +5218,7 @@ impl Runner {
         if moved {
             self.editor.set_place(here);
         }
+        self.real = real;
         if let Some(wait) = result? {
             // From when it should have been, so that it keeps the time.
             job.due += wait;
@@ -5343,6 +5386,9 @@ impl Runner {
             };
             let dark = dark(blackout, master);
             return Ok(Reply::Text(dark.unwrap_or("full light".into())));
+        }
+        if matches!(word, "highlight" | "remdim") {
+            return self.set_light(word, rest.trim(), now_us).map(Reply::Text);
         }
         if word == "freeze" {
             self.link.act(freeze(rest.trim())?, now_us)?;
@@ -6041,10 +6087,13 @@ impl Runner {
     /// `select floor`, which goes by what is sent: effects and offsets move a
     /// beam too, and a paused programmer does not.
     fn select_floor(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
-        if rest.trim() == "last" {
-            return self.editor.select_last();
+        match rest.trim() {
+            "last" => return self.editor.select_last(),
+            "all of them" => return self.editor.select_walked(),
+            _ => {}
         }
-        let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+        // What highlight and remdim show is not what is on.
+        let Answer::Values { output, .. } = self.link.ask(Ask::Under, now_us)? else {
             return Err(ODD.into());
         };
         let now = |unit: &str, name: &str| output.get(unit, name);
@@ -6640,9 +6689,84 @@ impl Runner {
         Ok(all)
     }
 
+    /// `highlight [on|off]` and `remdim [on|off]` of who works now.
+    fn set_light(&mut self, word: &str, rest: &str, now_us: i64) -> Result<String, String> {
+        // It goes by a person's selection. An input or key is the person at
+        // this computer.
+        let made = self.editor.made();
+        let program = ["app ", "plugin "]
+            .iter()
+            .any(|p| !made.user && made.from.starts_with(p));
+        if self.editor.in_calendar() {
+            return Err(format!("{} cannot {word}", self.editor.scheduled()));
+        }
+        if program {
+            return Err(format!("a program cannot {word}"));
+        }
+        let mut light = self.lights.get(&self.user).cloned().unwrap_or_default();
+        let now = match word {
+            "highlight" => &mut light.high,
+            _ => &mut light.rem,
+        };
+        let on = match rest {
+            "" => !*now,
+            "on" => true,
+            "off" => false,
+            _ => return Err(actions::wrong_use(word)),
+        };
+        *now = on;
+        let said = format!("{word} is {}", if on { "on" } else { "off" });
+        // A trial changes nothing.
+        if self.dry {
+            return Ok(said);
+        }
+        match light.high || light.rem {
+            true => drop(self.lights.insert(self.user.clone(), light)),
+            false => drop(self.lights.remove(&self.user)),
+        }
+        self.lay(now_us)?;
+        Ok(said)
+    }
+
+    /// Take away the `highlight` and `remdim` of users who have gone away. The
+    /// person at this computer keeps theirs until they turn it off.
+    pub fn watch_highlight(&mut self, now_us: i64) -> Result<(), String> {
+        self.lay(now_us)
+    }
+
+    /// Give the engine what `highlight` and `remdim` lay over the output, if it
+    /// has changed.
+    fn lay(&mut self, now_us: i64) -> Result<(), String> {
+        let locks = &self.editor.locks;
+        let here = |who: &Option<String>| {
+            let user = who.as_ref();
+            user.is_none_or(|name| !locks.away(&Person::User(name.clone())))
+        };
+        self.lights.retain(|who, _| here(who));
+        if let Some(light) = self.lights.get_mut(&self.user) {
+            let chosen = self.real.as_deref();
+            light.chosen = chosen.unwrap_or(self.editor.selection()).to_vec();
+        }
+        let all = self.lights.iter().map(|(who, light)| {
+            let users = self.users.as_ref();
+            let limits = who.as_ref().and_then(|name| users?.limits(name));
+            (limits, light)
+        });
+        let over = self.editor.laid(&all.collect::<Vec<_>>());
+        if over != self.laid {
+            self.link.act(Do::Over(over.clone()), now_us)?;
+            self.laid = over;
+        }
+        Ok(())
+    }
+
     /// Tell the engine what has changed in the show and the programmer.
     /// `fresh` if the engine has had another one.
     fn tell(&mut self, now_us: i64, fresh: bool) -> Result<(), String> {
+        if !self.dry {
+            // What is selected is not part of the revision.
+            self.lay(now_us)?;
+        }
         if self.dry {
             let lists = &self.editor.show().lists;
             self.unsent |= self.editor.stored().is_some() || *lists != self.sent.lists;
@@ -7643,6 +7767,9 @@ impl Runner {
                     "selected": selected.contains(&*cells::id(id, Some(c))),
                     "programmer": held.is_some_and(|h| h.iter().any(mine)),
                     "levels": levels(Some(c)),
+                    "centre": self.editor.show().place(id).and_then(|at| {
+                        self.editor.profile(id)?.cell_position(c).map(|p|cell_world(at,p))
+                    }),
                 })
             };
             let mut out = json!({
@@ -8514,6 +8641,16 @@ fn dark(blackout: bool, level: u16) -> Option<String> {
         (_, u16::MAX) => None,
         _ => Some(format!("master at {}%", master(level))),
     }
+}
+
+/// Rotate a cell in fixture space, then translate it, as in MVR export.
+pub fn cell_world(at: show::Place, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let (s, c) = at.rx.to_radians().sin_cos();
+    let (y, z) = (c * y - s * z, s * y + c * z);
+    let (s, c) = at.ry.to_radians().sin_cos();
+    let (x, z) = (c * x + s * z, c * z - s * x);
+    let (s, c) = at.rz.to_radians().sin_cos();
+    [at.x + c * x - s * y, at.y + s * x + c * y, at.z + z]
 }
 
 /// The show that was opened, its revision and a list.

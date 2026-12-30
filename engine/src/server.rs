@@ -854,7 +854,11 @@ impl Engine {
                 // Nobody could find it again, and it has nothing to keep up.
                 Ok(Event::Gone) if self.config.file.is_none() => return,
                 // Who turned a network off is not there to turn it on.
-                Ok(Event::Gone) => self.stage.networks_on(),
+                Ok(Event::Gone) => {
+                    self.stage.networks_on();
+                    // Nor to end a highlight.
+                    let _ = self.stage.act(Do::Over(Vec::new()), now_us());
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     // Clients see what is wrong.
                     let now = now_us();
@@ -1497,7 +1501,7 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         Request::Ask(_) | Request::Follow(_) | Request::Show(_) => return Ok(()),
         Request::Set { .. } | Request::SetBatch(_) => (may.values, "values"),
         Request::Do(Do::Blackout(_) | Do::Master(_) | Do::Submaster(..)) => (may.master, "master"),
-        Request::Do(Do::Edit(_) | Do::Stop)
+        Request::Do(Do::Edit(_) | Do::Over(_) | Do::Stop)
         | Request::Plugins(_)
         | Request::ShowFile(_)
         | Request::Playing(_)

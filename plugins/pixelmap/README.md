@@ -2,6 +2,55 @@
 
 Install the plugin folder (or ZIP containing it, via Lumora's Plugins menu) and turn it on with `plugin pixelmap on`. Add **Pixel mapping** from the canvas's Plugins group. CPU requires only Python 3.9+ (optional GPU setup below); the engine connection is loopback, uses the plugin's granted Values right and never sends DMX itself.
 
+## Pixel nodes
+
+Apply a CPU mapping first. Open Pixel nodes, choose New or an existing node
+layer, then add boxes. Drag the title to move a box and choose input IDs
+from its menus. Edit parameters in the JSON below the graph. The last row
+is the output. For a colour blend add two colours, gradient, wave and mix.
+Choose the two colours and wave for the mix inputs. The preview uses local
+time and full unset variables. Apply writes the same nodes array to the
+mapping and disarms output. Box positions are local to the editor.
+There are at most 32 nodes per layer and no cycles. The CPU workers use
+the same time, tempo and effect variable levels as the host.
+
+## NatNet tracking
+
+Choose NatNet 3.1 in the part and match that bitstream in Motive. The data
+packet does not advertise a version. Other configured versions and layouts
+are rejected. Stream rigid bodies only. Disable marker sets, unlabelled and
+labelled markers, skeletons, force plates and devices. Bind decimal IDs
+0–65535. Enter the local interface and sender IPv4, port (usually 1511)
+and multicast group or blank for unicast. Invalid or untracked bodies do
+not renew the lease. See [OptiTrack documentation](https://docs.optitrack.com/v3.1/developer-tools/natnet-sdk/natnet-4.0).
+Only synthetic packets tested. No vendor library or sample code is included.
+
+## OSC tracking
+
+Choose OSC under External position tracking. Set the local IPv4 interface,
+permitted sender and unicast port. A pattern such as `/tracker/{id}/xyz`
+matches one marker ID. Send a single OSC message per marker with three
+float, double or integer coordinates in metres. All selected markers must
+arrive within 200 ms. Bundles are ignored. Tracking transform, expiry and
+rearming are shared with PSN. Tested with synthetic messages only.
+
+## Moving zones and scenery
+
+With CPU rendering, use Moving zones and scenery to set a layer's ball radius
+or box half-sizes and an inward soft edge, in metres. Layer numbers start at 1.
+Use a placed fixture ID for a desk target or bind a tracker alias with
+`"tracking":{"spot":"201"}`. Set zones, room, on_loss and fade_seconds inside tracking_transform. The room defaults to a metre cube. For a larger
+space set e.g. `"room":{"origin":[-5,-5,0],"span":10}`.
+For a two-pixel strip on scenery set
+`"scenery":{"target":"cart","heading":"front","offsets":[[0,0,0],[1,0,0]]}`
+beside its targets. Bind both points. The vector from cart to front turns
+the local X axis about Z. Avoid coincident heading points.
+Apply, start the relevant receiver or desk placement feed, then arm.
+On external tracker expiry the mapping releases by default. Choose hold
+for the last pose or fade for a fade to black before release
+(`"fade_seconds":1` by default). Explicit stop releases immediately.
+Tests use simulated movement only.
+
 ## Mapping
 
 Choose an RGB fixture from the patch catalogue, use Cell 0 for its whole-fixture RGB or select a consecutive range of independently addressed RGB cells, and add a strip/grid. Adjust the JSON and press **Validate & apply mapping**. The mapped positions are normalized XYZ coordinates, independent of DMX addresses. For example, after replacing `stable-led-id` and the optional type name with the identities from your own patch:
@@ -55,6 +104,15 @@ Choose a local UDP port (default 9462), then explicitly **Start receiver**. Copy
 ```
 
 Replace the token with the current template token, choose one random 32-character lowercase hexadecimal publisher ID per sender session, and increment the safe-integer sequence for each fresh snapshot. Marker IDs and order must exactly match the template. The renderer polls at roughly 40 Hz, with bounded receive work; use 10–30 Hz fresh snapshots rather than flooding. Complete new snapshots are required at least every 1.25 seconds. A missing marker, stale owner stream, invalid current-owner snapshot, overload, stop or mapping/rig change releases output and closes the receiver. Start a new receiver and explicitly arm again. Local JSON opens no LAN socket. For PSN directly, use the separate PSN 2.x mode below; NatNet, OSC or other trackers still require a compatible local adapter. No physical tracker has been tested. There is no automatic output and there is no persisted source token, port or sample.
+
+## Send PSN 2.02
+
+Off by default. Start placement tracking, then choose the local IPv4 card,
+destination and UDP port under Send desk positions. Map fixture IDs to
+decimal marker strings, for example `{"unit":"201"}`. Enable only on the
+computer controlling live output. The engine is queried before each send.
+Only fresh desk placement rows are eligible. No external tracker feed is
+forwarded. Stop sending clears the session command. Verified on loopback only.
 
 ## Native PSN 2.x input
 
@@ -158,3 +216,39 @@ stops the decoder and releases the output. Pause holds the current frame.
 Choose Loop before Play. Play / Jump restarts at the specified seconds and
 requires arming again. Pause holds the picture. Stop, end of file or decoder
 loss releases output. Paths and playback commands are session-only.
+
+### Live sources
+Choose File or live via ffmpeg, or Named sources for up to four inputs
+(127 × 127 each). Apply the mapping first. Use List cameras and select a
+device (AVFoundation on macOS, DirectShow on Windows, V4L2 on Linux), or
+choose Network and type a plain rtsp://host/path, srt://host:port or
+udp://host:port address. Press Play to connect and arm separately.
+Do not enter passwords. Credentials, query parameters and fragments are
+rejected before launch. The address field is masked. Devices and URLs do
+not belong to saved mappings. Live reads replace the previous frame and
+do not queue for display. Stop before changing inputs.
+
+### Shared pictures
+Install syphon-python==0.2.0 on macOS 12+ with Python 3.10+ or
+SpoutGL==0.1.2 on Windows with Python 3.11+ in the plugin Python environment. Apply a file
+or named stream layer. Choose Syphon / Spout, List shared pictures, select
+the running sender, then Play. Choose up to 256 × 256 (127 × 127 in named
+mode). The input must be an 8-bit RGBA or BGRA texture up to 4096 per side.
+If a sender publishes no new frame for 1.25 seconds, its picture expires.
+Use a sender that publishes continuously, even for a still picture. Stop
+and playback errors keep the list. Choose Play again to restart. Listing
+again requires a new selection so a reordered list cannot substitute a sender.
+Other inputs
+work without either package. Tested with simulated senders only.
+
+### [NDI®](https://ndi.video/) reception on desktop computers
+NDI® is a registered trademark of Vizrt NDI AB.
+
+Install the vendor runtime separately. Set LUMORA_NDI_LIBRARY to the absolute
+path of the installed runtime library. Apply a stream layer, choose the NDI
+input and press Find NDI senders to discover for three seconds. Select a
+sender and press Play. Only the chosen source is received. Stop releases the
+picture. A missing runtime leaves other inputs available. No SDK, runtime or
+tools are distributed. See the [vendor terms](https://docs.ndi.video/all/developing-with-ndi/sdk/licensing)
+before deployment, especially for fixed-purpose hardware. Only a simulated
+runtime has been tested.

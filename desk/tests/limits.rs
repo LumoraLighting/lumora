@@ -186,6 +186,12 @@ const LINES: &[(&str, &[&str])] = &[
     ("clear", &["clear"]),
     ("home [ATTRIBUTE]", &["home", "home dimmer", "home cyan"]),
     ("sneak [SECONDS]", &["sneak", "sneak 1"]),
+    (
+        "highlight [on|off]",
+        &["highlight", "highlight on", "highlight off"],
+    ),
+    ("remdim [on|off]", &["remdim", "remdim on", "remdim off"]),
+    ("select all of them", &["select all of them"]),
     ("gel BOOK NUMBER", &["gel Examples EX1", "gel Examples EX3"]),
     ("gel check BOOK NUMBER", &["gel check Examples EX1"]),
     ("gel blend PERCENT", &["gel blend 30"]),
@@ -624,6 +630,14 @@ const LINES: &[(&str, &[&str])] = &[
         ],
     ),
     ("renumber CUE FREE", &["renumber 1 3"]),
+    (
+        "copy cue CUE [thru CUE] FREE",
+        &["copy cue 1 9", "copy cue 1 thru 2 9"],
+    ),
+    (
+        "copy cue CUE [thru CUE] to FREE [LIST]",
+        &["copy cue 1 to 9", "copy cue 1 to 9 2"],
+    ),
     (
         "renumber cue|list|group|preset|macro|master NUMBER FREE",
         &[

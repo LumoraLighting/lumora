@@ -2409,6 +2409,9 @@ fn desk(
             for news in runner.recording_news() {
                 println!("{news}");
             }
+            if let Err(e) = runner.watch_highlight(0) {
+                println!("error: {e}");
+            }
             for news in runner.watch_networks() {
                 println!("{news}");
             }
