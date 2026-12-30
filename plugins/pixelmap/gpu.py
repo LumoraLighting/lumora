@@ -16,6 +16,11 @@ else:
     from media_ingest import MAX_BYTES, MAX_SIDE
 
 
+if __package__:
+    from . import shader
+else:
+    import shader
+
 SHADER = """
 struct Point {
     xyz: vec3<f32>, enabled: u32,
@@ -91,8 +96,10 @@ class Compositor:
             if adapter is None:
                 raise RuntimeError("no adapter")
             self.device = device = adapter.request_device_sync()
+            self.custom = [i for i,l in enumerate(layers) if l.kind=="shader"]
+            code = shader.program(SHADER,layers) if self.custom else SHADER
             self.pipeline = device.create_compute_pipeline(
-                layout="auto", compute={"module": device.create_shader_module(code=SHADER),
+                layout="auto", compute={"module": device.create_shader_module(code=code),
                                         "entry_point": "main"})
             usage = wgpu.BufferUsage
             point_buffer = device.create_buffer(size=count * 32, usage=usage.STORAGE | usage.COPY_DST)
@@ -123,10 +130,10 @@ class Compositor:
                     raster_slot = slot
                     slot += 1
                 packed_layers.append(struct.pack("<9f7I", *l.a, *l.b, l.opacity,
-                    {"solid": 0, "gradient": 1, "checker": 2, "band": 2, "raster": 3, "stream": 3}[l.kind],
+                    {"solid": 0, "gradient": 1, "checker": 2, "band": 2, "raster": 3, "stream": 3, "shader": 4}[l.kind],
                     l.axis, ("over", "add", "multiply", "max").index(l.blend), raster_slot, offset, size, 0))
             packed = b"".join(packed_layers)
-            layer_buffer = device.create_buffer_with_data(data=packed, usage=usage.STORAGE)
+            layer_buffer = device.create_buffer_with_data(data=packed, usage=usage.STORAGE | usage.COPY_DST)
             self.buffers.append(layer_buffer)
             result_buffer = device.create_buffer(size=count * 16, usage=usage.STORAGE | usage.COPY_SRC)
             self.buffers.append(result_buffer)
@@ -146,6 +153,10 @@ class Compositor:
         except Exception:
             self.close()
             raise
+
+    def clock(self,seconds,tempo):
+        for i in self.custom:
+            self.device.queue.write_buffer(self.buffers[1],64*i+16,struct.pack("<ff",seconds,tempo))
 
     def compose(self, rows, media_rows=None, source=None):
         if len(rows) != self.count:

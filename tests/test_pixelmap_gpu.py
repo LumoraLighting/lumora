@@ -56,6 +56,34 @@ class FakeGPU:
 
 
 class GPUSessionTests(unittest.TestCase):
+    def test_shader_permission_and_timeout_release(self):
+        from unittest.mock import patch
+        rig,mapping = rig_and_mapping(1)
+        mapping["layers"] = [{"kind":"shader","expression":"vec4f(place, time)"}]
+        settings = {"mapping":mapping}
+        session = Session()
+        with patch("plugins.pixelmap.gpu.shader.Worker") as worker:
+            state = session.step(settings,rig,0)[2]
+            worker.assert_not_called()
+            self.assertTrue(state["shader"])
+            settings["_session_shader"] = state["shader"]
+            worker.return_value.compose.return_value = [(1.,0.,0.,0.)]
+            state = session.step(settings,rig,.1)[2]
+            settings["_session_arm"] = state["arm"]
+            session.accepted(session.step(settings,rig,.2)[1])
+            self.assertTrue(session.held)
+            worker.return_value.compose.side_effect = TimeoutError()
+            change,wanted,state = session.step(settings,rig,.3)
+            self.assertFalse(wanted)
+            self.assertTrue(change["Set"]["gone"])
+            self.assertNotEqual(state["shader"],settings["_session_shader"])
+            worker.return_value.close.assert_called_once()
+            for expression in ("loop {}", "while(true){}", "textureLoad(x)", "vec4f("):
+                mapping["layers"][0]["expression"] = expression
+                with self.assertRaises(ValueError):
+                    make_plan(mapping,rig)
+
+
     def test_cpu_default_no_device_and_invalid_selection(self):
         rig, mapping = rig_and_mapping()
         mapping.pop("renderer")
@@ -260,6 +288,27 @@ class RealGPUComputeTests(unittest.TestCase):
                                         for a,b in zip(x[3:],y[3:])))
             finally:
                 backend.close()
+
+    def test_shader_in_child_and_invalid_wgsl(self):
+        rig,mapping = rig_and_mapping(1)
+        mapping["types"] = {}
+        for expression,valid in (("vec4f(values.x, time, tempo / 240.0, place.x)",True),("vec4f(1.0, 0.0)",False)):
+            mapping["layers"] = [{"kind":"shader","expression":expression,"values":[1,0,0,0]}]
+            session = Session()
+            try:
+                settings = {"mapping":mapping,"_look":{"tempo":12000}}
+                state = session.step(settings,rig,0)[2]
+                settings["_session_shader"] = state["shader"]
+                state = session.step(settings,rig,.25)[2]
+                if valid:
+                    self.assertEqual(state["renderer"]["effective"],"gpu")
+                    self.assertEqual(state["preview"][0][3:],[255,63,127])
+                else:
+                    self.assertFalse(state["armed"])
+                    self.assertTrue(state["shader"])
+            finally:
+                session.close()
+
 
     def test_follow_and_spectra_keep_cpu_encoding(self):
         rig = [{"id":"rgb", "number":1, "kind":"RGB", "attributes":["cyan","magenta","yellow","amber","pan"],
