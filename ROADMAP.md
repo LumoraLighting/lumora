@@ -307,7 +307,10 @@ Before step 15, so that the pages for sound are made in the new look from the st
 18. **Ready for a real show** (#598). Done when a tour show can be taken to a venue with other lamps, put right there and run, with what a desk needs for that.
    - What a show needs first: lamps that hang the other way, park, gobos and colours by name, another type of lamp and clone without losing the show, blind, and paper.
    - Then house and tour: DMX in, parts of other shows, versions for venues, finding where lamps hang, followspots and RDM. Boxes for DMX over USB are left out (maintainer, 2026-12-30).
-   - The installer is planned after this step.
+
+19. **An app for the Mac** (#608). Done when someone who has never used a terminal can download Lumora, open it, make a show and turn sending on.
+   - An app for Apple silicon with Python and ffmpeg inside, a start page, sending turned on from the page, and a file to download that GitHub builds and tries.
+   - Later: Windows, Macs with Intel, and signing with an Apple Developer account.
 
 ### G. Sound, video and pixels
 
