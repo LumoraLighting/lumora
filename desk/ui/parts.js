@@ -5009,6 +5009,7 @@ const parts = {
           if (!dot) {
             dot = make("button");
             dot.type = "button";
+            dot.dataset.keys = "Delete Backspace"; // also with the program keys
             dot.addEventListener("keydown", (event) => key(event, i));
             well.append(dot);
           }
