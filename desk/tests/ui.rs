@@ -878,3 +878,436 @@ fn the_fader_of_a_designer_changes_what_is_previewed() {
     assert_eq!(at(0), brightest);
     std::fs::remove_dir_all(home).unwrap();
 }
+
+fn luminance(name: &str) -> f64 {
+    let css = include_str!("../ui/theme.css");
+    let prefix = format!("--{name}: #");
+    let hex = css
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let channel = |i| {
+        let v = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+}
+
+/// That `ink` can be read on `paper`, two colours of theme.css.
+fn readable(ink: &str, paper: &str) {
+    let a = luminance(ink);
+    let b = luminance(paper);
+    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    assert!(ratio >= 4.5, "{ink} on {paper}: {ratio}");
+}
+
+#[test]
+fn canvas_theme_has_readable_text() {
+    for ink in ["text", "muted", "held", "up", "down", "unchanged", "next"] {
+        for paper in [
+            "ground", "well", "panel", "heading", "button", "line", "live", "dark",
+        ] {
+            readable(ink, paper);
+        }
+    }
+    for (ink, paper) in [
+        ("on-go", "go"),
+        ("on-held", "held"),
+        ("on-next", "next"),
+        ("go", "panel"),
+    ] {
+        readable(ink, paper);
+    }
+}
+
+const BASE: &str = include_str!("../ui/base.css");
+const CANVAS: &str = include_str!("../ui/canvas.css");
+/// The pages of parts that plugins have, which get theme.css and base.css.
+const PLUGIN_PAGES: [&str; 7] = [
+    include_str!("../../plugins/breathe/breath.html"),
+    include_str!("../../plugins/cues/buttons.html"),
+    include_str!("../../plugins/cues/cue.html"),
+    include_str!("../../plugins/cues/now.html"),
+    include_str!("../../plugins/pixelmap/map.html"),
+    include_str!("../../plugins/pixelmap/nodes.html"),
+    include_str!("../../plugins/reference-media/media.html"),
+];
+
+/// The style sheet, and that in the plugin pages.
+fn styles() -> impl Iterator<Item = &'static str> {
+    let pages = PLUGIN_PAGES.iter().map(|page| {
+        let (_, rest) = page.split_once("<style>").unwrap();
+        rest.split_once("</style>").unwrap().0
+    });
+    [BASE, CANVAS].into_iter().chain(pages)
+}
+
+/// The selector and what it declares, of each rule. Of `@media` the rules inside.
+fn rules(css: &str) -> Vec<(String, Vec<(&str, &str)>)> {
+    let mut bare = String::new();
+    let mut rest = css;
+    while let Some((before, comment)) = rest.split_once("/*") {
+        bare.push_str(before);
+        rest = comment.split_once("*/").unwrap().1;
+    }
+    bare.push_str(rest);
+    let bare: &'static str = bare.leak();
+    bare.split('}')
+        .filter_map(|block| {
+            let (selector, body) = block.rsplit_once('{')?;
+            let selector = selector.rsplit('{').next().unwrap().trim();
+            let declared = body
+                .split(';')
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim(), value.trim()))
+                .collect();
+            Some((selector.to_string(), declared))
+        })
+        .collect()
+}
+
+#[test]
+fn canvas_colours_are_put_together_readably() {
+    // What is bright, so that the ink of the ground around it cannot be read on it.
+    const BRIGHT: [&str; 5] = ["chosen", "next", "go", "held", "text"];
+    // These have no words, or keep the ink of `.go`, which is checked below.
+    const NO_INK: [&str; 8] = [
+        ".corner",
+        ".pad i",
+        ".speed .light.on",
+        ".music .level i",
+        ".curve button",
+        ".go:active",
+        "#dot",
+        ".playline",
+    ];
+    let name = |value: &'static str| {
+        let word = value.strip_prefix("var(--")?.split(')').next()?;
+        Some(if word == "chosen" { "next" } else { word })
+    };
+    for css in styles() {
+        for (selector, declared) in rules(css) {
+            let of = |wanted: &[&str]| {
+                let found = declared.iter().rev().find(|(n, _)| wanted.contains(n));
+                found.and_then(|(_, value)| name(value))
+            };
+            let paper = of(&["background", "background-color"]);
+            let Some(paper) = paper else { continue };
+            match of(&["color"]) {
+                Some(ink) => readable(ink, paper),
+                None => assert!(
+                    !BRIGHT.contains(&paper)
+                        || NO_INK.contains(&selector.as_str())
+                        || selector.ends_with("-thumb"),
+                    "{selector}: words on {paper} without an ink of their own"
+                ),
+            }
+        }
+    }
+    readable("on-go", "text");
+    for (selector, declared) in rules(CANVAS) {
+        let off = selector.contains(".off") || selector.contains(".lack");
+        let drawn = selector.contains(" i") || selector.contains("input[type=range]");
+        assert!(
+            !off || drawn || declared.iter().all(|(name, _)| *name != "opacity"),
+            "{selector}: words that are off must stay readable"
+        );
+    }
+    // What is inside a selected or hovered row does not keep its own quiet ink,
+    // and by hand stays marked on a selected unit.
+    for rule in [
+        ".find li[aria-selected=true] :is(span, em) { color: inherit; }",
+                ":is(.cues .on, .object.on, .choose[aria-pressed=true], .sheet .on, .sheet .reached) :is(span, small, .note, .level) { color: inherit; }",
+        ".unit.held[aria-pressed=true] .level { padding: 0 2px; background: var(--held); color: var(--on-held); }",
+        ".act:is(.live, .down) small { color: inherit; }",
+    ] {
+        assert!(CANVAS.contains(rule), "{rule}");
+    }
+}
+
+#[test]
+fn canvas_and_plugin_parts_have_the_look() {
+    // Colours that stand for light are not part of the look and stay in the
+    // scripts: those of the emitters and the first one of the colour field in
+    // parts.js, what is mixed from the values on the output, and the white
+    // letters that pixelmap makes into a picture for the lamps.
+    for css in styles() {
+        for (selector, declared) in rules(css) {
+            for (name, value) in declared {
+                let words: Vec<&str> = value
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '#' && c != '-')
+                    .collect();
+                let hex = words.iter().any(|w| {
+                    w.strip_prefix('#')
+                        .is_some_and(|w| w.chars().all(|c| c.is_ascii_hexdigit()))
+                });
+                assert!(
+                    !hex && !value.contains("rgb(")
+                        && !value.contains("hsl(")
+                        && !words.contains(&"white")
+                        && !words.contains(&"black"),
+                    "{selector}: {name}: {value}"
+                );
+                if name.ends_with("radius") {
+                    // A circle is a shape and not a corner.
+                    assert!(
+                        value == "50%"
+                            || value
+                                .split_whitespace()
+                                .all(|w| w == "0" || w == "2px" || w.starts_with("var(--round")),
+                        "{selector}: {name}: {value}"
+                    );
+                }
+            }
+        }
+    }
+    for page in PLUGIN_PAGES {
+        for script in [
+            "Style=\"#",
+            "Style = \"#",
+            "\"stroke\",\"#",
+            "background=\"#",
+        ] {
+            assert!(
+                page.matches(script).count() == page.matches(&format!("{script}fff\"")).count(),
+                "a colour in a script: {script}"
+            );
+        }
+    }
+    // Dense is the rows of theme.css and Roomy larger ones. The choice is kept
+    // in the browser and told to the plugin parts, and the track sheet counts
+    // with the height of a row.
+    let canvas = include_str!("../ui/canvas.js");
+    for part in [
+        "localStorage.getItem(rowKey)",
+        "localStorage.setItem(rowKey",
+        "querySelectorAll(\"iframe.frame\").forEach(sendRows)",
+    ] {
+        assert!(canvas.contains(part), "{part}");
+    }
+    assert!(include_str!("../ui/part.js").contains("dataset.rows = event.data.rows"));
+    assert!(include_str!("../ui/track.js").contains("getPropertyValue(\"--press\")"));
+}
+
+const THEME: &str = include_str!("../ui/theme.css");
+
+/// What the last rule with just this selector gives for `name`.
+fn declared(css: &'static str, selector: &str, name: &str) -> &'static str {
+    rules(css)
+        .into_iter()
+        .filter(|(s, _)| s == selector)
+        .flat_map(|(_, declared)| declared)
+        .filter(|(n, _)| *n == name)
+        .map(|(_, value)| value)
+        .next_back()
+        .unwrap_or_else(|| panic!("{selector} has no {name}"))
+}
+
+#[test]
+fn canvas_look_is_as_specified() {
+    for (name, value) in [
+        ("ground", "#0b0c0e"),
+        ("panel", "#16181b"),
+        ("heading", "#212429"),
+        ("button", "#2f3338"),
+        ("line", "#34373d"),
+        ("text", "#f1f2f3"),
+        ("muted", "#b9bdc4"),
+        ("next", "#f2c230"),
+        ("chosen", "var(--next)"),
+        ("on-next", "#2c1d00"),
+        ("go", "#3fae6b"),
+        ("held", "#ff8a7f"),
+        ("up", "#74b9ff"),
+        ("down", "#62d58d"),
+        ("unchanged", "#d9a3d4"),
+        ("round", "2px"),
+        ("round-panel", "var(--round)"),
+        ("size", "13px"),
+        ("press", "22px"),
+        ("heading-height", "24px"),
+        (
+            "font",
+            "\"Avenir Next Condensed\", Bahnschrift, \"Arial Narrow\", \
+             \"Liberation Sans Narrow\", system-ui, sans-serif",
+        ),
+    ] {
+        assert_eq!(
+            declared(THEME, ":root", &format!("--{name}")),
+            value,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        declared(THEME, ":root[data-rows=\"roomy\"]", "--press"),
+        "36px"
+    );
+    // And that the values are what the page is made with.
+    for (css, selector, name, value) in [
+        (
+            BASE,
+            ":root",
+            "font",
+            "var(--weight) var(--size)/1.2 var(--font)",
+        ),
+        (BASE, ":root", "font-variant-numeric", "tabular-nums"),
+        (BASE, "body", "color", "var(--text)"),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "background",
+            "var(--button)",
+        ),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "border",
+            "1px solid var(--line)",
+        ),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "border-radius",
+            "var(--round)",
+        ),
+        (
+            BASE,
+            "button, input, select, textarea",
+            "min-height",
+            "var(--press)",
+        ),
+        (
+            BASE,
+            "button[aria-pressed=true], button[aria-pressed=true]:disabled",
+            "background",
+            "var(--chosen)",
+        ),
+        (
+            BASE,
+            "button[aria-pressed=true], button[aria-pressed=true]:disabled",
+            "color",
+            "var(--on-next)",
+        ),
+        (CANVAS, "body", "background", "var(--ground)"),
+        (CANVAS, ".part", "background", "var(--panel)"),
+        (CANVAS, ".part", "border-radius", "var(--round-panel)"),
+        (CANVAS, ".part > h2", "background", "var(--heading)"),
+        (CANVAS, ".part > h2", "height", "var(--heading-height)"),
+        (CANVAS, ".part > h2", "line-height", "var(--heading-height)"),
+        (CANVAS, ".part > h2", "white-space", "nowrap"),
+        (CANVAS, ".sheet .line", "height", "var(--press)"),
+        (CANVAS, ".sheet .line", "background", "var(--heading)"),
+        (CANVAS, ".go", "background", "var(--go)"),
+        (CANVAS, ".fader.held span", "color", "var(--held)"),
+        (
+            CANVAS,
+            ".find li[aria-selected=true]",
+            "background",
+            "var(--chosen)",
+        ),
+        (CANVAS, ".find li:hover", "background", "var(--button)"),
+        (
+            BASE,
+            "button.held[aria-pressed=true]:not(.unit)",
+            "background",
+            "var(--held)",
+        ),
+        (
+            BASE,
+            "button[aria-pressed=true]:disabled",
+            "outline",
+            "1px dashed var(--on-next)",
+        ),
+        (
+            CANVAS,
+            ".bar [aria-pressed=true]",
+            "background",
+            "var(--chosen)",
+        ),
+        (
+            CANVAS,
+            ".plan-unit[aria-pressed=true] b",
+            "background",
+            "var(--chosen)",
+        ),
+        (
+            CANVAS,
+            ".unit[aria-pressed=true] .label",
+            "background",
+            "var(--chosen)",
+        ),
+        (CANVAS, ".cues button", "background", "var(--heading)"),
+        (CANVAS, ".find li", "background", "var(--heading)"),
+        (CANVAS, ".sheet .cue", "background", "var(--heading)"),
+        (
+            CANVAS,
+            ".fixture-sheet-grid td",
+            "background",
+            "var(--heading)",
+        ),
+        (
+            CANVAS,
+            ".setlist-songs button",
+            "background",
+            "var(--heading)",
+        ),
+        (CANVAS, ".calendar-pick", "background", "var(--heading)"),
+        (
+            CANVAS,
+            ".editor .chart .picked",
+            "background",
+            "var(--chosen)",
+        ),
+        (CANVAS, ".editor .chart .picked", "color", "var(--on-next)"),
+    ] {
+        assert_eq!(declared(css, selector, name), value, "{selector}: {name}");
+    }
+}
+
+/// Rows are 19 to 24 px. These have two lines and may be higher, as may the
+/// rows of the timecode tracks, which have a clock: a cue list with its fader
+/// in Cue lists, and the header of Cue times. step12-browser.cjs measures the
+/// rows of one line, and forces what is selected on all parts.
+#[test]
+fn canvas_selected_is_yellow() {
+    // On, held or on stage, which have colours of their own, and the colour of
+    // a mark, which is the button itself.
+    const OTHER: [&str; 6] = ["go", "held", "live", "heading", "dark", "mark"];
+    for (selector, declared) in rules(CANVAS).into_iter().chain(rules(BASE)) {
+        let selects = [
+            "[aria-pressed=true]",
+            "[aria-selected=true]",
+            "[aria-current=\"true\"]",
+            "[aria-current]",
+            ".picked",
+        ];
+        if !selects.iter().any(|s| selector.contains(s)) || selector.contains(".row.picked") {
+            continue;
+        }
+        for (name, value) in declared {
+            if name == "background" || name == "background-color" {
+                let paper = value.strip_prefix("var(--").unwrap_or(value);
+                let paper = paper.split([',', ')']).next().unwrap();
+                assert!(
+                    paper == "chosen" || OTHER.contains(&paper),
+                    "{selector}: {value} where what is selected is yellow"
+                );
+            }
+        }
+    }
+    // The rule that all pressed buttons get is not taken back for these.
+    for part in [".tags", ".picks", ".gels", ".designer"] {
+        for (selector, declared) in rules(CANVAS) {
+            assert!(
+                !selector.contains(part)
+                    || !selector.contains("aria-pressed=true")
+                    || declared.iter().all(|(_, v)| !v.contains("--text")),
+                "{selector}"
+            );
+        }
+    }
+}

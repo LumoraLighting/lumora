@@ -60,6 +60,10 @@ const lumora = (() => {
   });
   addEventListener("message", (event) => {
     if (event.source !== parent || event.data?.lumora !== 1) return;
+    if (event.data.rows === "dense" || event.data.rows === "roomy") {
+      document.documentElement.dataset.rows = event.data.rows;
+      return;
+    }
     now = { ...now, ...event.data.now };
     heard();
   });

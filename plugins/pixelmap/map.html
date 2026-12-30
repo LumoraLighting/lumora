@@ -2,14 +2,14 @@
   body { display: grid; grid-template-rows: auto minmax(100px, 1fr) auto auto auto minmax(100px, 1fr) auto; gap: var(--gap); }
   #distributedControls[hidden],#psnOptions[hidden] {display:none!important;}
   .row {display:flex; align-items:center; gap:8px; flex-wrap:wrap}
-  canvas {width:100%;height:100%; min-height:100px;background:#111;border-radius:4px;}
-  textarea {width:100%;height:100%;font-family:monospace;font-size:12px;resize:none;}
+  canvas {width:100%;height:100%; min-height:100px;background:var(--dark);border-radius:var(--round);}
+  textarea {width:100%;height:100%;font-family:monospace;resize:none;}
   label {display:flex;gap:6px;align-items:center;}
   select {min-width:100px;max-width:220px}
   input[type=number] {width:70px}
   #status {overflow-wrap:anywhere;}
   #nativeMedia[hidden],#browserMedia[hidden] {display:none!important}
-  #sourceVideo {max-width:180px;max-height:90px;background:#111;}
+  #sourceVideo {max-width:180px;max-height:90px;background:var(--dark);}
   #arm[aria-pressed=true] {background:var(--go);color:var(--on-go)}
 </style>
 <div><div class="row"><strong>Pixel output</strong><span id="status" role="status">Waiting for pixelmap</span>
@@ -744,28 +744,29 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     const canvas=$("preview"), w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight), ratio=Math.min(devicePixelRatio||1,2);
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);}
     const ctx=canvas.getContext("2d");ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
-    ctx.strokeStyle="#444";ctx.strokeRect(12,12,Math.max(1,w-24),Math.max(1,h-24));
+    const ink=name=>getComputedStyle(canvas).getPropertyValue(name).trim();
+    ctx.strokeStyle=ink("--line");ctx.strokeRect(12,12,Math.max(1,w-24),Math.max(1,h-24));
     const [a,b,c]=axesFor($("projection").value);
     const project=p=>[12+p[a]*Math.max(1,w-24),12+(1-p[b])*Math.max(1,h-24)];
     for(const point of shows?.preview??[]){
       const [px,py]=project(point),z=point[c],[r,g,blue]=point.slice(3);
       ctx.beginPath();ctx.arc(px,py,Math.max(3,Math.min(12,6+z*4)),0,Math.PI*2);
-      ctx.fillStyle="rgb("+r+","+g+","+blue+")";ctx.fill();ctx.strokeStyle="#777";ctx.stroke();
+      ctx.fillStyle="rgb("+r+","+g+","+blue+")";ctx.fill();ctx.strokeStyle=ink("--muted");ctx.stroke();
     }
     // Explicit draft geometry is visibly separate from the last engine preview.
     if(dirty||path){
       let draft=[];
       try{draft=(JSON.parse(editor.value).strips??[]).flatMap(s=>s.points??[]);}catch{}
-      ctx.strokeStyle="#f0c275";ctx.lineWidth=1.5;
+      ctx.strokeStyle=ink("--next");ctx.lineWidth=1.5;
       for(const point of draft){
         if(!Array.isArray(point)||point.length!==3||!point.every(Number.isFinite))continue;
         const [x,y]=project(point);ctx.strokeRect(x-4,y-4,8,8);
       }
     }
     if(path?.length){
-      ctx.strokeStyle="#62c9d6";ctx.beginPath();
+      ctx.strokeStyle=ink("--go");ctx.beginPath();
       path.forEach((point,i)=>{const [x,y]=project(point);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});
-      ctx.stroke();ctx.fillStyle="#62c9d6";
+      ctx.stroke();ctx.fillStyle=ink("--go");
       for(const point of path){const [x,y]=project(point);ctx.fillRect(x-3,y-3,6,6);}
     }
   }
