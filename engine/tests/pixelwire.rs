@@ -55,6 +55,20 @@ fn same_picture_and_release_on_disconnect_cut_wrong_map_and_patch() {
         assert_eq!(stage.frames(), original.frames());
         let mut next = full.clone();
         next[60] = 2;
+        // Runner::set_id sends this edit when saving the current show.
+        stage
+            .act(
+                Do::Edit(Box::new(Edit {
+                    show: Some("saved".into()),
+                    ..Default::default()
+                })),
+                1,
+            )
+            .unwrap();
+        stage.apply_pixels(1, "pixel", &next).unwrap();
+        stage.tick(1).unwrap();
+        assert_eq!(stage.frames(), original.frames());
+        next[60] = 3;
         match failure {
             0 => stage.leave(1).unwrap(),
             1 => {

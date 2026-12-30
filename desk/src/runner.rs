@@ -88,14 +88,15 @@ use crate::typical;
 use crate::users;
 use crate::web::OutsideAsk;
 use crate::why;
+use crate::words::Taken;
 
 const APP: &str = "app NAME look, play or change lets a program in. app NAME key, app NAME remove, app all on or app all off";
 const PLUGIN: &str = "plugin NAME on or off for an installed one, remove for one of your own. For another: plugin NAME, and what it may do: play, values, master, or look";
 
 /// Commands that depend on the effects in the cues that are playing.
-const EFFECTS: [&str; 15] = [
-    "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed", "beats",
-    "spread", "stop", "offset", "size", "follow",
+const EFFECTS: [&str; 16] = [
+    "home", "effect", "wave", "ramp", "step", "chase", "circle", "steps", "smooth", "speed",
+    "beats", "spread", "stop", "offset", "size", "follow",
 ];
 
 /// What a show must be like to be opened with a patch, apart from what
@@ -811,8 +812,8 @@ impl Watch {
 }
 
 /// Whether a user on the network with this right may give this command.
-fn may_do(name: &str, right: Right, line: &str) -> Result<(), String> {
-    match apps::needs(line)? {
+fn may_do(name: &str, right: Right, line: &str, taken: &Taken) -> Result<(), String> {
+    match apps::needs_beside(line, taken)? {
         needs if needs <= right => Ok(()),
         needs => Err(format!(
             "this needs the right to {}, and {name} may only {}",
@@ -864,9 +865,9 @@ fn no_light(job: &Waiting) -> String {
 /// Whether an input may have this done for it by a macro or a song: what a
 /// macro can be given, and nothing with files, programs or where the light is
 /// sent.
-fn input_may(line: &str) -> bool {
+fn input_may(line: &str, taken: &Taken) -> bool {
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    actions::is_step(&line) && apps::needs(&line).is_ok()
+    actions::is_step_beside(&line, taken) && apps::needs_beside(&line, taken).is_ok()
 }
 
 /// The most blocks and samples of the sound that are taken in at a time, so
@@ -2054,6 +2055,11 @@ impl Runner {
     }
 
     /// Run one command line. Operator compounds are applied atomically.
+    /// See [`crate::words::Taken`].
+    pub(crate) fn taken(&self) -> Taken {
+        self.editor.taken_names()
+    }
+
     pub fn command(&mut self, line: &str, now_us: i64) -> Result<Reply, String> {
         self.command_words(line, now_us, true)
     }
@@ -2066,7 +2072,7 @@ impl Runner {
                 this.one(line, now_us)
             }
         };
-        let Some(lines) = crate::words::translate(line)? else {
+        let Some(lines) = crate::words::translate_beside(line, &self.taken())? else {
             return single(self, line);
         };
         if let [one] = lines.as_slice() {
@@ -2728,7 +2734,7 @@ impl Runner {
             line.split_whitespace().next(),
             Some("song" | "calendar" | "outside" | "timeline")
         ) || actions::is_give(&line)
-            || apps::needs(&line).is_err()
+            || apps::needs_beside(&line, &self.taken()).is_err()
         {
             return Err(format!("{by} cannot do {line}"));
         }
@@ -4654,7 +4660,8 @@ impl Runner {
         gesture: Option<u64>,
         lines: &[String],
     ) -> Result<String, String> {
-        let may = |line: &str| may_do(name, right, line);
+        let taken = self.taken();
+        let may = |line: &str| may_do(name, right, line, &taken);
         all_may(lines, &may).map_err(|(_, e)| e)?;
         // Other than those of other users, of the page, programs and macros, so
         // that no undo step holds what two of them did.
@@ -4750,7 +4757,7 @@ impl Runner {
     /// Whether this line can change what can be locked, other than by a macro
     /// or a song.
     fn may_change(&self, line: &str) -> bool {
-        if let Ok(Some(lines)) = crate::words::translate(line) {
+        if let Ok(Some(lines)) = crate::words::translate_beside(line, &self.taken()) {
             if lines.len() > 1 || lines.first().is_some_and(|l| l != line) {
                 return lines.iter().any(|l| self.may_change(l));
             }
@@ -4877,7 +4884,7 @@ impl Runner {
         let by = rest.split_whitespace().next() == Some("by") && self.editor.sets(word);
         let stale = match word {
             // What is sent, with what is set by hand.
-            "select" => self.unsent || set,
+            "select" => rest.trim() != "last" && (self.unsent || set),
             "update" | "snapshot" => self.unsent,
             // What is set by hand is known, but not what a cue has taken.
             "capture" | "aim" => self.unsent || set && !self.look(now_us)?.passed.is_empty(),
@@ -4905,7 +4912,9 @@ impl Runner {
         }
         let may = |line: &Line| {
             let line = self.editor.command_of(line);
-            line.is_ok_and(|line| apps::needs(&line).is_ok_and(|needs| needs <= right))
+            line.is_ok_and(|line| {
+                apps::needs_beside(&line, &self.taken()).is_ok_and(|needs| needs <= right)
+            })
         };
         let parts = self.pages.iter().flat_map(|p| &p.parts);
         let mut there: Vec<_> = parts.map(|p| (&p.kind, &p.text, &p.own)).collect();
@@ -5064,11 +5073,11 @@ impl Runner {
             _ => {}
         }
         // A macro can do more than an entry of the calendar.
-        if self.editor.in_calendar() && apps::needs(line).is_err() {
+        if self.editor.in_calendar() && apps::needs_beside(line, &self.taken()).is_err() {
             return Err(format!("{} cannot do this", self.editor.scheduled()));
         }
         // Also in a show file edited by hand.
-        if self.from_input && !input_may(line) {
+        if self.from_input && !input_may(line, &self.taken()) {
             return Err("an input cannot do this".into());
         }
         match self.command_words(line, now_us, false)? {
@@ -5773,13 +5782,13 @@ impl Runner {
             if command.split_whitespace().next() == Some("song") {
                 return Err(format!("{called}: what a song does cannot start with song"));
             }
-            apps::needs(command).map_err(|_| {
+            apps::needs_beside(command, &self.taken()).map_err(|_| {
                 format!("{called}: a song cannot do anything with files, plugins, other programs or where the light is sent")
             })?;
             if actions::is_give(command) {
                 return Err(format!("{called}: a song cannot give a programmer"));
             }
-            if self.from_input && !input_may(command) {
+            if self.from_input && !input_may(command, &self.taken()) {
                 return Err(format!("{called}: an input cannot do this"));
             }
         }
@@ -6032,11 +6041,17 @@ impl Runner {
     /// `select floor`, which goes by what is sent: effects and offsets move a
     /// beam too, and a paused programmer does not.
     fn select_floor(&mut self, rest: &str, now_us: i64) -> Result<String, String> {
+        if rest.trim() == "last" {
+            return self.editor.select_last();
+        }
         let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
             return Err(ODD.into());
         };
-        self.editor
-            .select_floor(rest, |unit, name| output.get(unit, name))
+        let now = |unit: &str, name: &str| output.get(unit, name);
+        if rest.trim() == "active" {
+            return Ok(self.editor.select_active(now));
+        }
+        self.editor.select_floor(rest, now)
     }
 
     /// Only the person at the computer brings in files.
@@ -6279,7 +6294,15 @@ impl Runner {
         }
         match words.as_slice() {
             ["set", id, attribute, value] => self.editor.delegate_set(id, attribute, value),
-            ["gel", id, text @ ..] if !text.is_empty() => self.editor.delegate_gel(id, &text.join(" ")),
+            ["gel", id, text @ ..] if !text.is_empty() => {
+                self.editor.delegate_gel(id, &text.join(" "), None)
+            }
+            ["blend", id, percent, text @ ..] if !text.is_empty() => {
+                let percent = percent.parse::<u8>().ok().filter(|p| *p <= 100);
+                let percent = percent.ok_or("the fader goes from 0 to 100")?;
+                let blend = Some(f64::from(percent) / 100.0);
+                self.editor.delegate_gel(id, &text.join(" "), blend)
+            }
             ["effect", id, word, ..] if EFFECTS.contains(word) => {
                 // The words after the id, as they were written.
                 let line = rest.split_once(*id).map_or("", |(_, line)| line.trim_start());
@@ -6291,7 +6314,7 @@ impl Runner {
             }
             ["time", id, words @ ..] => self.editor.delegate_time(id, words),
             ["done", id] => self.editor.delegate_finish(id, true),
-            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
+            _ => Err("use Delegate Set ID ATTRIBUTE VALUE, Delegate Effect ID and an effect command, Delegate Time ID CUE UP DOWN DELAY, Delegate Gel ID BOOK NUMBER, Delegate Blend ID PERCENT BOOK NUMBER, Delegate Done ID, or Delegate Cancel ID".into()),
         }
     }
 
@@ -7440,12 +7463,21 @@ impl Runner {
                     .is_some_and(|o| users::same_name(o, &users::programmer_name(u)))
             });
             let attrs: BTreeSet<_> = r.keys.iter().map(|(_, a)| cells::plain(a).0).collect();
-            json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
+            let may_edit = status == "pending" && recipient;
+            let mut entry = json!({"id": r.id, "programmer": r.hand, "owner": r.owner, "designer": r.designer,
                 "family": r.family.word(), "status":status, "fixtures":r.selection.iter().filter_map(|u| self.editor.number(u)).collect::<Vec<_>>(),
-                "attributes":attrs, "edited":r.edited, "may_edit":status=="pending" && recipient,
+                "attributes":attrs, "edited":r.edited, "may_edit":may_edit,
                 "time":self.editor.delegate_times(r), "report":r.report,
                 "may_done":status=="pending" && if r.time.is_some() { owner } else { recipient },
-                "may_cancel":status=="pending" && (recipient || owner)})
+                "may_cancel":status=="pending" && (recipient || owner)});
+            // The tools are only for the one who may work on the assignment.
+            if may_edit {
+                let (tools, values, cues) = self.delegate_tools(r);
+                entry["tools"] = json!(tools);
+                entry["values"] = values;
+                entry["cues"] = json!(cues);
+            }
+            entry
         };
         let requests = self.editor.delegations();
         requests
@@ -7460,6 +7492,37 @@ impl Runner {
                     .map(|(r, status)| view(r, status)),
             )
             .collect()
+    }
+
+    /// What the page needs for the tools of a pending assignment: which there
+    /// are, the value of each attribute as it is previewed, or else as it is in
+    /// the programmer it came from, or null where they differ or there is none,
+    /// and the numbers of the cues that times can be proposed for.
+    fn delegate_tools(&self, r: &crate::delegation::Request) -> (Vec<&str>, Value, Vec<String>) {
+        let family = r.family.word();
+        let mut tools = vec![family, "effects", "times"];
+        if r.family == crate::palettes::Family::Color {
+            tools.insert(0, "gel");
+        }
+        let hand = self.editor.hands().0.get(&r.hand);
+        let mut values: BTreeMap<String, Option<u16>> = BTreeMap::new();
+        for key in &r.keys {
+            let held = hand.and_then(|h| h.values.get(key));
+            let value = r.draft.get(key).or(held).map(|e| e.value);
+            let attribute = cells::plain(&key.1).0.to_string();
+            let all = values.entry(attribute).or_insert(value);
+            if *all != value {
+                *all = None;
+            }
+        }
+        let list = self.editor.show().lists.get(&r.list);
+        let cues = list.map_or_else(Vec::new, |l| {
+            let order = l.cues.order().into_iter();
+            order
+                .filter_map(|id| l.cues.number(&id).ok().map(str::to_string))
+                .collect()
+        });
+        (tools, json!(values), cues)
     }
 
     /// Paged, read-only view of the programmer mix, independent of the viewer's seat.

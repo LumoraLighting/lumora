@@ -17,9 +17,9 @@ import socket
 import time
 
 if __package__:
-    from . import psn, gpu, media_ingest, distributed
+    from . import psn, gpu, media_ingest, distributed, video
 else:
-    import psn, gpu, media_ingest, distributed
+    import psn, gpu, media_ingest, distributed, video
 
 MAX_PIXELS = 1024
 MAX_PREVIEW = 512
@@ -438,7 +438,7 @@ def make_plan(mapping, raw_rig):
     if {abs(axis) for axis in axes} != {1,2,3}:
         raise ValueError("tracking axes must be a signed permutation of 1, 2, 3")
     offset = vector(transform.get("offset", [0,0,0]), 3, -WORLD_LIMIT, WORLD_LIMIT)
-    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp"))
+    stream_input = choice(mapping.get("stream_input", "browser"), ("browser", "tcp", "file"))
     if stream_input == "tcp" and not any(layer.kind == "stream" for layer in layers):
         raise ValueError("Native TCP input requires a stream layer")
     return Plan(tuple(pixels), tuple(layers), tuple(sorted(follow_ids)), tuple(sorted(bindings.items())),
@@ -860,6 +860,8 @@ class Session:
         self.was_armed = False
         self.catalogue = []
         self.source = FrameLease(token)
+        self.movie = None
+        self.movie_id = None
         self.media_receiver = media_receiver
         self.media_port = None
         self.media_error = None
@@ -884,8 +886,7 @@ class Session:
 
     def close(self):
         self.stop_distribution()
-        if self.media_receiver is not None:
-            self.media_receiver.close()
+        self.stop_media()
         if self.gpu_worker is not None:
             self.gpu_worker.close()
 
@@ -944,6 +945,9 @@ class Session:
             self.distributed_error = "Worker pairing, setup or configuration failed; reconnect explicitly"
 
     def stop_media(self):
+        if self.movie:
+            self.movie.close()
+            self.movie = self.movie_id = None
         if self.media_receiver is not None:
             self.media_receiver.close()
         self.media_port = None
@@ -953,6 +957,31 @@ class Session:
         required = bool(self.plan and any(layer.kind == "stream" for layer in self.plan.layers))
         if not required:
             return False
+        if self.plan.stream_input == "file":
+            request = settings.get("_session_video")
+            if (not isinstance(request, dict) or request.get("token") != self.source.token
+                    or not isinstance(request.get("id"), str) or not request["id"]):
+                if self.movie:
+                    self.stop_media()
+                    self.arm = self.token()
+                return True
+            if request["id"] != self.movie_id:
+                if self.movie:
+                    self.movie.close()
+                self.arm = self.token()
+                self.source.frame = None
+                self.media_error = None
+                self.movie_id = request["id"]
+                limit = 1024 if self.plan.renderer == "cpu" else media_ingest.MAX_SIDE
+                self.movie = video.FileVideo(request, limit)
+            try:
+                self.movie.pause(request.get("paused") is True)
+                self.source.frame = self.movie.poll()
+            except ValueError as exc:
+                self.stop_media()
+                self.arm = self.token()
+                self.media_error = str(exc)
+            return True
         if self.plan.stream_input == "browser":
             if self.source.step(settings.get("_session_frame"), seconds):
                 self.arm = self.token()

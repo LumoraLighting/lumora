@@ -4,6 +4,7 @@
 //! command that is not here is refused, so that nothing can be left out. The help
 //! and the field that finds things are made from the list.
 
+use crate::words::Taken;
 use serde_json::{json, Value};
 
 /// What an action is for. The help and the page show them by this.
@@ -147,6 +148,8 @@ pub const ACTIONS: &[Action] = &[
     a(Select, "f next", "Select the next fixture"),
     a(Select, "f last", "Select the previous fixture"),
     a(Select, "f none", "Select nothing"),
+    a(Select, "select last", "Select what was selected before"),
+    a(Select, "select active", "Select the units that are lit"),
     a(Select, "cells", "Select all cells of the selected units"),
     a(
         Select,
@@ -179,6 +182,16 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(Values, "offset [ATTRIBUTE] off", "Take offsets away"),
     a(Values, "clear", "Clear the values set by hand"),
+    a(
+        Values,
+        "home [ATTRIBUTE]",
+        "Set the selected units to their default values",
+    ),
+    a(
+        Values,
+        "sneak [SECONDS]",
+        "Let go of what is set by hand on the selected units, with a fade",
+    ),
     a(Values, "gel BOOK NUMBER", "Set the colour of a gel filter"),
     a(
         File,
@@ -1418,6 +1431,7 @@ pub const ACTIONS: &[Action] = &[
 
 /// More about some of the words.
 const MORE: &[(&str, &str)] = &[
+    ("home", "home also stops effects on the selected units. Offsets stay: offset off takes them away"),
     ("timecode", "a show has ten timecode tracks, and timecode lists them with where they are: none, locked, running on, stopped (the source stands still) or lost. timecode NUMBER name NAME names one, and without NAME takes the name away. source mtc NAME takes MIDI timecode from a MIDI input, source ltc NAME takes LTC from a sound input, from its channel 1, or another with source ltc NAME channel 2, source artnet CARD takes Art-Net timecode on the network card with that IPv4 address, stream 0 from any sender, or with stream NUMBER and then from ADDRESS, such as source artnet 10.0.0.2 stream 1 from 10.0.0.5, and source off none. While two send the same stream, the first is followed until it is quiet for a second. On macOS only one card at a time may be heard. rate is 23.976, 24, 25, 29.97, 29.97df or 30, and a source at another rate is not followed, or received to follow any. offset is added to the position, such as timecode 2 offset -00:00:10:00. loss stop holds the track when timecode is lost, and loss run 5 first goes on for up to 5 seconds. Only you can choose a source: not a user on the network, macro, song, key, input, plugin or other program. MIDI timecode is read, on each input of its own, quarter frames forwards and backwards and full frames, which put the track there at once. It has no 23.976 and no 29.97 without drop frame: a sender at those says 24 or 30. LTC is read too, and sound tells what is wrong with an LTC input. Art-Net timecode is read on UDP port 6454, at 24, 25, 29.97df or 30, and timecode says what is wrong with it, such as a port that another program has. Nothing is sent, so a sender has to send to this computer or broadcast"),
     ("outside", "an .ics file in the folder of the show, such as one from another calendar. FILE is only its name, such as events.ics, and only the person at the computer can choose it, not a user on the network or another program. outside lists the names of the events in it. At the start of an event with a NAME that has a command, the command is run, for example outside Doors open do run Evening or outside Curtain catch up do c 5. Names without a command do nothing, and the text of the file is never run. A name can be put in double quotes, which is needed if it has do, off, skip or catch as a word, or has file or link as its first word. The show keeps the names and commands, not the events. Instead of a file, outside link URL gives an https link, and outside link off forgets it. It is typed by itself in the terminal of this computer, or given in the field for it of the Calendar part on the page of this computer, never as a command there. The link is a secret: it is kept beside the users of this computer in a file that only you can read, not in the show, so type it again on another computer, such as a backup. Until then the last copy on that computer is used, if it has one, and it says that the link is missing. The link is read every 5 minutes, within 30 seconds and 8 MiB, and a redirect only to https. While it cannot be read the last good copy is used, also after a restart. A file is read again when it changes, and the last good copy of it is used while it cannot be read, until the program ends. Events run as calendar entries, also with skip, which is usual, and catch up, and calendar off stops them too"),
     ("timeline", "a timeline runs commands at times, on Lumora's clock or on a timecode track, see timecode. timeline add Song rate 25 makes one, at 23.976, 24, 25, 29.97, 29.97df or 30, and 30 without rate. TIME is timecode at its rate, such as 00:01:30:00, or 00:01:30;00 for 29.97df. timeline 1 at 00:00:10:00 do c 5 adds an event, timeline 1 lists them with their numbers, and timeline 1 event 2 off removes one, and timeline 1 event 2 at 00:00:12:00 moves it, and timeline 1 event 2 do g 1 changes what it does, and timeline 1 event 2 at 00:00:12:00 do g 1 both. While it records, the number of an event is that of the list without what is being recorded. A marker is a name at a time, and does nothing: timeline 1 marker at 00:01:00:00 Chorus adds one, timeline 1 lists them with numbers of their own, and timeline 1 marker 1 name Verse, timeline 1 marker 1 at 00:01:02:00 and timeline 1 marker 1 off change and remove one. timeline 1 record starts it and keeps each go, back, go to a cue, release and snapshot recall that a person does, as an event at the time it has then: typed, from the page, keys, MIDI, OSC, or a user on the network. A macro or song counts when a person runs it, up to its first wait. The calendar, timelines, programs and plugins do not count, nor what is refused. The events are put in when the recording ends, so none of them runs in that pass, and one undo takes them all back. It ends by timeline 1 record off, pause or stop, by a save, open, new, quit, undo or change of a timeline, when this computer no longer has the light, and at 1000 events. timeline 1 quantize 1 beats moves each event to the nearest beat from time 0, at the tempo of speed master 1, or of another with timeline 1 quantize 1 beats speedmaster 2. 0.5 beats is half a beat. timeline 1 quantize 1 seconds and timeline 1 quantize 5 frames do the same with seconds and frames. These seconds are real seconds: at 23.976, 29.97 and 29.97df the times drift from whole seconds of the timecode. On a timecode track, record needs a position from the track, and nothing is kept while it has none or timecode is lost. An event can do what a calendar entry can, but not start with timeline. timeline 1 source 3 follows timecode track 3, and source clock Lumora's own clock, which is usual. offset is added to the time of a track, such as timeline 1 offset -00:00:10:00. timeline 1 start starts it, pause holds it, start goes on, and stop puts it back at the start. timeline 1 go 00:01:00:00 goes to a time, also when it is paused or stopped. Each event runs once as its time passes. After a jump, by go or by the timecode, the cue lists are set as if it had played there from the start, by its c, g, b, r and level events: macros, snapshots and all else on the way are not run, and Lumora says what was left out. More than two seconds forwards or a quarter of a second back is a jump. A timeline on a track starts and pauses and stops like the others, but goes where the track is. When timecode is lost it waits, after running on if the track is set to. Timelines run on the computer that has the light, and are stopped when Lumora starts or another show is opened. A backup that takes over starts those that the main computer played and that follow a track, from where its own timecode is, without setting the cue lists. It says which of those on the clock it does not start, and if it does not know what was played it starts none. Only you and users on the network who may change can make and change timelines: not a macro, song, key, input, plugin or other program. An event, and a macro that it runs, cannot do more than a calendar entry. delete timeline takes a number or a name, and restore brings it back"),
@@ -1581,8 +1595,8 @@ pub fn name_of(line: &str) -> Option<&'static str> {
 /// sets values or runs effects. `sets` is whether the first word is something
 /// that a unit can do. Not undo and redo: they can bring back where the light
 /// was sent before, and inputs come over the network.
-pub fn for_control(line: &str, sets: bool) -> bool {
-    match crate::words::translate(line) {
+pub fn for_control(line: &str, sets: bool, taken: &Taken) -> bool {
+    match crate::words::translate_beside(line, taken) {
         Ok(Some(lines)) => lines.iter().all(|l| for_control_plain(l, sets)),
         Ok(None) => for_control_plain(line, sets),
         Err(_) => false,
@@ -1860,7 +1874,12 @@ pub fn changes_timeline(line: &str) -> bool {
 /// something, and what changes a macro, a key, an input, the setlist or the
 /// calendar, chooses inputs, or goes back.
 pub fn is_step(line: &str) -> bool {
-    match crate::words::translate(line) {
+    is_step_beside(line, &Taken::default())
+}
+
+/// [`is_step`] on a desk with these attributes.
+pub fn is_step_beside(line: &str, taken: &Taken) -> bool {
+    match crate::words::translate_beside(line, taken) {
         Ok(Some(lines)) => lines.iter().all(|l| is_step_plain(l)),
         Ok(None) => is_step_plain(line),
         Err(_) => false,

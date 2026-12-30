@@ -1,6 +1,40 @@
 //! Operator words. Translate a line into the desk's existing actions, before
 //! the runner checks rights and changes anything.
 
+use lumora_engine::profile::Profile;
+use lumora_engine::rig;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A name that another desk has for something that a command of this one
+/// does: the name, the desk, and the command. For the page and `help`.
+pub const OTHER_NAMES: &[(&str, &str, &str)] = &[
+    ("Chan", "ETC Eos", "Fixture UNITS"),
+    ("Channel", "grandMA", "Fixture UNITS"),
+    ("Record", "ETC Eos", "Store"),
+    ("Enter", "ETC Eos", "Please"),
+    ("Oops", "grandMA", "Undo"),
+    ("Previous", "grandMA", "Last"),
+    ("Label", "ETC Eos", "name"),
+    ("Go", "ETC Eos", "g [LIST]"),
+    ("Go+", "grandMA", "g [LIST]"),
+    ("Go-", "grandMA", "b [LIST]"),
+    ("Back", "ETC Eos", "b [LIST]"),
+    ("Goto", "grandMA", "c CUE [LIST]"),
+    ("Go To Cue", "ETC Eos", "c CUE [LIST]"),
+    ("Pause", "grandMA", "p"),
+    ("Off", "grandMA", "r [LIST]"),
+    ("Cue Only", "ETC Eos", "only"),
+    ("IP", "ETC Eos", "Intensity Palette NUMBER"),
+    ("FP", "ETC Eos", "Position Palette NUMBER"),
+    ("CP", "ETC Eos", "Color Palette NUMBER"),
+    ("BP", "ETC Eos", "Beam Palette NUMBER"),
+    ("At +", "ETC Eos", "dimmer by AMOUNT"),
+    ("At -", "ETC Eos", "dimmer by -AMOUNT"),
+    ("+%", "ETC Eos", "dimmer by 10"),
+    ("-%", "ETC Eos", "dimmer by -10"),
+];
+
 fn wrong(word: &str) -> String {
     format!("wrong use of {word}")
 }
@@ -37,6 +71,192 @@ fn value_word(word: &str) -> bool {
             | "full"
             | "out"
     )
+}
+
+/// `+%` and `-%`, which are values without a word before them.
+fn step_word(word: &str) -> bool {
+    matches!(word, "+%" | "-%")
+}
+
+/// The first word of a name that only other desks have.
+fn other_first_word(word: &str) -> bool {
+    OTHER_NAMES.iter().any(|(name, ..)| {
+        !matches!(*name, "Enter" | "Cue Only" | "At +" | "At -")
+            && name
+                .split(' ')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(word))
+    })
+}
+
+/// The lines that are a command of the desk under another name, and are not
+/// part of the operator language. What follows keeps its letters, as it can be
+/// a name.
+fn other_command(original: &[&str]) -> Result<Option<String>, String> {
+    let lower: Vec<String> = original.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let words: Vec<&str> = lower.iter().map(String::as_str).collect();
+    let with = |command: &str, rest: &[&str]| {
+        let mut all = vec![command];
+        all.extend(rest);
+        Ok(Some(all.join(" ")))
+    };
+    let cue = |at: usize| match words.get(at) {
+        Some(n) if decimal(n, f64::MAX) => with("c", &original[at..]),
+        _ => Err(wrong(words[0])),
+    };
+    match words.as_slice() {
+        ["go", "to", "cue", ..] => cue(3),
+        ["goto", "cue", ..] => cue(2),
+        ["goto", ..] => cue(1),
+        ["go" | "go+", ..] => with("g", &original[1..]),
+        ["go-" | "back", ..] => with("b", &original[1..]),
+        ["pause"] => with("p", &[]),
+        ["pause", ..] => Err(wrong("pause")),
+        ["off", "all"] => with("r", &["all"]),
+        ["off", ..] => with("r", &original[1..]),
+        ["oops", rest @ ..] => with("undo", rest),
+        ["label"] => Err(wrong("label")),
+        ["label", kind @ ("cue" | "list" | "group" | "preset" | "macro" | "master" | "effect" | "target"
+        | "snapshot"), ..] => {
+            let mut rest = vec![*kind];
+            rest.extend(&original[2..]);
+            with("name", &rest)
+        }
+        ["label", ..] => with("name", &original[1..]),
+        _ => Ok(None),
+    }
+}
+
+/// A line with the operator words of other desks as those of this one. Words
+/// that can be a name stay as they are.
+pub(crate) fn renamed(original: &[&str]) -> Vec<String> {
+    let lower: Vec<String> = original.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let words: Vec<&str> = lower.iter().map(String::as_str).collect();
+    let mut out: Vec<String> = original.iter().map(|w| w.to_string()).collect();
+    let Some(&first) = words.first() else {
+        return out;
+    };
+    // A group followed by anything else is the save command, with a name.
+    let group = first == "group"
+        && words.get(1).is_some_and(|n| number(n))
+        && words.get(2).is_some_and(|w| {
+            value_word(w) || matches!(*w, "plus" | "+" | "minus" | "thru" | "-" | "reference")
+        });
+    let chosen = matches!(first, "fixture" | "chan" | "channel") || group;
+    let values = chosen
+        || value_word(first)
+        || step_word(first)
+        || matches!(first, "ip" | "fp" | "cp" | "bp");
+    // A preset or effect line can end in a name.
+    let values = values && !matches!(first, "preset" | "effect");
+    // After `delegate` comes the name of who gets it.
+    let end = words
+        .iter()
+        .position(|w| *w == "delegate")
+        .unwrap_or(words.len());
+    for at in 0..end {
+        let new = match words[at] {
+            "record" if at == 0 && !matches!(words[1..], [] | ["off"]) => "store",
+            "previous" if at == 0 => "last",
+            "chan" | "channel"
+                if at == 0 || chosen && matches!(words[at - 1], "plus" | "+" | "minus") =>
+            {
+                "fixture"
+            }
+            short @ ("ip" | "fp" | "cp" | "bp")
+                if words.get(at + 1).is_some_and(|n| object_number(n))
+                    && (values || at == 1 && matches!(first, "store" | "record")) =>
+            {
+                match short {
+                    "ip" => "palette intensity",
+                    "fp" => "palette position",
+                    "cp" => "palette color",
+                    _ => "palette beam",
+                }
+            }
+            _ => continue,
+        };
+        out[at] = new.into();
+    }
+    // `Cue Only` is `only`, where a cue is stored.
+    if matches!(first, "store" | "record")
+        && words
+            .get(1)
+            .is_some_and(|w| *w == "cue" || decimal(w, f64::MAX))
+    {
+        if let Some(at) = (2..words.len()).find(|&at| words[at..].starts_with(&["cue", "only"])) {
+            out.remove(at);
+        }
+    }
+    // A short palette name is two words.
+    out.iter()
+        .flat_map(|w| w.split(' '))
+        .map(String::from)
+        .collect()
+}
+
+/// Whether `Enter` at the end of this line is `Please`. Not where the line
+/// with it already means something, such as a name.
+fn entered(original: &[&str]) -> bool {
+    let Some((last, before)) = original.split_last() else {
+        return false;
+    };
+    if !last.eq_ignore_ascii_case("enter") {
+        return false;
+    }
+    let lower: Vec<String> = before.iter().map(|w| w.to_ascii_lowercase()).collect();
+    match lower.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => true,
+        [first, ..] if other_first_word(first) => true,
+        ["clear" | "undo" | "update", ..] => true,
+        ["store", cue, ..] if decimal(cue, f64::MAX) => true,
+        ["effect", which, ..] if lower.len() == 2 && (number(which) || which == "off") => true,
+        [first, ..] => match operator(original, false) {
+            // Refused with the word, so it cannot have been meant as anything.
+            Err(_) => true,
+            // A plain command is in small letters. Written otherwise, such as
+            // `Group 5 Enter`, it was refused, and saves no name.
+            Ok(None) => matches!(first, "group" | "preset" | "effect") && before[0] != first,
+            Ok(Some(_)) => false,
+        },
+    }
+}
+
+/// The names of other desks that a lamp type of this desk has an attribute of.
+/// A line that sets such an attribute stays what it was. The clones share what
+/// they know, so that it is the same after undo.
+#[derive(Debug, Clone, Default)]
+pub struct Taken(Arc<Mutex<BTreeSet<String>>>);
+
+impl PartialEq for Taken {
+    /// It is of the lamp types, not of the show that is compared.
+    fn eq(&self, _: &Taken) -> bool {
+        true
+    }
+}
+
+impl Taken {
+    pub fn add(&self, profile: &Profile) {
+        let names = OTHER_NAMES
+            .iter()
+            .filter_map(|(name, ..)| name.split(' ').next())
+            .map(str::to_ascii_lowercase)
+            .filter(|name| other_first_word(name) && rig::reaches(profile, name));
+        let mut taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.extend(names);
+    }
+
+    /// Whether these words set such an attribute. It is in small letters, and
+    /// has more after it than `Please`.
+    fn sets(&self, words: &[&str]) -> bool {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        words.first().is_some_and(|w| taken.contains(*w))
+            && words.get(1).is_some_and(|w| !is_end(w))
+    }
+}
+
+fn is_end(word: &str) -> bool {
+    word.eq_ignore_ascii_case("please") || word.eq_ignore_ascii_case("enter")
 }
 
 fn level(word: &str) -> Result<&str, String> {
@@ -107,12 +327,37 @@ fn selection(words: &[&str]) -> Result<String, String> {
 /// Existing names and free text are not lowercased. Numeric Group/Preset are
 /// the intentionally changed forms: Store Group/Preset saves them instead.
 pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
+    translate_beside(line, &Taken::default())
+}
+
+/// [`translate`] on a desk with these attributes.
+pub fn translate_beside(line: &str, taken: &Taken) -> Result<Option<Vec<String>>, String> {
     let original: Vec<&str> = line.split_whitespace().collect();
+    if taken.sets(&original) {
+        let end = original.len() - usize::from(original.last().is_some_and(|w| is_end(w)));
+        return Ok((end < original.len()).then(|| vec![original[..end].join(" ")]));
+    }
     let please = original
         .last()
-        .is_some_and(|w| w.eq_ignore_ascii_case("please"));
+        .is_some_and(|w| w.eq_ignore_ascii_case("please"))
+        || entered(&original);
     let end = original.len() - usize::from(please);
     let original = &original[..end];
+    if let Some(command) = other_command(original)? {
+        return Ok(Some(vec![command]));
+    }
+    let renamed = renamed(original);
+    let words: Vec<&str> = renamed.iter().map(String::as_str).collect();
+    let found = operator(&words, please)?;
+    if words == original {
+        return Ok(found);
+    }
+    // A plain command under a new name, such as `Record 5`.
+    Ok(found.or_else(|| Some(vec![words.join(" ").to_ascii_lowercase()])))
+}
+
+/// [`translate`] for the words of this desk, without `Please`.
+fn operator(original: &[&str], please: bool) -> Result<Option<Vec<String>>, String> {
     if original.is_empty() {
         return if please {
             Err(wrong("Please"))
@@ -226,6 +471,9 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
         ["update" | "clear" | "undo"] if first != original[0] || please => {
             commands.push(first.to_string());
         }
+        ["home" | "sneak", ..] | ["select", "last" | "active"] if words != original || please => {
+            commands.push(words.join(" "));
+        }
         ["group", n, "reference", after @ ..] if number(n) => {
             commands.push(format!("f-reference {n}"));
             values(after, &mut commands)?;
@@ -244,7 +492,7 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
             }
             let end = words
                 .iter()
-                .position(|w| value_word(w))
+                .position(|w| value_word(w) || step_word(w))
                 .unwrap_or(words.len());
             commands.push(selection(&words[..end])?);
             values(&words[end..], &mut commands)?;
@@ -284,7 +532,7 @@ pub fn translate(line: &str) -> Result<Option<Vec<String>>, String> {
                 Ok(None)
             };
         }
-        [word, ..] if value_word(word) => values(&words, &mut commands)?,
+        [word, ..] if value_word(word) || step_word(word) => values(&words, &mut commands)?,
         _ if please => return Ok(Some(vec![original.join(" ")])),
         _ => return Ok(None),
     }
@@ -314,6 +562,22 @@ fn values(mut words: &[&str], out: &mut Vec<String>) -> Result<(), String> {
                 }
                 out.push(format!("palette-use {word} {n}"));
                 words = after;
+            }
+            "at" if matches!(rest.first(), Some(&("+" | "-"))) => {
+                let [sign, n, after @ ..] = rest else {
+                    return Err(wrong(word));
+                };
+                if !decimal(n, 100.0) {
+                    return Err(wrong(n));
+                }
+                let sign = if *sign == "-" { "-" } else { "" };
+                out.push(format!("dimmer by {sign}{n}"));
+                words = after;
+            }
+            "+%" | "-%" => {
+                let sign = if word == "-%" { "-" } else { "" };
+                out.push(format!("dimmer by {sign}10"));
+                words = rest;
             }
             "at" | "intensity" => {
                 let (&n, after) = rest.split_first().ok_or_else(|| wrong(word))?;

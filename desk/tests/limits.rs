@@ -184,6 +184,8 @@ const LINES: &[(&str, &[&str])] = &[
     ("offset ATTRIBUTE AMOUNT", &["offset dimmer 10"]),
     ("offset [ATTRIBUTE] off", &["offset off"]),
     ("clear", &["clear"]),
+    ("home [ATTRIBUTE]", &["home", "home dimmer", "home cyan"]),
+    ("sneak [SECONDS]", &["sneak", "sneak 1"]),
     ("gel BOOK NUMBER", &["gel Examples EX1", "gel Examples EX3"]),
     ("gel check BOOK NUMBER", &["gel check Examples EX1"]),
     ("gel blend PERCENT", &["gel blend 30"]),
