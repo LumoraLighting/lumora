@@ -27,6 +27,7 @@ use lumora_desk::colour_import::Imported as Brought;
 use lumora_desk::colour_library::{self, Library};
 use lumora_desk::controls::Feed;
 use lumora_desk::earlier;
+use lumora_desk::folders::{home, load_types, type_name, Folders, Profiles};
 use lumora_desk::follow;
 use lumora_desk::gdtf::{self, Imported};
 use lumora_desk::history::{self, Packer};
@@ -44,7 +45,7 @@ use lumora_engine::guard;
 use lumora_engine::offer::can_offer_at;
 use lumora_engine::output::SACN_PORT;
 use lumora_engine::profile::Profile;
-use lumora_engine::rig::{Rig, Types, Units};
+use lumora_engine::rig::{Rig, Units};
 use lumora_engine::wire::{Config, Offer, Patched, Readiness, Second, Send, Standby};
 use serde_json::{json, Value};
 
@@ -659,13 +660,6 @@ fn backup_engine_file() -> Result<PathBuf, String> {
     Ok(home()?.join("backup-engine.json"))
 }
 
-fn home() -> Result<PathBuf, String> {
-    let folder = std::env::var_os("LUMORA_HOME").map(PathBuf::from);
-    let home = || std::env::var_os("HOME").or(std::env::var_os("USERPROFILE"));
-    let folder = folder.or_else(|| Some(PathBuf::from(home()?).join(".lumora")));
-    folder.ok_or("no home folder. Set LUMORA_HOME to a folder".into())
-}
-
 /// Start an engine for the show, or take over the one that already sends it.
 /// Returns whether it was there.
 fn begin(
@@ -990,39 +984,6 @@ fn recover(
     Ok((false, Some(note)))
 }
 
-/// Store an imported type in `folder`. Another type is never overwritten: if the
-/// name is taken, the new one gets a number. Returns its name.
-fn store_type(folder: &Path, made: &Imported) -> Result<String, String> {
-    let failed = |e| format!("{}: {e}", folder.display());
-    let same = |file: &PathBuf| {
-        let profile = read(file.clone())
-            .ok()
-            .and_then(|t| Profile::loads(&t).ok());
-        profile.as_ref() == Some(&made.profile)
-    };
-    for n in 1.. {
-        let name = match n {
-            1 => made.name.clone(),
-            n => format!("{}-{n}", made.name),
-        };
-        let file = format!("{name}.json");
-        // The types that come with Lumora are in the folder above.
-        let above = folder.parent().unwrap_or(Path::new(".")).join(&file);
-        let own = folder.join(&file);
-        let there = [above, own.clone()].into_iter().find(|f| f.exists());
-        match there {
-            None => {
-                let text = made.profile.dumps() + "\n";
-                write_file(&own, &text).map_err(failed)?;
-                return Ok(name);
-            }
-            Some(f) if same(&f) => return Ok(name),
-            Some(_) => {}
-        }
-    }
-    unreachable!("some number is free")
-}
-
 /// How many sheets of the computer may wait or be made. More are refused.
 const SHEETS_HERE: usize = 4;
 /// And how many of all users on the network together. They have places of
@@ -1140,7 +1101,7 @@ fn install(
 fn import(
     file: &[u8],
     mode: Option<usize>,
-    folder: &Path,
+    folder: &Profiles,
     events: &mpsc::Sender<Event>,
 ) -> Result<Value, String> {
     let description = gdtf::description(file)?;
@@ -1160,7 +1121,7 @@ fn import(
     }
     let (mode, made) = modes.swap_remove(mode);
     let made = made.map_err(|e| format!("{mode} cannot be imported: {e}"))?;
-    let name = store_type(folder, &made)?;
+    let name = folder.store(&made)?;
     let profile = made.profile.clone();
     let new = |reply| Event::NewType(name.clone(), profile, reply);
     let added = ask(events, new)?;
@@ -1344,7 +1305,7 @@ fn serve(
     port: u16,
     network: Option<(Vec<IpAddr>, Users)>,
     events: mpsc::Sender<Event>,
-    types: PathBuf,
+    types: Profiles,
     plugins: PathBuf,
 ) -> Result<Option<SocketAddr>, String> {
     let failed = |e| format!("--ui {port}: {e}");
@@ -1405,62 +1366,6 @@ fn serve(
 
 fn read(path: PathBuf) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The name of a type is that of its file.
-fn type_name(file: &Path) -> String {
-    let name = file.file_stem().unwrap_or_default().to_string_lossy();
-    name.to_lowercase()
-}
-
-/// The folder with the plugins that come with Lumora.
-const PLUGINS: &str = "plugins";
-
-/// Where types from GDTF files go, inside the folder with the others.
-const IMPORTED: &str = "imported";
-
-/// The folder of `chosen`, or `profiles`.
-fn types_folder(chosen: Option<&PathBuf>) -> &Path {
-    match chosen.map(|f| f.parent()) {
-        None => Path::new("profiles"),
-        Some(Some(p)) if p != Path::new("") => p,
-        Some(_) => Path::new("."),
-    }
-}
-
-/// All profiles next to `chosen`, or in the folder `profiles`.
-fn load_types(chosen: Option<&PathBuf>) -> Result<Types, String> {
-    let load = |file: &Path| {
-        let profile = Profile::loads(&read(file.to_path_buf())?);
-        profile.map_err(|e| format!("{}: {e}", file.display()))
-    };
-    let mut types = Types::new();
-    let folder = types_folder(chosen);
-    let failed = |e| format!("{}: {e}", folder.display());
-    let list = |folder: &Path| -> std::io::Result<Vec<PathBuf>> {
-        std::fs::read_dir(folder)?.map(|f| Ok(f?.path())).collect()
-    };
-    // The ones that come with Lumora go last and win.
-    let mut files = match list(&folder.join(IMPORTED)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        other => other.map_err(failed)?,
-    };
-    files.extend(list(folder).map_err(failed)?);
-    for file in files {
-        if file.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        match load(&file) {
-            Ok(profile) => {
-                types.insert(type_name(&file), profile);
-            }
-            Err(e) => println!("This type cannot be used: {e}"),
-        }
-    }
-    if let Some(file) = chosen {
-        types.insert(type_name(file), load(file)?);
-    }
-    Ok(types)
 }
 
 /// A desk of what is on stage, for a backup that takes over.
@@ -1742,8 +1647,11 @@ fn desk(
 ) -> Result<(), String> {
     let goes_on = taken.is_some();
     // Those that come with Lumora, and the user's own.
-    let folder = std::path::absolute(PLUGINS).map_err(|e| e.to_string())?;
-    let home = home()?;
+    let folders = Folders::discover()?;
+    if let Err(e) = folders.install_books() {
+        println!("Colour library: {e}");
+    }
+    let home = folders.home.clone();
     let home_folder = home.clone();
     let own = Host::own(&home);
     let (mut apps, wrong) = Apps::open(&home);
@@ -1755,7 +1663,7 @@ fn desk(
         println!("No user is let in: {e}");
     }
     runner.set_users(Users::open(&home_folder).0);
-    let (mut host, wrong) = Host::open(vec![folder, own.clone()], home, &runner);
+    let (mut host, wrong) = Host::open(folders.plugins(), home, &runner);
     if let Some(e) = wrong {
         println!("No plugins are started: {e}");
     }
@@ -1775,7 +1683,7 @@ fn desk(
     changes.offer_saved(&runner);
     let mut shared = None;
     if let Some(port) = ui {
-        let types = types_folder(base.profile.as_ref()).join(IMPORTED);
+        let types = folders.profiles(base.profile.as_deref());
         let network = (!networks.is_empty()).then(|| (networks, Users::open(&home_folder).0));
         shared = serve(port, network, tx.clone(), types, own)?;
     }
@@ -1835,9 +1743,15 @@ fn desk(
     let mut calendar = Calendar::open(&home_folder, taken);
     // The clock of the timelines.
     let started = Instant::now();
+    let mut colour_show = None;
+    let mut anchor = folders.colour_anchor(show.as_deref());
     loop {
         // Read at the start, and when a show in another folder is chosen.
-        for wrong in runner.follow_colours(show.as_deref()) {
+        if colour_show != show {
+            colour_show = show.clone();
+            anchor = folders.colour_anchor(show.as_deref());
+        }
+        for wrong in runner.follow_colours(anchor.as_deref()) {
             println!("Colour library: {wrong}");
         }
         for news in runner.follow_outside(show.as_deref()) {
@@ -2237,7 +2151,7 @@ fn desk(
             Ok(Event::NewType(name, profile, reply)) => {
                 let added = runner.add_type(&name, profile);
                 // Where emitter data of the type goes.
-                let colour = show.as_deref().map(Library::beside);
+                let colour = anchor.as_deref().map(Library::beside);
                 let _ = reply.send(added.map(|_| json!({ "colour": colour })));
             }
             Ok(Event::StoredColour(reply)) => {
