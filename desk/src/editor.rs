@@ -13543,15 +13543,18 @@ impl State {
         }
     }
 
-    /// Give what comes from a preset its values, in all programmers and cue
-    /// lists. Returns how many values changed in cues.
+    /// Give what comes from a preset or palette its values, in all programmers
+    /// and cue lists. Returns how many values changed in cues.
     fn follow_preset(&mut self, id: &str, kinds: &Kinds) -> usize {
-        let Some(object) = self.show.presets.get(id) else {
+        let preset = self.show.presets.get(id);
+        let preset = preset.map(|p| (&p.holds, self.show.preset_shared.get(id)));
+        let palette = || self.show.palettes.get(id);
+        let from = preset.or_else(|| palette().map(|p| (&p.holds.values, Some(&p.holds.layers))));
+        let Some((values, layers)) = from else {
             return 0;
         };
-        let preset = &object.holds;
         let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
-        let taking = sources.of(preset, self.show.preset_shared.get(id));
+        let taking = sources.of(values, layers);
         let linked = |e: &Entry| e.preset.as_deref() == Some(id);
         for hand in self.hands.0.values_mut() {
             if hand.values.values().any(linked) {
@@ -13568,30 +13571,52 @@ impl State {
             .sum()
     }
 
-    /// Give programmers and cues what presets in layers have now that a unit can
-    /// have another type or family. A value that no layer gives any more stays,
-    /// and so does its link, so that opening the show changes nothing.
+    /// Give presets that use a palette, programmers and cues what presets and
+    /// palettes have now that a unit can have another type or family. A value
+    /// that is not given any more stays, and so does its link, so that opening
+    /// the show changes nothing.
     fn follow_layers(&mut self, kinds: &Kinds) {
-        let ids: Vec<String> = self.show.preset_shared.keys().cloned().collect();
+        // First the presets, as what uses them takes their values from them.
+        self.take_from_palettes(kinds);
+        let palettes = self.show.palettes.iter().map(|(_, id, _)| id);
+        let presets = self.show.presets.iter().map(|(id, _)| id);
+        let ids: Vec<String> = presets.chain(palettes).cloned().collect();
         for id in ids {
-            let Some(object) = self.show.presets.get(&id) else {
-                continue;
-            };
-            let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
-            let taking = sources.of(&object.holds, self.show.preset_shared.get(&id));
-            let mut without = Vec::new();
+            let mut linked = Vec::new();
             for (&at, list) in &self.show.lists {
                 for cue in list.cues.order() {
-                    let linked = list.cues.linked(&cue, &id).unwrap_or_default();
-                    let none = linked.into_iter().filter(|k| taking.value(k).is_none());
-                    without.extend(none.map(|k| (at, cue.clone(), k)));
+                    let keys = list.cues.linked(&cue, &id).unwrap_or_default();
+                    linked.extend(keys.into_iter().map(|k| (at, cue.clone(), k)));
                 }
             }
             self.follow_preset(&id, kinds);
-            for (at, cue, (unit, attribute)) in without {
+            // Those that got no value lost their link.
+            for (at, cue, (unit, attribute)) in linked {
                 if let Some(list) = self.show.lists.get_mut(&at) {
                     // It was linked just now, so it can be again.
                     let _ = list.cues.link(&cue, &unit, &attribute, &id);
+                }
+            }
+        }
+    }
+
+    /// Give each preset the values that its palettes have for its units now.
+    fn take_from_palettes(&mut self, kinds: &Kinds) {
+        let sources = Sources::new(kinds, &self.show.families, &self.show.variables);
+        for (preset, units) in &self.show.palette_links {
+            let Some(object) = self.show.presets.get_mut(preset) else {
+                continue;
+            };
+            for (unit, attributes) in units {
+                for (attribute, palette) in attributes {
+                    let Some(palette) = self.show.palettes.get(palette) else {
+                        continue;
+                    };
+                    let taking = sources.of(&palette.holds.values, Some(&palette.holds.layers));
+                    let key = (unit.clone(), attribute.clone());
+                    if let Some(value) = taking.value(&key) {
+                        put_own(&mut object.holds, unit, key.1, value);
+                    }
                 }
             }
         }
