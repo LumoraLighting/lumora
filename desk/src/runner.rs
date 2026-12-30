@@ -7916,6 +7916,9 @@ impl Runner {
                 let parts: Vec<Value> = parts.collect();
                 json!({
                     "id": id,
+                    "changed_units": cues.changes(id).map_or(0, |changes| {
+                        changes.keys().map(|(unit, _)| unit).collect::<BTreeSet<_>>().len()
+                    }),
                     "shifts": shifts,
                     "mib": cues.mib(id).unwrap_or(false),
                     "block": cues.is_block(id).unwrap_or(false),

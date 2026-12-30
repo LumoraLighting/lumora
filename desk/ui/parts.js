@@ -4597,6 +4597,11 @@ const parts = {
     },
   },
 
+  cue_table: {
+    name: "Cue table", about: "Edit and play cues in a list", group: CUES, size: [800, 420], list: true,
+    make: cueTable,
+  },
+
   cues: {
     name: "Cues", about: "The cues of one list. Press one to go to it, or Edit to change it", group: CUES, size: [340, 320], list: true,
     make(body, o) {
