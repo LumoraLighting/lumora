@@ -122,14 +122,8 @@ function programClear() {
   const since = performance.now();
   const failed = failures;
   const decide = () => {
-    // Without contact nothing is cleared later by itself. What was typed since
-    // is put on the line, and not sent.
-    if (failures !== failed) {
-      const typed = clearWaits;
-      clearWaits = null;
-      typed.filter((w) => w !== "Please" && w !== "Clear").forEach(programKey);
-      return say("Clear was not done, as Lumora did not answer.", true);
-    }
+    // Without contact nothing is cleared later by itself.
+    if (failures !== failed) return clearFailed();
     if (!settled() || stateAsked <= since) return void setTimeout(decide, 20);
     const next = clearWaits;
     clearWaits = null;
@@ -138,9 +132,30 @@ function programClear() {
   };
   decide();
 }
-// These are sent when they are pressed, also while Clear waits, and Go and Back
-// of Eos are among them.
-const AT_ONCE = ["Highlight", "Remdim", "Go", "Back"];
+/** Of the keys pressed while Clear waited, put on the line those before the
+ *  first that would send it or goes by the selection. The rest is dropped: what
+ *  is on both sides of such a key must not be read as one line. */
+function clearFailed() {
+  const typed = clearWaits;
+  clearWaits = null;
+  let dropped;
+  for (const word of typed) {
+    // With nothing on the line, Clear is for the selection.
+    if (word === "Please" || TOGGLES.includes(word) || (word === "Clear" && !programLine)) {
+      dropped = word;
+      break;
+    }
+    programKey(word);
+  }
+  const names = { Please: LAYOUTS[layoutName()].enter, Remdim: "Rem Dim" };
+  const rest = dropped ? ` What was typed from ${names[dropped] ?? dropped} on is dropped.` : "";
+  say(`Clear was not done, as Lumora did not answer.${rest}`, true);
+}
+// What goes by neither the line nor the selection, Go and Back of Eos, is sent
+// when pressed, also while Clear waits. All else waits for its turn.
+const AT_ONCE = ["Go", "Back"];
+// These are sent too, and leave the line, but go by the selection.
+const TOGGLES = ["Highlight", "Remdim"];
 // Units on a line, which can be followed by what to do with them.
 const UNITS = "(?:Chan|Group)(?: (?:[0-9.]+|Thru|Plus|Minus|Group))+";
 // Commands of the desk that are written in small letters, and what follows them.
@@ -162,7 +177,7 @@ function linesFor(typed) {
   }
   return [SMALL.test(line) ? line.toLowerCase() : line];
 }
-/** Send a key that is done at once. The line stays, except where Eos has the
+/** Send a key that needs no Please. The line stays, except where Eos has the
  *  units first and then what to do with them, such as `1 Highlight`. */
 function atOnce(word) {
   const { numbers } = LAYOUTS[layoutName()];
@@ -178,7 +193,7 @@ function programKey(word) {
   if (word === "Copy To") word = /\bCopy\b/.test(programLine) ? "To" : "Copy";
   if (word === "Clear") {
     programClear();
-  } else if (AT_ONCE.includes(word)) {
+  } else if (AT_ONCE.includes(word) || TOGGLES.includes(word)) {
     atOnce(word);
   } else if (word === "Please") {
     const line = programLine.trim();

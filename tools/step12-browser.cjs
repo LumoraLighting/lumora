@@ -239,17 +239,68 @@ async function main() {
     await settle();
     assert.deepEqual(lines, [["Go"], ["f none"]]);
     await page.unroute("**/state?*");
-    // Without contact Clear is not done, which is said, and the rest is kept.
-    await page.route("**/state?*", route => route.abort());
-    lines.length = 0;
-    await press("Backspace", "1", "Enter", "Space")();
-    await page.waitForFunction(() => !clearWaits);
-    assert.match(await page.locator("#hint").textContent(), /Clear was not done/);
-    await page.unroute("**/state?*");
-    await settle();
-    assert.deepEqual(lines, [["Go"]]);
-    assert.equal(await line(), "1");
-    await page.keyboard.press("Escape");
+    // What else is pressed while Clear waits comes after it, in the order it
+    // was pressed. Only Go and Back do not wait.
+    async function waiting(strokes, atOnce, ...want) {
+      await command(() => page.evaluate(() => run("highlight off", "remdim off", "f 1 thru 3")));
+      await settle();
+      await page.route("**/state?*", async route => {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        await route.continue();
+      });
+      lines.length = 0;
+      await press(...strokes)();
+      await page.waitForTimeout(300);
+      assert.deepEqual(lines, atOnce, strokes.join(" "));
+      await settle();
+      assert.deepEqual(lines, [...atOnce, ...want], strokes.join(" "));
+      await page.unroute("**/state?*");
+      assert.equal((await line()).trim(), "");
+    }
+    await waiting(["Backspace", "2", "\\"], [], ["f none"], ["Chan 2", "Highlight"]);
+    await waiting(["Backspace", "2", "H"], [], ["f none"], ["Chan 2", "Remdim"]);
+    await waiting(["Backspace", "H", "\\"], [], ["f none"], ["Remdim"], ["Highlight"]);
+    await waiting(["Backspace", "C", "Q", "1", "C", "7", "Enter"], [], ["f none"], ["Copy Cue 1 To 7"]);
+    await waiting(["Backspace", "9", "Shift+Backspace", "3", "Enter"], [], ["f none"], ["Chan 3"]);
+    await waiting(["Backspace", "1", "T", "Backspace", "Enter"], [], ["f none"], ["Chan 1"]);
+    await waiting(["Backspace", "Backspace", "2", "Enter"], [], ["f none"], ["clear"], ["Chan 2"]);
+    await waiting(["Backspace", "Space", "Control+Space"], [["Go"], ["Back"]], ["f none"]);
+    // Lumora and MA3 have Clear on X, and the same order.
+    for (const [layout, unit] of [["lumora", "F"], ["ma3", "F"]]) {
+      await page.locator(".program-keyboard select").selectOption(layout);
+      await waiting(["X", unit, "2", "Enter", "H"], [], ["f none"], ["Fixture 2"], ["Highlight"]);
+    }
+    await page.locator(".program-keyboard select").selectOption("eos");
+    await command(() => page.evaluate(() => run("highlight off", "remdim off")));
+    // Without contact Clear is not done, which is said. What was typed since is
+    // kept up to the first key that sends or clears, so no lines are joined.
+    async function failed(strokes, kept, from, atOnce = []) {
+      await settle();
+      await page.route("**/state?*", async route => {
+        await new Promise(resolve => setTimeout(resolve, 800));
+        await route.abort();
+      });
+      lines.length = 0;
+      await press("Backspace", ...strokes)();
+      await page.waitForFunction(() => !clearWaits);
+      const said = await page.locator("#hint").textContent();
+      assert.match(said, /Clear was not done/);
+      assert.equal(/from (.*) on is dropped/.exec(said)?.[1], from, strokes.join(" "));
+      await page.unroute("**/state?*");
+      const since = await page.evaluate(() => performance.now());
+      await page.waitForFunction(t => stateAsked > t && settled(), since);
+      assert.deepEqual(lines, atOnce, strokes.join(" "));
+      assert.equal((await line()).trim(), kept, strokes.join(" "));
+      await page.keyboard.press("Shift+Backspace");
+    }
+    await failed(["Q", "1", "Enter", "5"], "Cue 1", "Enter");
+    await failed(["1", "H", "5"], "1", "Rem Dim");
+    await failed(["1", "\\", "5"], "1", "Highlight");
+    await failed(["Backspace", "5"], "", "Clear");
+    await failed(["1", "Backspace", "2", "Enter"], "2", "Enter");
+    await failed(["1", "Shift+Backspace", "2"], "2", undefined);
+    await failed(["C", "Q", "1", "C", "5"], "Copy Cue 1 To 5", undefined);
+    await failed(["Space", "Control+Space", "4"], "4", undefined, [["Go"], ["Back"]]);
     await after(press("1", "H"), ["Chan 1", "Remdim"]);
     await after(press("1", "\\"), ["Chan 1", "Highlight"]);
     // AltGr, as some keyboards need it for the backslash.
