@@ -343,7 +343,7 @@ function groupSheet(body, o) {
 // A designer follows a set of operator identities, without changing their
 // selections or merging programmers. Named viewing groups are per browser.
 function designerSheet(body) {
-  const box = make("div", "many designer");
+  const box = make("div", "many fixture-sheets designer");
   const controls = make("div", "row");
   const owners = make("select");
   owners.multiple = true; owners.size = 3; owners.ariaLabel = "Operators to follow";
