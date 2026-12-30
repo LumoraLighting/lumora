@@ -5938,7 +5938,7 @@ impl Editor {
                     (key.clone(), entry)
                 }));
                 if let Some(before) = before {
-                    s.forget_removed_recipes(&before, &kinds)?;
+                    s.forget_removed_recipes(&before, &kinds, false)?;
                     report = s.return_references(&request, &draft, &kinds)?;
                     s.rebuild_recipes(&kinds)?;
                 }
@@ -8707,12 +8707,18 @@ impl Editor {
             }
         }
 
+        let undoing = self.made.takes.is_some();
         let removed = new.show.patch == self.state.show.patch
-            && new.forget_removed_recipes(&self.state, &self.kinds)?;
+            && new.forget_removed_recipes(&self.state, &self.kinds, undoing)?;
+
+        // Undo can bring back references, or values of one, as they were cached
+        // before a preset or a group changed.
+        let relinked = undoing && new.relinked(&self.state);
 
         // A fixed value written into a cue must take priority now, not only the
         // next time a group happens to be remapped.
         if (removed
+            || relinked
             || new.show.lists != self.state.show.lists
             || new.show.places != self.state.show.places)
             && new.show.patch == self.state.show.patch
@@ -10373,6 +10379,15 @@ impl Editor {
                 // The references go back with the values that are theirs.
                 for id in is.recipes.difference(&was.recipes) {
                     new.recipes.remove(id);
+                }
+                // Also what the group has had of them since, as for a member
+                // that was added.
+                let added = |e: &Entry| {
+                    let source = e.preset.as_ref();
+                    source.is_some_and(|p| is.recipes.contains(p) && !was.recipes.contains(p))
+                };
+                if new.values.values().any(added) {
+                    Arc::make_mut(&mut new.values).retain(|_, e| !added(e));
                 }
                 let gone = was.recipes.difference(&is.recipes);
                 new.recipes.extend(gone.cloned());
@@ -12589,16 +12604,44 @@ impl State {
         Ok(values)
     }
 
+    /// Whether a programmer's references, or what is cached of them, changed
+    /// since `before`, so that they must be compiled again.
+    fn relinked(&self, before: &State) -> bool {
+        let rules = &self.show.group_recipes.rules;
+        self.hands.0.iter().any(|(number, hand)| {
+            let old = before.hands.0.get(number);
+            if old.map(|o| &o.recipes) != Some(&hand.recipes) {
+                return old.is_some() || !hand.recipes.is_empty();
+            }
+            !hand.recipes.is_empty()
+                && old.is_some_and(|old| {
+                    old.values != hand.values
+                        && hand.values.iter().any(|(key, entry)| {
+                            let source = entry.preset.as_ref();
+                            source.is_some_and(|id| rules.contains_key(id))
+                                && old.values.get(key) != Some(entry)
+                        })
+                })
+        })
+    }
+
     /// A group recipe whose values were taken out of the programmer, as by stop,
     /// goes too. Whether anything was taken out of one. It is refused if only a
     /// part of the group would lose it, as the recipe would bring it back.
-    fn forget_removed_recipes(&mut self, before: &State, kinds: &Kinds) -> Result<bool, String> {
+    fn forget_removed_recipes(
+        &mut self,
+        before: &State,
+        kinds: &Kinds,
+        undoing: bool,
+    ) -> Result<bool, String> {
         let mut any = false;
         for (number, hand) in &mut self.hands.0 {
             let Some(old) = before.hands.0.get(number) else {
                 continue;
             };
-            if old.values == hand.values {
+            // Where Undo changes the references themselves, they say what
+            // there is.
+            if old.values == hand.values || undoing && old.recipes != hand.recipes {
                 continue;
             }
             let mut gone = Vec::new();
@@ -12912,7 +12955,8 @@ impl State {
         for id in old {
             let rule = &self.show.group_recipes.rules[&id];
             let keys = Self::recipe_keys(&self.show, kinds, rule)?;
-            if !made.contains(&id) && keys.iter().all(|k| given.contains(k)) {
+            let all = !keys.is_empty() && keys.iter().all(|k| given.contains(k));
+            if !made.contains(&id) && all {
                 let hand = self.hands.0.get_mut(&number).ok_or("programmer is gone")?;
                 hand.recipes.remove(&id);
             }
@@ -12966,7 +13010,7 @@ impl State {
                 continue;
             }
             let own = keys(id)?;
-            if own.iter().all(|k| values.contains_key(k))
+            if !own.is_empty() && own.iter().all(|k| values.contains_key(k))
                 || from.iter().any(|new| rules.same_target(id, new))
             {
                 held.remove(id);

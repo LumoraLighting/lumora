@@ -2916,3 +2916,122 @@ fn a_designer_stops_an_effect_that_is_a_reference() {
     assert!(!waves(&r));
     opens_again(&r);
 }
+
+/// The percentage that a programmer has for the dimmer of a unit.
+fn dimmed(r: &Runner, number: u64, unit: u64) -> Option<u64> {
+    in_hand(r, number, unit, "dimmer").map(|(v, _)| (v * 100 + 32767) / 65535)
+}
+
+fn chosen_by_kim(r: &mut Runner) -> u64 {
+    let view = state(r, "Kim");
+    let mut all = view["programmers"].as_array().unwrap().iter();
+    let one = all.find(|h| h["chosen"] == true).unwrap();
+    one["number"].as_u64().unwrap()
+}
+
+#[test]
+fn undo_of_a_merge_brings_a_reference_back_with_the_preset_of_now() {
+    let (mut r, _) = with_users("undo-merge-reference", &["Kim", "Bo"]);
+    unhurried(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "dimmer 80",
+            "Store Preset 200.1",
+            "clear",
+            "programmer new Source",
+            "Fixture 1 Thru 3",
+            "dimmer 10",
+        ],
+    )
+    .unwrap();
+    let source = chosen_by_kim(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &["programmer new Into", "Group 201 Reference", "Preset 200.1"],
+    )
+    .unwrap();
+    let into = chosen_by_kim(&mut r);
+    run(&mut r, "Kim", &[&format!("programmer merge {source}")]).unwrap();
+    assert!(!by_reference(&r, into, 1, "dimmer"));
+    run(
+        &mut r,
+        "Bo",
+        &["Fixture 1 Thru 3", "dimmer 40", "Store Preset 200.1"],
+    )
+    .unwrap();
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    assert!(by_reference(&r, into, 1, "dimmer"));
+    assert_eq!(dimmed(&r, into, 1), Some(40));
+    opens_again(&r);
+}
+
+#[test]
+fn undo_of_done_brings_a_reference_back_with_the_group_of_now() {
+    let (mut r, id, number) = given_by_kim(
+        "undo-done-group",
+        &[
+            "Fixture 1 Thru 3",
+            "Store Group 201",
+            "Group 201 Reference",
+            "dimmer 20",
+            "Group 201 Reference Intensity Delegate To Designer Please",
+        ],
+    );
+    design(&mut r, &format!("delegate set {id} dimmer 70"));
+    design(&mut r, &format!("delegate done {id}"));
+    run(&mut r, "Bo", &["Fixture 1 Thru 4", "Store Group 201"]).unwrap();
+    assert_eq!(dimmed(&r, number, 4), Some(70));
+    run(&mut r, "Kim", &["undo"]).unwrap();
+    for unit in 1..=4 {
+        assert_eq!(dimmed(&r, number, unit), Some(20), "{unit}");
+        assert!(by_reference(&r, number, unit, "dimmer"), "{unit}");
+    }
+    opens_again(&r);
+}
+
+#[test]
+fn a_reference_on_a_group_with_nothing_patched_is_kept() {
+    let (mut r, id, number) = given_by_kim(
+        "keep-empty-reference",
+        &[
+            "Fixture 9",
+            "Store Group 202",
+            "Group 202 Reference",
+            "cyan 20",
+            "unpatch 9 thru 9",
+            "Fixture 1 Color Delegate To Designer Please",
+        ],
+    );
+    let recipes = |r: &Runner| {
+        let show: Value = serde_json::from_str(&r.show()).unwrap();
+        show["programmers"][number.to_string()]["recipes"].clone()
+    };
+    let kept = recipes(&r);
+    assert_eq!(kept.as_array().map(Vec::len), Some(1));
+    design(&mut r, &format!("delegate set {id} cyan 70"));
+    design(&mut r, &format!("delegate done {id}"));
+    assert_eq!(recipes(&r), kept);
+    run(
+        &mut r,
+        "Kim",
+        &["programmer new Source", "Fixture 2", "cyan 10"],
+    )
+    .unwrap();
+    let source = chosen_by_kim(&mut r);
+    run(
+        &mut r,
+        "Kim",
+        &[
+            &format!("programmer {number}"),
+            &format!("programmer merge {source}"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(recipes(&r), kept);
+    opens_again(&r);
+}
