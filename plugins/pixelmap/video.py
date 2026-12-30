@@ -68,7 +68,8 @@ class FileVideo:
 
     def read(self, request, limit):
         try:
-            args = command(request, limit)
+            live = request.get("input") in ("camera", "network")
+            args = live_command(request, limit) if live else command(request, limit)
             w, h = request["width"], request["height"]
             if self.stop.is_set():
                 return
@@ -86,7 +87,8 @@ class FileVideo:
                         if len(raw) != w*h*4:
                             break
                         self.latest = (time.monotonic(), (w, h, raw))
-                        self.stop.wait(max(0, 1/30 - (time.monotonic() - before)))
+                        if not live:
+                            self.stop.wait(max(0, 1/30 - (time.monotonic() - before)))
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -121,3 +123,83 @@ class FileVideo:
                 self.process.kill()
             except ProcessLookupError:
                 pass
+
+
+def cameras(system):
+    """Return display labels and capture arguments. Never accept device paths from a show."""
+    import re
+    if system == "linux":
+        return [(p.name, ["-f", "v4l2", "-i", str(p)])
+                for p in sorted(Path("/dev").glob("video[0-9]*"))
+                if re.fullmatch("video[0-9]+", p.name) and p.is_char_device()]
+    if system not in ("darwin", "win32"):
+        return []
+    mac = system == "darwin"
+    kind = "avfoundation" if mac else "dshow"
+    result = subprocess.run([programs()[0], "-nostdin", "-f", kind,
+                             "-list_devices", "true", "-i", "" if mac else "dummy"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            timeout=5, stdin=subprocess.DEVNULL)
+    found = []
+    for line in result.stderr.decode("utf8", "replace").splitlines():
+        if mac and "audio devices" in line.lower():
+            break
+        if mac:
+            match = re.search(r"\[(\d+)\] (.+)$", line)
+            if match:
+                found.append((match[2], ["-f", kind, "-i", match[1]+":none"]))
+        else:
+            match = re.search(r'"([^"]+)"\s+\(video\)', line)
+            if match:
+                found.append((match[1], ["-f", kind, "-i", "video="+match[1]]))
+    return found[:32]
+
+
+class CameraList:
+    def __init__(self):
+        self.items = []
+        self.message = "Listing cameras…"
+        threading.Thread(target=self.scan, daemon=True).start()
+
+    def scan(self):
+        import sys
+        try:
+            self.items = cameras(sys.platform)
+            self.message = "" if self.items else "No cameras found"
+        except (ValueError, OSError, subprocess.SubprocessError):
+            self.message = "Camera list unavailable. Check ffmpeg and system permissions."
+
+
+def network(address):
+    import re
+    from urllib.parse import urlsplit
+    invalid = "Use rtsp, srt or udp without credentials, queries or fragments"
+    if not isinstance(address, str) or not re.fullmatch(
+            r"(rtsp|srt|udp)://[A-Za-z0-9_.:-]+(/[A-Za-z0-9_./-]*)?", address):
+        raise ValueError(invalid)
+    parts = urlsplit(address)
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError(invalid) from None
+    if (not parts.hostname or port == 0 or len(address) > 1024
+            or (parts.scheme != "rtsp" and (not port or parts.path))):
+        raise ValueError(invalid)
+    allowed = {"rtsp":"rtp,tcp,udp", "srt":"srt", "udp":"udp"}[parts.scheme]
+    return ["-protocol_whitelist", allowed, "-fflags", "nobuffer", "-i", address]
+
+
+def live_command(request, limit):
+    width, height = request.get("width"), request.get("height")
+    if any(type(x) is not int or not 1 <= x <= limit for x in (width, height)):
+        raise ValueError("Invalid live frame size")
+    if request["input"] == "camera":
+        device = request.get("_device")
+        if not device:
+            raise ValueError("List and select a camera first")
+        source = device
+    else:
+        source = network(request.get("address"))
+    return [programs()[0], "-nostdin", "-v", "error", *source,
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", f"scale={width}:{height}",
+            "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]

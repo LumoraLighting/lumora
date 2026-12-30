@@ -114,3 +114,42 @@ class FileTests(unittest.TestCase):
         self.assertFalse(state["armed"])
         session.step(settings, RIG, .5)
         self.Popen.assert_called_once()
+
+
+class LiveTests(unittest.TestCase):
+    @patch.object(video, "programs", return_value=("ffmpeg","ffprobe"))
+    @patch.object(video.subprocess, "run")
+    def test_device_lists(self, run, programs):
+        run.return_value.stderr = b"[avfoundation] [0] Front\nAVFoundation audio devices:\n[0] Mic"
+        self.assertEqual(video.cameras("darwin"),[("Front",["-f","avfoundation","-i","0:none"])])
+        run.return_value.stderr = b'[dshow] "USB" (video)\n[dshow] "Mic" (audio)'
+        self.assertEqual(video.cameras("win32"),[("USB",["-f","dshow","-i","video=USB"])])
+        with patch.object(Path,"glob",return_value=[Path("/dev/video2")]), patch.object(Path,"is_char_device",return_value=True):
+            self.assertEqual(video.cameras("linux")[0][1][-1],"/dev/video2")
+
+    def test_network_policy(self):
+        for addr in ("rtsp://host/one","udp://127.0.0.1:5000","srt://host:9999"):
+            self.assertEqual(video.network(addr)[-1],addr)
+        for addr in ("file:///movie","rtsp://me:secret@host/a","udp://host:1?pass=secret",
+                     "srt://host","rtsp://host:99999","rtsp://host/%40secret"):
+            with self.assertRaises(ValueError) as caught:
+                video.network(addr)
+            self.assertNotIn("secret",str(caught.exception))
+
+    @patch.object(video,"programs",return_value=("ffmpeg","ffprobe"))
+    def test_only_latest_frame_survives(self, programs):
+        decoder = Decoder()
+        decoder.frames = [bytes([v])*4 for v in range(100)]
+        request = dict(input="network",address="udp://localhost:5000",width=1,height=1)
+        with patch.object(video.subprocess,"Popen",return_value=decoder) as start:
+            source = video.FileVideo(request,127)
+            try:
+                for _ in range(100):
+                    if not decoder.frames:
+                        break
+                    time.sleep(.002)
+                self.assertEqual(source.poll(),(1,1,bytes(4)))
+                self.assertIs(start.call_args.kwargs["stderr"],video.subprocess.DEVNULL)
+            finally:
+                source.close()
+                source.thread.join(1)
