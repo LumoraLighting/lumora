@@ -26,7 +26,7 @@ else:
     from media_ingest import MAX_BYTES, MAX_SIDE, validate_frame
 
 VERSION = 1
-MAX_WORKERS = 8
+MAX_WORKERS = 16
 MAX_PIXELS = 4096
 MAX_SHARD = 1024
 MAX_HEADER = 128 * 1024
@@ -73,7 +73,7 @@ def request(raw, token, count):
     if not isinstance(raw, dict) or raw.get("token") != token:
         return None
     if set(raw) != {"token", "workers"} or not isinstance(raw["workers"], list) or not 2 <= len(raw["workers"]) <= min(MAX_WORKERS, count):
-        raise ValueError("distributed rendering needs 2–8 workers with nonempty shards")
+        raise ValueError("distributed rendering needs 2–16 workers with nonempty shards")
     # No worker may receive more pixels than its bounded shard renderer.
     shards(count, len(raw["workers"]))
     endpoints = []

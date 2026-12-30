@@ -1032,7 +1032,7 @@ class Session:
             self.arm = self.token()
         return required
 
-    def step(self, settings, rig, seconds):
+    def step(self, settings, rig, seconds, *, indexed=False):
         mapping = settings.get("mapping")
         config = settings.get("_session_config")
         if not isinstance(config, str) or len(config) != 32 or any(c not in "0123456789abcdef" for c in config):
@@ -1126,7 +1126,9 @@ class Session:
                      and settings.get("_session_arm") == self.arm)
         wanted = values if armed else {}
         try:
-            change = packet(wanted, self.held)
+            # Once the engine has acknowledged a dictionary, the encoder
+            # validates its keys. Avoid constructing a second, unused JSON delta.
+            change = None if indexed else packet(wanted, self.held)
         except ValueError as error:
             self.error = str(error)
             self.arm = self.token()
@@ -1257,14 +1259,14 @@ def main():
                 rig = engine.say({"Ask": "Rig"})["Rig"]
                 settings = engine.say({"Ask": "Settings"})["Settings"]
                 next_poll = now + .2
-            msg, wanted, status = session.step(settings, rig, now)
-            if msg["Set"]["values"] or msg["Set"]["gone"]:
+            msg, wanted, status = session.step(settings, rig, now, indexed=engine.dictionary is not None)
+            if wanted != session.held:
                 engine.send_pixels(msg,wanted,session.held)
                 session.accepted(wanted)
             if now >= next_show:
                 engine.say({"Show": status})
                 next_show = now + .25
-            time.sleep(.025)
+            time.sleep(max(0., .025 - (time.monotonic() - start - now)))
     except KeyboardInterrupt:
         pass
     finally:

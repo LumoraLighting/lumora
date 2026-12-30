@@ -14,6 +14,49 @@ from plugins.pixelmap.gpu import Worker
 from plugins.pixelmap.pixelmap import make_plan, render
 
 
+def scale(frames):
+    """Time the dense host path after workers reply, without raising live limits."""
+    from plugins.pixelmap import pixelmap as p, pixelwire
+
+    class Replies:
+        def compose(self, positions, linear, seconds, source):
+            return [source] * len(positions)
+
+    for count in (1024, 4096, 16384):
+        pixels = tuple(p.Pixel(f"f{i//128}", i%128+1, (i/count,.5,.5),
+                               tuple(f"{c}.{i%128+1}" for c in ("red","green","blue","white")),
+                               False,1.,4.) for i in range(count))
+        plan = p.Plan(pixels, (), renderer="distributed")
+        cache, replies = p.RenderDeltaCache(), Replies()
+        timings = {"convert": [], "encode": [], "total": []}
+        # Above the LPX1 dictionary limit, measure independent codec blocks
+        # only. They are never sent or presented as one atomic transaction.
+        width = pixelwire.MAX_KEYS // 4
+        blocks = [pixelwire.Dictionary((px.unit,c) for px in pixels[i:i+width]
+                                       for c in px.channels)
+                  for i in range(0,count,width)]
+        previous = [{} for _ in blocks]
+        for frame in range(frames+2):
+            colour = ((frame%127+1)/128,)*4
+            start = time.perf_counter()
+            values, _ = render(plan, frame/30, colour, coordinator=replies, cache=cache)
+            middle = time.perf_counter()
+            if len(values) != count*4:
+                raise RuntimeError("partial RGBW frame")
+            for i, block in enumerate(blocks):
+                subset = values if len(blocks)==1 else {k:values[k] for k in block.keys}
+                pixelwire.encode(block, bytes(16), frame+1, subset, previous[i])
+                previous[i] = subset
+            end = time.perf_counter()
+            if frame >= 2:
+                for key, elapsed in zip(timings, (middle-start,end-middle,end-start)):
+                    timings[key].append(elapsed*1000)
+        print(f"{count} dense RGBW, {len(blocks)} codec block(s), host only, no worker or engine latency")
+        for key, samples in timings.items():
+            print(f"  {key} median {statistics.median(samples):.2f} ms "
+                  f"p95 {sorted(samples)[math.ceil(.95*frames)-1]:.2f} ms")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", action="store_true", help="explicitly test the optional GPU worker too")
@@ -21,9 +64,12 @@ def main():
     parser.add_argument("--pixels", type=int, choices=(512,1024), default=512)
     parser.add_argument("--media", action="store_true", help="mix static raster and changing RGBA source layers")
     parser.add_argument("--media-side", type=int, choices=(16,256), default=16)
+    parser.add_argument("--scale", action="store_true", help="measure dense distributed host costs")
     args = parser.parse_args()
     if not 10 <= args.frames <= 1000:
         parser.error("frames must be 10–1000")
+    if args.scale:
+        return scale(args.frames)
     n = args.pixels
     rig = [{"id":"bench", "number":1, "kind":"RGBW", "attributes":[
         f"{name}.{i}" for i in range(1,n+1) for name in ("red","green","blue","white")]}]

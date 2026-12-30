@@ -130,11 +130,11 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(broken.sent,records[:1])
 
     def test_worker_loss_releases_and_requires_new_pairing_and_arm(self):
-        a,_ = self.worker()
-        b,process = self.worker()
+        workers = [self.worker() for _ in range(4)]
+        process = workers[-1][1]
         rig = [{"number":1,"id":"s","kind":"LED","attributes":
-                [f"{c}.{i}" for i in range(1,17) for c in ("red_led","green_led","blue_led","white_led")]}]
-        mapping = {"renderer":"distributed","strips":[{"targets":[{"id":"s","first":1,"count":16}]}],
+                [f"{c}.{i}" for i in range(1,4097) for c in ("red_led","green_led","blue_led","white_led")]}]
+        mapping = {"renderer":"distributed","strips":[{"targets":[{"id":"s","first":1,"count":4096}]}],
                    "layers":[{"kind":"gradient","a":[1,0,0,0],"b":[0,0,1,.1]}]}
         session = p.Session()
         self.addCleanup(session.stop_distribution)
@@ -143,7 +143,7 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(wanted)
         self.assertTrue(status["renderer"]["pending"])
         settings["_session_workers"] = {"token":status["distributed"]["token"],
-                                       "workers":[vars(a),vars(b)]}
+                                       "workers":[vars(endpoint) for endpoint,_ in workers]}
         _,wanted,status = session.step(settings,rig,.1)
         self.assertTrue(status["distributed"]["ready"],status)
         self.assertFalse(wanted)
@@ -151,7 +151,11 @@ class DistributionTests(unittest.TestCase):
         _,wanted,status = session.step(settings,rig,.2)
         self.assertTrue(status["armed"],status)
         self.assertEqual(wanted,p.render(p.make_plan(mapping,rig),.2)[0])
+        self.assertEqual(len(wanted),16384)
         session.accepted(wanted)
+        change,again,_ = session.step(settings,rig,.25,indexed=True)
+        self.assertIsNone(change)
+        self.assertEqual(again,wanted)
         old_arm,old_token=status["arm"],status["distributed"]["token"]
         process.kill();process.wait(timeout=5)
         change,wanted,status = session.step(settings,rig,.3)
@@ -160,12 +164,19 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(status["distributed"]["ready"])
         self.assertNotEqual(status["arm"],old_arm)
         self.assertNotEqual(status["distributed"]["token"],old_token)
-        self.assertEqual(len(change["Set"]["gone"]),64)
+        self.assertEqual(len(change["Set"]["gone"]),16384)
         session.accepted(wanted)
         _,wanted,status = session.step(settings,rig,.4)
         self.assertFalse(wanted)
         self.assertTrue(status["renderer"]["pending"])
         self.assertEqual(status["distributed"]["workers"],[])
+
+    def test_sixteen_workers_cover_every_pixel_exactly_once(self):
+        shards = d.shards(4096,16)
+        self.assertEqual([i for start,end in shards for i in range(start,end)], list(range(4096)))
+        for count, workers in [(4097,16),(4096,17)]:
+            with self.assertRaises(ValueError):
+                d.shards(count,workers)
 
     def test_pin_and_pairing_rejected(self):
         a,_=self.worker()

@@ -125,7 +125,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("distributedControls").hidden=$("renderer").value!=="distributed"&&!dist?.required;
     $("count").max=$("renderer").value==="distributed"?"4096":"1024";
     for(const id of ["workerAddress","workerPort","workerFingerprint","workerToken","addWorker","clearWorkers"])$(id).disabled=active||connecting;
-    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add "+Math.max(2,Math.ceil((shows?.pixels??0)/1024))+"–8 paired workers (session only).";
+    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add "+Math.max(2,Math.ceil((shows?.pixels??0)/1024))+"–16 paired workers (session only).";
     $("startWorkers").disabled=!validated()||!dist?.required||!dist.token||active||connecting||workerDraft.length<Math.max(2,Math.ceil(shows.pixels/1024))||workerDraft.length>shows.pixels;
     $("stopWorkers").disabled=!active&&!connecting;
     $("distributedStatus").textContent=connecting?"Connecting…":dist?.error??(dist?.ready?
@@ -138,7 +138,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const octets=address.split(".");
       if(octets.length!==4||!octets.every(x=>/^(0|[1-9][0-9]{0,2})$/.test(x)&&Number(x)<=255)||address==="0.0.0.0"||Number(octets[0])>=224&&Number(octets[0])<=239||address==="255.255.255.255")throw Error("Choose an explicit unicast IPv4 address");
       if(!Number.isInteger(port)||port<1024||port>65535||!(/^[0-9a-f]{64}$/.test(fingerprint))||!(/^[0-9a-f]{64}$/.test(token)))throw Error("Enter a valid port, SHA256 certificate pin and pairing token");
-      if(workerDraft.length>=8||workerDraft.some(w=>w.address===address&&w.port===port))throw Error("Maximum eight unique workers");
+      if(workerDraft.length>=16||workerDraft.some(w=>w.address===address&&w.port===port))throw Error("Maximum sixteen unique workers");
       workerDraft.push({address,port,fingerprint,token});$("workerToken").value="";refreshDistribution();
     }catch(error){tell(error.message);}
   };
@@ -146,6 +146,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("startWorkers").onclick=()=>{
     const dist=shows?.distributed;
     if($("startWorkers").disabled)return;
+    const bytes=new TextEncoder().encode(JSON.stringify({mapping:saved,workers:workerDraft})).length;
+    if(bytes>7600){tell("Mapping and worker list exceed the settings budget. Reduce the mapping or worker count.");return;}
     workerPending=dist.token;
     lumora.set({_session_workers:{token:dist.token,workers:workerDraft.map(w=>({...w}))},_session_arm:null});
     refreshDistribution();
