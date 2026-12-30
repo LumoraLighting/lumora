@@ -43,7 +43,8 @@ def main():
                 elapsed = (time.perf_counter_ns()-start)/1e6
                 if i >= 3:
                     samples[key].append(elapsed)
-            assert results["cached"] == results["uncached"]
+            if results["cached"] != results["uncached"]:
+                raise AssertionError(f"{name} frame {i} differs from uncached output")
         print(json.dumps({"case":name, "pixels":len(pixels),
                           "p50_ms":{k:round(statistics.median(v),3) for k,v in samples.items()},
                           "p95_ms":{k:round(sorted(v)[(95*len(v)+99)//100-1],3) for k,v in samples.items()}}), flush=True)

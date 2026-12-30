@@ -1029,6 +1029,7 @@ impl Runner {
     pub fn open(rig: Rig, show: &str, fade_us: i64) -> Result<Runner, String> {
         let mut show = Show::loads(show)?;
         let patch = show.patch.clone().unwrap_or_else(|| rig.units.clone());
+        editor::upgrade_recipe_cache(&mut show, &patch, &rig.types)?;
         check_show(&show, &patch, &rig.types)?;
         let fade = FadeSettings {
             delay_us: 0,
@@ -1956,6 +1957,7 @@ impl Runner {
     /// can be loaded with this rig.
     pub fn recover(&mut self, show: &str, now_us: i64) -> Result<(), String> {
         let mut show = Show::loads(show)?;
+        self.editor.upgrade(&mut show)?;
         self.editor.check_recovery(&show)?;
         self.pages = std::mem::take(&mut show.pages);
         self.pages_count += 1;
@@ -6091,6 +6093,13 @@ impl Runner {
         {
             return Err("designer assignments require an operator".into());
         }
+        if !self.editor.delegations().active.is_empty() {
+            if let Link::Here(stage) = &mut self.link {
+                stage.advance(now_us)?;
+            }
+            let passed = self.look(now_us)?.passed;
+            self.editor.delegate_passed(&passed);
+        }
         let was = self.editor.trial();
         let result = self.delegate_order(rest);
         match result {
@@ -6548,11 +6557,13 @@ impl Runner {
         }
         let revision = Some(self.editor.revision());
         let mut stored = self.editor.take_stored();
-        let touched = self.editor.take_touched();
+        let mut touched = self.editor.take_touched();
         if self.sent.revision == revision && stored.is_none() && touched.is_empty() {
             return Ok(());
         }
         let hands_us = self.editor.take_hands_us();
+        let (put, kept) = self.editor.take_returned();
+        touched.extend(put.iter().cloned());
         let whole = self.sent.revision.is_none();
         let now = &self.editor.show().lists;
         let features = &self.editor.show().features;
@@ -6634,6 +6645,8 @@ impl Runner {
             lists_gone,
             values,
             values_gone: old.into_keys().collect(),
+            values_taken: kept.into_iter().collect(),
+            values_new: put.into_iter().collect(),
             values_us: hands_us.filter(|us| *us > 0),
             patch,
             masters: new_masters.then(|| masters.clone()),
@@ -8445,5 +8458,56 @@ fn dark(blackout: bool, level: u16) -> Option<String> {
         (true, _) => Some("BLACKOUT, all dimmers are at 0".into()),
         (_, u16::MAX) => None,
         _ => Some(format!("master at {}%", master(level))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::users::Users;
+
+    /// After a command that failed, the engine is told the whole show again.
+    #[test]
+    fn done_and_cancel_in_a_whole_edit() {
+        let home = std::env::temp_dir().join(format!("lumora-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        for (done, expected) in [(true, 90), (false, 50)] {
+            let _ = std::fs::remove_file(home.join("users.json"));
+            let (users, _) = Users::open(&home);
+            for words in ["add Kim change", "add Designer look"] {
+                let order = crate::users::order(words).unwrap().unwrap();
+                users.order(order).unwrap();
+            }
+            let mut r = Runner::load(
+                include_str!("../../rigs/iforte-ltx-24/patch.json"),
+                include_str!("../../rigs/iforte-ltx-24/fixtures.json"),
+                include_str!("../../profiles/robe-iforte-ltx-mode-1.json"),
+                "[]",
+                0,
+            )
+            .unwrap();
+            r.set_users(users);
+            let run = |r: &mut Runner, user: &str, right, line: &str| {
+                let lines = [line.to_string()];
+                r.work_as(user, "192.168.1.20", right, None, &lines)
+                    .unwrap();
+            };
+            for line in ["Fixture 1", "cyan 50", "Store Cue 1", "clear", "cyan 10"] {
+                run(&mut r, "Kim", Right::Change, line);
+            }
+            let line = "Fixture 1 Color Delegate To Designer Please";
+            run(&mut r, "Kim", Right::Change, line);
+            let id = r.editor.delegations().active.keys().next().unwrap().clone();
+            let line = format!("delegate set {id} cyan 90");
+            run(&mut r, "Designer", Right::Look, &line);
+            run(&mut r, "Kim", Right::Change, "g");
+            r.sent = Sent::default();
+            let line = format!("delegate {} {id}", if done { "done" } else { "cancel" });
+            run(&mut r, "Designer", Right::Look, &line);
+            let view = r.view(0).unwrap();
+            let cyan = view["units"][0]["levels"]["cyan"].as_u64().unwrap();
+            assert_eq!((cyan * 100 + 32767) / 65535, expected, "done: {done}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

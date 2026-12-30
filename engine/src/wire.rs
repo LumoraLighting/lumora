@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 40;
+pub const VERSION: u32 = 41;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -830,6 +830,14 @@ pub struct Edit {
     /// the one from before.
     pub values: Vec<(String, String, u16)>,
     pub values_gone: Vec<(String, String)>,
+    /// A cue had these before the programmer showed something else for a while,
+    /// or has taken that since. It keeps them, also where the value is in
+    /// `values` again.
+    #[serde(default)]
+    pub values_taken: Vec<(String, String)>,
+    /// Those of `values` that are set now also in a `whole` edit.
+    #[serde(default)]
+    pub values_new: Vec<(String, String)>,
     /// How long the change of these values takes, if not at once.
     #[serde(default)]
     pub values_us: Option<i64>,
