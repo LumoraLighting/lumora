@@ -288,6 +288,10 @@ Before step 15, so that the pages for sound are made in the new look from the st
 16. **The new interface** (78, #590). Done when a whole evening can be patched, programmed, run and busked on ready-made pages at 1440 × 900, with only a mouse or only a keyboard, and nothing cut off.
    - Dense parts on the free canvas in the look of ETC Eos, for mouse and keyboard first: fixtures by feature group with their presets, values, cues, playbacks and patch.
    - Effects of key frames, with curves, layers, overlap and Quick build.
+
+18. **Ready for a real show** (#598). Done when a tour show can be taken to a venue with other lamps, put right there and run, with what a desk needs for that.
+   - What a show needs first: lamps that hang the other way, park, gobos and colours by name, another type of lamp and clone without losing the show, blind, and paper.
+   - Then house and tour: DMX in, parts of other shows, versions for venues, finding where lamps hang, followspots and RDM. Boxes for DMX over USB are left out (maintainer, 2026-12-30).
    - The installer is planned after this step.
 
 ### G. Sound, video and pixels
