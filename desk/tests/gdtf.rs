@@ -703,6 +703,26 @@ fn cell_positions_follow_the_dmx_order_and_survive_saving() {
     let grid = made(&file(&matrix, &channels)).profile;
     assert_eq!(grid.cell_position(1), Some([1., 2.11, 3.]));
     assert_eq!(grid.cell_position(3), Some([0.8, 2.11, 3.]));
+    let target = matrix.replace(
+        r#"<Geometry Name="Cell">"#,
+        &format!(r#"<Geometry Name="Cell" Position="{}">"#, position(5., 0.)),
+    );
+    assert_eq!(made(&file(&target, &channels)).profile, grid);
+    let split = [
+        channel("1", own, "ColorAdd_R", ""),
+        channel("2", r#"DMXBreak="Overwrite" Geometry="Cell""#, "Dimmer", ""),
+    ];
+    assert_eq!(
+        made(&file(&target, &split)).profile.cell_position(1),
+        grid.cell_position(1)
+    );
+    for x in [0., 2.] {
+        let root = bar("").replace(
+            r#"<Geometry Name="Body">"#,
+            &format!(r#"<Geometry Name="Body" Position="{}">"#, position(x, 0.)),
+        );
+        assert_eq!(made(&file(&root, &channels)).profile, plain);
+    }
     let broken = matrix.replace(&position(0.1, 0.2), "bad");
     assert_eq!(
         made(&file(&broken, &channels)).profile.cell_position(3),
