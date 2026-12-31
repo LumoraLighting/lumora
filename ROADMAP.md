@@ -304,6 +304,10 @@ Before step 15, so that the pages for sound are made in the new look from the st
    - Dense parts on the free canvas in the look of ETC Eos, for mouse and keyboard first: fixtures by feature group with their presets, values, cues, playbacks and patch.
    - Effects of key frames, with curves, layers, overlap and Quick build.
 
+20. **Fixes after the new interface** (#631). Done when the small faults that were left while step 16 was built are gone, with a test for each.
+   - A line that begins with a group no longer saves over it, the marks for up and down, the fixture table with several types of lamp, and the missing tests of the keyboard layouts.
+   - What the maintainer finds while trying the new interface is added before the list is approved.
+
 18. **Ready for a real show** (#598). Done when a tour show can be taken to a venue with other lamps, put right there and run, with what a desk needs for that.
    - What a show needs first: lamps that hang the other way, park, gobos and colours by name, another type of lamp and clone without losing the show, blind, and paper.
    - Then house and tour: DMX in, parts of other shows, versions for venues, finding where lamps hang, followspots and RDM. Boxes for DMX over USB are left out (maintainer, 2026-12-30).
