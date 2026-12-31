@@ -2192,7 +2192,7 @@ impl Playback {
                     value: between(under, mix.of(under, v, there, level), cover),
                     held: true,
                 };
-                took(layer.list, out.value != under || there == 0);
+                took(layer.list, out.value != under);
                 there = between(there, FULL, cover);
                 continue;
             }
@@ -2236,10 +2236,7 @@ impl Playback {
                 held: true,
             };
             // One that is faded down, or whose effect is hidden, does not show.
-            took(
-                layer.list,
-                value != under || (level == FULL && shows == FULL),
-            );
+            took(layer.list, value != under || level == FULL);
         }
         out
     }
@@ -2324,11 +2321,9 @@ impl Playback {
             }
         }
         // One that fades out, with nothing under it.
-        for (key, glide) in &self.glides {
-            if glide.own && !glide.is_over(now_us) && !all.contains_key(key) {
-                if let Some((value, _)) = self.glide(key, now_us) {
-                    all.insert(key, (None, value));
-                }
+        for key in self.glides.keys() {
+            if let Some((value, _)) = self.glide(key, now_us) {
+                all.entry(key).or_insert((None, value));
             }
         }
         let holder = |((unit, attribute), (list, value)): (&Key, (Option<u64>, u16))| Holder {

@@ -1001,6 +1001,15 @@ fn sheets_asked_all_the_time_do_not_hold_up_a_command() {
     let (status, data) = p.get(&p.look, "/sheet/features");
     assert_eq!(status, 200);
     assert!(data.contains("\"features\""));
+    // A user on the network has a selection of their own.
+    p.here(&["f 1"]);
+    let selected = |text: &str| {
+        let page: Value = serde_json::from_str(text).unwrap();
+        page["rows"][0]["selected"].clone()
+    };
+    let (_, here) = request(port, "", "/sheet/features", None);
+    assert_eq!(selected(&here), true);
+    assert_eq!(selected(&p.get(&p.look, "/sheet/features").1), false);
     let started = Instant::now();
     assert_eq!(sheet()["total"], 1000);
     let one_sheet = started.elapsed();

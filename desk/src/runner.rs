@@ -7190,8 +7190,6 @@ impl Runner {
                     }
                     None => part.lists = show.lists.clone(),
                 }
-                // For the priorities of lists.
-                part.features = show.features.clone();
                 part.group_recipes = show.group_recipes.clone();
                 part.groups = show.groups.clone();
                 part.presets = show.presets.clone();
@@ -7310,7 +7308,8 @@ impl Runner {
                     let selected = stages.iter().find(|s| s.number == list);
                     let (value, told) = match &live {
                         None => {
-                            let told = selected.map(|s| place.told(s)).unwrap_or_default();
+                            let told = selected.map(|s| place.told(s));
+                            let told = told.ok_or("no such cue")?;
                             (told.then, told)
                         }
                         Some((output, holders, by_hand)) => {
@@ -7367,10 +7366,7 @@ impl Runner {
             let groups: Vec<_> = show
                 .groups
                 .iter()
-                .filter(|(_, group)| {
-                    !group.holds.is_empty()
-                        && group.holds.iter().all(|id| visible.contains(id.as_str()))
-                })
+                .filter(|(_, group)| group.holds.iter().all(|id| visible.contains(id.as_str())))
                 .map(|(id, group)| json!({"id":id,"name":group.about.name,"members":group.holds}))
                 .collect();
             Ok(
@@ -8823,23 +8819,60 @@ impl<'a> CueChange<'a> {
 }
 
 /// What the feature sheets say of one value, but for the value itself.
-#[derive(Default, Clone)]
+///
+/// The status is that of the first row that fits. It is never null.
+///
+/// | status      | when |
+/// |-------------|------|
+/// | `hand`      | the programmer changes what the lamp does: the value, its offset, or an effect that it starts, changes or stops. Live sheet only. |
+/// | `up`        | the cue made the level, the value with its offset, higher. Or it left the level and made the effect bigger. |
+/// | `down`      | the same, lower or smaller. |
+/// | `unchanged` | all else: also another speed or shape only, which does count in `changed`, and a value that nothing holds. |
+///
+/// An effect is bigger by its amount, and at the same amount by how far it
+/// goes. A cue that lets a value go has changed it. A list that is released has
+/// no cue on stage any more.
+///
+/// A preset is named only if what decides the value has it from that preset,
+/// the lamp is at it, and no offset or effect moves it.
 struct Told {
     before: u16,
     then: u16,
     changed: bool,
-    /// None only on the live sheet, where nothing holds the value.
-    status: Option<&'static str>,
+    status: &'static str,
     source: Option<Value>,
 }
 
-/// Which way something went.
-fn went<T: Ord>(before: T, then: T) -> &'static str {
-    match then.cmp(&before) {
+/// What a cue does to one value.
+#[derive(Clone, Copy)]
+struct Change {
+    before: u16,
+    then: u16,
+    changed: bool,
+    level: std::cmp::Ordering,
+    size: std::cmp::Ordering,
+}
+
+fn word(way: std::cmp::Ordering) -> &'static str {
+    match way {
         std::cmp::Ordering::Less => "down",
         std::cmp::Ordering::Equal => "unchanged",
         std::cmp::Ordering::Greater => "up",
     }
+}
+
+/// The values of the effect on an attribute that are in `of`.
+fn effect_of<'a, V>(
+    of: &'a BTreeMap<Key, V>,
+    (unit, attribute): &'a Key,
+) -> impl Iterator<Item = (Param, &'a V)> {
+    let from = (unit.clone(), format!("{attribute}."));
+    let all = of.range(from.clone()..);
+    let all = all.take_while(move |(k, _)| k.0 == from.0 && k.1.starts_with(&from.1));
+    all.filter_map(move |(k, v)| {
+        let (of, param) = effects::split(&k.1)?;
+        (of == attribute && param != Param::Offset).then_some((param, v))
+    })
 }
 
 /// One value of the feature sheets.
@@ -8853,9 +8886,27 @@ struct Spot<'a> {
 struct Left {
     base: u16,
     offset: i32,
-    /// The values of its effect, if one runs, and how far.
+    /// The values of its effect, if one runs.
     effect: Vec<(Param, u16)>,
     amount: u16,
+}
+
+impl Left {
+    fn level(&self) -> u16 {
+        (i32::from(self.base) + self.offset).clamp(0, i32::from(u16::MAX)) as u16
+    }
+
+    /// How big its effect is: the amount, then how far it goes. On pan and
+    /// tilt that is from the value underneath, else from the level to where it
+    /// goes.
+    fn size(&self, position: bool) -> (u16, u32) {
+        let goals = self.effect.iter().filter(|(p, _)| p.is_goal());
+        let far = goals.map(|&(_, to)| match position {
+            true => effects::offset_of(to).unsigned_abs(),
+            false => u32::from(to.abs_diff(self.level())),
+        });
+        (self.amount, far.max().unwrap_or(0))
+    }
 }
 
 impl Spot<'_> {
@@ -8864,25 +8915,19 @@ impl Spot<'_> {
     }
 
     fn left(&self, state: &lumora_engine::cues::State) -> Left {
-        let base = state.get(&self.key);
+        let base = state.get(&self.key).map_or(self.default, |v| v.0);
         let offset = state.get(&self.param(Param::Offset));
-        let from = (self.key.0.clone(), format!("{}.", self.key.1));
-        let params = state.range(from.clone()..);
-        let params = params.take_while(|(k, _)| k.0 == from.0 && k.1.starts_with(&from.1));
-        let mut effect: Vec<(Param, u16)> = params
-            .filter_map(|(k, v)| {
-                let (attribute, param) = effects::split(&k.1)?;
-                (attribute == self.key.1 && param != Param::Offset).then_some((param, v.0))
-            })
-            .collect();
+        let offset = offset.map_or(0, |v| effects::offset_of(v.0));
+        let effect = effect_of(state, &self.key);
+        let mut effect: Vec<(Param, u16)> = effect.map(|(p, v)| (p, v.0)).collect();
         let amount = effect.iter().find(|(p, _)| *p == Param::Amount);
         let amount = amount.map_or(0, |(_, v)| *v);
         if amount == 0 {
             effect.clear();
         }
         Left {
-            base: base.map_or(self.default, |v| v.0),
-            offset: offset.map_or(0, |v| effects::offset_of(v.0)),
+            base,
+            offset,
             effect,
             amount,
         }
@@ -8892,36 +8937,43 @@ impl Spot<'_> {
         crate::families::feature_source(self.show, &self.key, &link?)
     }
 
-    /// What the cue of a stage does here.
-    fn told(&self, stage: &CueChange) -> Told {
+    fn change(&self, stage: &CueChange) -> Change {
         let was = self.left(&stage.before);
         let is = self.left(&stage.then);
-        let put = |l: &Left| (i32::from(l.base) + l.offset).clamp(0, i32::from(u16::MAX)) as u16;
-        let (before, then) = (put(&was), put(&is));
-        let changed = then != before || was.effect != is.effect;
-        let status = match went(before, then) {
-            // Only its effect changed.
-            "unchanged" if changed => match is.amount < was.amount {
-                true => "down",
-                false => "up",
-            },
-            way => way,
-        };
-        // With an offset or an effect the lamp is not where the preset has it.
-        let link = stage.then.get(&self.key);
-        let link = link.filter(|_| is.offset == 0 && is.amount == 0);
-        let link = link.and_then(|(_, cue)| stage.list.cues.link_in(cue, &self.key));
-        Told {
+        let position = effects::is_position(&self.key.1);
+        let (before, then) = (was.level(), is.level());
+        Change {
             before,
             then,
-            changed,
-            status: Some(status),
-            source: self.source(link),
+            changed: then != before || was.effect != is.effect,
+            level: then.cmp(&before),
+            size: is.size(position).cmp(&was.size(position)),
         }
     }
 
-    /// What it is on the output. The engine says what decides it, its offset and
-    /// its effect. A preset is only named if the lamp is at it.
+    /// The preset that the cue of a stage has the value from, and the value.
+    fn linked(&self, stage: &CueChange) -> Option<(String, u16)> {
+        let (value, cue) = stage.then.get(&self.key)?;
+        Some((stage.list.cues.link_in(cue, &self.key)?, *value))
+    }
+
+    /// What a cue leaves, for the sheet of that cue.
+    fn told(&self, stage: &CueChange) -> Told {
+        let change = self.change(stage);
+        let is = self.left(&stage.then);
+        let link = self.linked(stage);
+        let link = link.filter(|_| is.offset == 0 && is.amount == 0);
+        Told {
+            before: change.before,
+            then: change.then,
+            changed: change.changed,
+            status: word(change.level.then(change.size)),
+            source: self.source(link.map(|(preset, _)| preset)),
+        }
+    }
+
+    /// The same for the output. The engine says what decides the value, its
+    /// offset and its effect.
     fn won(
         &self,
         stages: &[CueChange],
@@ -8931,61 +8983,59 @@ impl Spot<'_> {
     ) -> Told {
         let base = holders.get(&self.key);
         let offset = holders.get(&self.param(Param::Offset));
-        let offset = offset.filter(|(_, v)| *v != NO_OFFSET);
-        let effect = holders.get(&self.param(Param::Amount));
-        let effect = effect.filter(|(_, v)| *v > 0);
-        let moved = offset.is_some() || effect.is_some();
-        let on_stage = selected.map(|s| self.told(s)).unwrap_or_else(|| Told {
-            before: self.default,
-            then: self.default,
-            ..Told::default()
-        });
-        let holding = [base, effect, offset];
-        if holding.iter().all(Option::is_none) {
-            return Told {
-                status: None,
-                source: None,
-                ..on_stage
-            };
-        }
-        if holding.iter().flatten().any(|(list, _)| list.is_none()) {
-            let hand = by_hand.get(&self.key);
-            let at = hand.filter(|h| !moved && h.value == output);
-            let at = at.filter(|_| base.is_some_and(|(list, _)| list.is_none()));
-            return Told {
-                status: Some("hand"),
-                source: at.and_then(|h| self.source(h.preset.clone())),
-                ..on_stage
-            };
-        }
-        // Of the list that decides the value. If its cue leaves it as it was,
-        // that of the effect or offset on it.
-        let of = |held: Option<&(Option<u64>, u16)>| {
+        let amount = holders.get(&self.param(Param::Amount));
+        let shifted = offset.is_some_and(|(_, v)| *v != NO_OFFSET);
+        let runs = amount.is_some_and(|(_, v)| *v > 0);
+        let stage_of = |held: Option<&(Option<u64>, u16)>| {
             let number = held?.0?;
-            let stage = stages.iter().find(|s| s.number == number)?;
-            Some((stage, self.told(stage)))
+            stages.iter().find(|s| s.number == number)
         };
-        let mut all = holding.into_iter().filter_map(of);
-        let first = all.next();
-        let decides = match first {
-            Some((_, ref told)) if told.status == Some("unchanged") => {
-                all.find(|(_, t)| t.changed).or(first)
+
+        let link = match base {
+            Some((None, _)) => {
+                let hand = by_hand.get(&self.key);
+                hand.and_then(|h| Some((h.preset.clone()?, h.value)))
             }
-            first => first,
+            held => stage_of(held).and_then(|s| self.linked(s)),
         };
-        // A list that was released, and still fades, goes to the default.
-        let Some((stage, mut told)) = decides else {
-            return Told {
-                status: Some(went(output, self.default)),
-                source: None,
-                ..on_stage
-            };
-        };
-        let its = base.is_some_and(|(list, _)| *list == Some(stage.number));
-        if !its || moved || output != self.left(&stage.then).base {
-            told.source = None;
+        let link = link.filter(|(_, value)| !shifted && !runs && *value == output);
+        let source = self.source(link.map(|(preset, _)| preset));
+
+        let programmer = |held: Option<&(Option<u64>, u16)>| matches!(held, Some((None, _)));
+        let cued = |has: fn(&Left) -> bool| stages.iter().any(|s| has(&self.left(&s.then)));
+        let hand = programmer(base)
+            || programmer(offset) && (shifted || cued(|l| l.offset != 0))
+            || effect_of(holders, &self.key).any(|(_, h)| programmer(Some(h)))
+                && (runs || cued(|l| l.amount > 0));
+
+        // The level is that of the list that decides the value, or of the one
+        // whose offset is on it, and the size that of the list of the effect.
+        let of = |held| stage_of(held).map(|s| self.change(s));
+        let moved = |c: &Change| c.level.is_ne();
+        let value = of(base);
+        let level = value.filter(moved).or(of(offset).filter(moved));
+        let effect = of(amount);
+        let mut decides = level.or(effect.filter(|c| c.changed)).or(value);
+        let mut way = level.map_or(effect.map(|c| c.size), |c| Some(c.level));
+        // Nothing holds it: a cue that let it go has changed it.
+        if [base, offset, amount].iter().all(Option::is_none) {
+            let mut all = stages.iter().map(|s| self.change(s));
+            decides = all.find(|c| c.changed);
+            way = decides.map(|c| c.level.then(c.size));
         }
-        told
+        let status = match hand {
+            true => "hand",
+            false => word(way.unwrap_or(std::cmp::Ordering::Equal)),
+        };
+        // Where no cue of a list holds it, what the cue on stage does.
+        let told = decides.or_else(|| selected.map(|s| self.change(s)));
+        Told {
+            before: told.map_or(self.default, |c| c.before),
+            then: told.map_or(self.default, |c| c.then),
+            changed: told.is_some_and(|c| c.changed),
+            status,
+            source,
+        }
     }
 }
 

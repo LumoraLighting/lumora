@@ -138,6 +138,7 @@ pub(crate) fn screen_colour(values: &serde_json::Map<String, Value>) -> [u8; 3] 
         } else {
             0.
         };
-        ((base + level("white")).min(1.) * 255.).round() as u8
+        // More than full stays at 255.
+        ((base + level("white")) * 255.).round() as u8
     })
 }

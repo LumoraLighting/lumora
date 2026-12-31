@@ -301,6 +301,7 @@ fn server_answers_its_own_page_only() {
         ("/sheet/features/1/2.5", r#"{"target":[1,"2.5"]}"#),
         ("/sheet/features/1", "404"),
         ("/sheet/features/1/2/3", "404"),
+        ("/sheet/features/1/", "404"),
         ("/sheet/fixtures/invalid/values", "404"),
         ("/sheet/groups/2", "[2]"),
         ("/sheet/groups/2/1", "[2,1]"),
@@ -1855,14 +1856,13 @@ fn features_have_a_status_during_a_fade_and_a_release() {
     let dimmer = now(&r, "dimmer", "dimmer", LATER + 5_000_000);
     assert_eq!(dimmer["status"], "up");
     assert!(dimmer["source"].is_null());
-    // While a list that was released lets go, it still holds the lamp.
+    // A list that is released has no cue on stage, so no cue changes it.
     run(&mut r, 2 * LATER, &["r 1", "r 2"]);
     let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER + 5_000_000);
     assert!(dimmer["value"].as_u64().unwrap() > 0, "{dimmer}");
-    assert_eq!(dimmer["status"], "down");
-    // And nothing does when it is done.
+    assert_eq!(dimmer["status"], "unchanged");
     let dimmer = now(&r, "dimmer", "dimmer", 3 * LATER);
-    assert!(dimmer["status"].is_null(), "{dimmer}");
+    assert_eq!(dimmer["status"], "unchanged");
 }
 
 #[test]
@@ -1935,4 +1935,479 @@ fn features_mix_the_screen_colour_and_count_cells_with_their_unit() {
         assert_eq!(row["group"], "Bar", "{}", row["number"]);
         assert_eq!(row["selected"], true, "{}", row["number"]);
     }
+}
+
+/// Cue 1 is on stage with the dimmer of fixture 1 swinging from 100 % to 0.
+fn waving() -> Runner {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "wave dimmer 0",
+            "speed 60",
+            "Store Cue 1",
+            "clear",
+            "g 1",
+        ],
+    );
+    r
+}
+
+#[test]
+fn features_say_by_hand_for_an_effect_that_is_changed_or_stopped() {
+    let status = |r: &Runner, at| now(r, "dimmer", "dimmer", at)["status"].clone();
+    for line in ["speed 6", "stop dimmer"] {
+        let mut r = waving();
+        assert_eq!(status(&r, LATER), "up");
+        run(&mut r, LATER, &["f 1", line]);
+        assert_eq!(status(&r, 2 * LATER), "hand", "{line}");
+    }
+    // With no effect left, a stop by hand changes nothing.
+    let mut r = waving();
+    run(&mut r, LATER, &["f 1", "stop dimmer", "r 1"]);
+    assert_eq!(status(&r, 2 * LATER), "unchanged");
+}
+
+/// The status and "changed" of the dimmer on the sheet of a cue.
+fn cue_says(r: &Runner, cue: &str, family: &str, name: &str) -> (String, bool) {
+    let page = features(r, Some(cue));
+    let value = &page["rows"][0]["features"][family]["values"][name];
+    let status = value["status"].as_str().unwrap().to_string();
+    (status, value["changed"].as_bool().unwrap())
+}
+
+#[test]
+fn features_tell_the_size_of_an_effect_from_its_speed_and_shape() {
+    let mut r = waving();
+    for (cue, lines) in [
+        ("2", ["speed 30", "speed 30"]),
+        ("3", ["speed 200", "speed 200"]),
+        ("4", ["wave dimmer 90", "speed 200"]),
+        ("5", ["wave dimmer 10", "speed 200"]),
+        ("6", ["ramp dimmer 10", "speed 200"]),
+    ] {
+        let store = format!("Store Cue {cue}");
+        run(&mut r, 0, &["clear", "f 1", "dimmer 100", "wave dimmer 0"]);
+        run(&mut r, 0, &[lines[0], lines[1], &store]);
+    }
+    let said = |cue| cue_says(&r, cue, "dimmer", "dimmer");
+    let is = |status: &str| (status.to_string(), true);
+    assert_eq!(said("2"), is("unchanged")); // Slower.
+    assert_eq!(said("3"), is("unchanged")); // Faster.
+    assert_eq!(said("4"), is("down")); // A smaller swing.
+    assert_eq!(said("5"), is("up")); // A bigger one.
+    assert_eq!(said("6"), is("unchanged")); // Another shape.
+}
+
+#[test]
+fn features_size_effects_on_pan_from_the_value_underneath() {
+    let mut r = empty();
+    for (cue, line) in [
+        ("1", "steps pan 0 10"),
+        ("2", "steps pan 0 30"),
+        ("3", "circle 20"),
+        ("4", "circle 40"),
+    ] {
+        let store = format!("Store Cue {cue}");
+        run(&mut r, 0, &["clear", "f 1", "pan 80", line, &store]);
+    }
+    let said = |cue| cue_says(&r, cue, "position", "pan").0;
+    assert_eq!(said("2"), "up");
+    assert_eq!(said("4"), "up");
+}
+
+#[test]
+fn features_say_unchanged_where_nothing_holds_and_down_where_a_cue_lets_go() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 100", "Store Cue 1", "Store Cue 2", "clear"],
+    );
+    run(&mut r, 0, &["f 1", "in 2 dimmer release", "g 1"]);
+    let page = r.feature_sheet_job(None, LATER).unwrap()().unwrap();
+    let values = page["rows"][0]["features"].as_object().unwrap().values();
+    for value in values.flat_map(|f| f["values"].as_object().unwrap().values()) {
+        assert!(value["status"].is_string(), "{value}");
+    }
+    assert_eq!(now(&r, "position", "tilt", LATER)["status"], "unchanged");
+    run(&mut r, LATER, &["g 1"]);
+    assert_eq!(cue_says(&r, "2", "dimmer", "dimmer").0, "down");
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["status"], "down");
+    assert_eq!(dimmer["changed"], true);
+}
+
+#[test]
+fn features_name_no_preset_while_something_moves_the_lamp() {
+    let none = |value: Value| assert!(value["source"].is_null(), "{value}");
+    let full = || {
+        let mut r = empty();
+        let lines = ["f 1", "dimmer 100", "Store Preset 1", "clear", "f 1"];
+        run(&mut r, 0, &lines);
+        run(&mut r, 0, &["Preset 1"]);
+        r
+    };
+    // By hand, then held down by the master.
+    let mut r = full();
+    assert_eq!(now(&r, "dimmer", "dimmer", 0)["source"]["number"], "1");
+    run(&mut r, 0, &["master 50"]);
+    none(now(&r, "dimmer", "dimmer", LATER));
+    // Over a cue, an effect with no swing is at the value, and so is an offset
+    // at the end of the range, but neither is the preset alone.
+    for line in ["wave dimmer 100", "offset dimmer 30"] {
+        let mut r = full();
+        run(&mut r, 0, &["Store Cue 1", "clear", "g 1"]);
+        assert_eq!(now(&r, "dimmer", "dimmer", LATER)["source"]["number"], "1");
+        run(&mut r, LATER, &["f 1", line]);
+        let moved = now(&r, "dimmer", "dimmer", LATER);
+        assert_eq!(moved["value"], 65535, "{line}");
+        none(moved);
+        run(&mut r, LATER, &["Store Cue 2"]);
+        let page = features(&r, Some("2"));
+        none(page["rows"][0]["features"]["dimmer"]["values"]["dimmer"].clone());
+    }
+}
+
+#[test]
+fn features_take_a_change_of_effect_from_the_list_that_runs_it() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 100",
+            "Store Cue 1",
+            "Store Cue 2",
+            "clear",
+            "list 2 Two",
+            "f 1",
+            "wave dimmer 0",
+            "Store Cue 1",
+            "clear",
+            "list 1",
+            "g 1",
+            "g 1",
+        ],
+    );
+    run(&mut r, LATER, &["g 2"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["status"], "up", "{dimmer}");
+    assert_eq!(dimmer["changed"], true);
+}
+
+#[test]
+fn features_leave_out_a_list_that_is_faded_down_and_changes_nothing() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 0",
+            "Store Cue 1",
+            "clear",
+            "list 2 Two",
+            "f 1",
+            "dimmer 50",
+            "Store Cue 1",
+            "clear",
+            "g 1",
+            "level 0 2",
+        ],
+    );
+    run(&mut r, LATER, &["g 2"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["value"], 0);
+    // List 1 is dark there, as before its cue. List 2 would say up.
+    assert_eq!(dimmer["status"], "unchanged", "{dimmer}");
+}
+
+#[test]
+fn features_follow_a_value_by_hand_that_fades_out() {
+    let status = |r: &Runner, at| now(r, "position", "pan", at)["status"].clone();
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "pan 80"]);
+    run(&mut r, LATER, &["sneak 10"]);
+    // Nothing is under it, so it is the programmer that moves the lamp.
+    assert_eq!(status(&r, LATER + 5_000_000), "hand");
+    assert_eq!(status(&r, 2 * LATER), "unchanged");
+    // A cue under it takes over at once.
+    let mut r = empty();
+    let lines = ["f 1", "pan 60", "Store Cue 1", "clear", "g 1"];
+    run(&mut r, 0, &lines);
+    run(&mut r, LATER, &["f 1", "pan 80"]);
+    run(&mut r, 2 * LATER, &["sneak 10"]);
+    assert_eq!(status(&r, 2 * LATER + 5_000_000), "up");
+}
+
+#[test]
+fn features_say_by_hand_for_an_offset_that_is_taken_away() {
+    let mut r = empty();
+    let lines = ["f 1", "pan 50", "offset pan 30", "Store Cue 1", "clear"];
+    run(&mut r, 0, &lines);
+    run(&mut r, 0, &["g 1", "f 1", "offset pan off"]);
+    let pan = now(&r, "position", "pan", LATER);
+    assert_eq!(pan["value"], 32768, "{pan}");
+    assert_eq!(pan["status"], "hand");
+    // With no offset under it, none by hand changes nothing.
+    run(&mut r, LATER, &["r 1"]);
+    assert_eq!(now(&r, "position", "pan", 2 * LATER)["status"], "unchanged");
+}
+
+#[test]
+fn features_refuse_a_list_or_cue_that_is_not_there() {
+    let mut r = empty();
+    let lines = ["list 2 Two", "f 1", "dimmer 50", "Store Cue 3", "clear"];
+    run(&mut r, 0, &lines);
+    let page = |list, cue: &str| r.feature_sheet_job(Some((list, cue.into())), 0)?();
+    let value = &page(2, "3").unwrap()["rows"][0]["features"]["dimmer"]["values"]["dimmer"];
+    assert_eq!(value["value"], 32768);
+    assert_eq!(page(9, "3").unwrap_err(), "the list is gone");
+    assert_eq!(page(2, "4").unwrap_err(), "no such cue");
+}
+
+#[test]
+fn features_name_the_preset_behind_a_group_reference() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1 thru 3",
+            "Store Group 201",
+            "family unit spots",
+            "At 80",
+            "Store Preset 5 as family",
+            "clear",
+            "Group 201 Reference",
+            "Preset 5",
+        ],
+    );
+    let dimmer = now(&r, "dimmer", "dimmer", LATER);
+    assert_eq!(dimmer["source"]["number"], "5", "{dimmer}");
+    assert_eq!(dimmer["source"]["kind"], "preset");
+}
+
+#[test]
+fn features_mix_the_screen_colour_of_inks_beside_white() {
+    let rgbw = include_str!("../../profiles/generic-rgbw.json");
+    let r = Runner::load(
+        r#"[{"fixture":"a","universe":1,"address":1,"channels":4}]"#,
+        r#"{"a":1}"#,
+        rgbw,
+        "[]",
+        0,
+    )
+    .unwrap();
+    let colour = &features(&r, None)["rows"][0]["features"]["colour"]["colour"];
+    assert_eq!(*colour, json!([255, 255, 255]));
+}
+
+#[test]
+fn features_name_no_preset_of_the_owner_over_a_designers_preview() {
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("feature-designer");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let (users, _) = Users::open(&home);
+    for words in ["add Kim change", "add Dee look"] {
+        users.order(order(words).unwrap().unwrap()).unwrap();
+    }
+    let mut r = empty();
+    r.set_users(users);
+    let tell = |r: &mut Runner, user: &str, right, line: &str| {
+        let lines = [line.to_string()];
+        r.work_as(user, "192.168.1.20", right, None, &lines)
+            .unwrap();
+    };
+    for line in [
+        "f 1",
+        "cyan 50",
+        "Store Preset 1",
+        "clear",
+        "f 1",
+        "Preset 1",
+        "Fixture 1 Color Delegate To Dee Please",
+    ] {
+        tell(&mut r, "Kim", Right::Change, line);
+    }
+    let view = r.as_user("Dee", "192.168.1.20", false, |r| r.view(0));
+    let view = view.unwrap().unwrap();
+    let id = view["delegations"][0]["id"].as_str().unwrap();
+    let line = format!("delegate set {id} cyan 90");
+    tell(&mut r, "Dee", Right::Look, &line);
+    let cyan = now(&r, "colour", "cyan", LATER);
+    assert_eq!(cyan["value"], 58982, "{cyan}");
+    assert!(cyan["source"].is_null(), "{cyan}");
+}
+
+#[test]
+fn features_name_the_first_of_two_groups_of_the_same_size() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1 thru 2", "group First", "group Second"]);
+    assert_eq!(features(&r, None)["rows"][0]["group"], "First");
+}
+
+#[test]
+fn features_keep_the_effect_of_a_cell_from_its_unit() {
+    let cells = r#"{"manufacturer":"Test","model":"Cells","mode":"c","channels":2,
+        "attributes":[{"name":"dimmer","coarse":1,"fine":null,"default":0},
+        {"name":"dimmer.1","coarse":2,"fine":null,"default":0}]}"#;
+    let mut r = Runner::load(
+        r#"[{"fixture":"a","universe":1,"address":1,"channels":2}]"#,
+        r#"{"a":1}"#,
+        cells,
+        "[]",
+        0,
+    )
+    .unwrap();
+    run(&mut r, 0, &["f 1.1", "wave dimmer 100", "Store Cue 1"]);
+    let page = features(&r, Some("1"));
+    let changed = |row: usize| page["rows"][row]["features"]["dimmer"]["changed"].clone();
+    assert_eq!((changed(0), changed(1)), (json!(false), json!(true)));
+}
+
+#[test]
+fn features_do_not_count_what_does_not_run_or_show() {
+    let mut r = empty();
+    let lines = ["f 1", "dimmer 100", "Store Cue 1", "clear"];
+    run(&mut r, 0, &lines);
+    // A stop for an effect of another list is stored, though this list runs none.
+    run(
+        &mut r,
+        0,
+        &["list 2 Two", "f 1", "wave dimmer 0", "Store Cue 1"],
+    );
+    run(&mut r, 0, &["clear", "g 2", "list 1", "f 1", "stop dimmer"]);
+    run(&mut r, LATER, &["Store Cue 2", "clear"]);
+    assert!(!cue_says(&r, "2", "dimmer", "dimmer").1);
+    // An offset at the end of the range is no part of the effect.
+    for (cue, offset) in [("3", "offset dimmer 10"), ("4", "offset dimmer 20")] {
+        let store = format!("Store Cue {cue}");
+        let lines = [
+            "f 1",
+            "dimmer 100",
+            "wave dimmer 0",
+            offset,
+            &store,
+            "clear",
+        ];
+        run(&mut r, LATER, &lines);
+    }
+    assert!(!cue_says(&r, "4", "dimmer", "dimmer").1);
+}
+
+#[test]
+fn features_say_which_cue_the_change_is_of() {
+    let mut r = empty();
+    // List 1 holds pan and lets tilt be; list 2 has both and moves only tilt.
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "pan 20",
+            "Store Cue 1",
+            "Store Cue 2",
+            "clear",
+            "list 2 Two",
+            "f 1",
+            "pan 40",
+            "Store Cue 1",
+            "Store Cue 2",
+            "clear",
+            "g 1",
+            "g 2",
+        ],
+    );
+    run(&mut r, LATER, &["g 1", "g 2", "list 1"]);
+    let pan = now(&r, "position", "pan", 2 * LATER);
+    // List 2 wins, and what is before is its own, though list 1 is on stage.
+    assert_eq!(pan["before"], 26214, "{pan}");
+    assert_eq!(pan["status"], "unchanged");
+    // By hand over a cue, what is before is that of the cue on stage.
+    let mut r = empty();
+    let lines = ["f 1", "pan 20", "Store Cue 1", "clear", "f 1", "pan 40"];
+    run(&mut r, 0, &lines);
+    run(&mut r, 0, &["Store Cue 2", "clear", "g 1"]);
+    run(&mut r, LATER, &["g 1", "f 1", "pan 60"]);
+    let pan = now(&r, "position", "pan", 2 * LATER);
+    assert_eq!(pan["status"], "hand");
+    assert_eq!(
+        (&pan["before"], &pan["changed"]),
+        (&json!(13107), &json!(true))
+    );
+}
+
+#[test]
+fn features_count_the_offset_of_another_list_and_the_level_before_an_effect() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 20",
+            "pan 50",
+            "Store Cue 1",
+            "clear",
+            "f 1",
+            "dimmer 60",
+            "Store Cue 2",
+            "clear",
+            "list 2 Two",
+            "f 1",
+            "wave dimmer 100",
+            "Store Cue 1",
+            "clear",
+            "f 1",
+            "offset pan 30",
+            "wave dimmer 0",
+            "Store Cue 2",
+            "clear",
+            "g 1",
+            "g 2",
+        ],
+    );
+    run(&mut r, LATER, &["g 1", "g 2", "list 1"]);
+    let pan = now(&r, "position", "pan", 2 * LATER);
+    assert_eq!(pan["status"], "up", "{pan}");
+    // Both changed: the list of the level says what it was before.
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["status"], "up", "{dimmer}");
+    assert_eq!(dimmer["before"], 13107);
+}
+
+#[test]
+fn features_find_the_list_that_let_a_value_go() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "pan 20",
+            "Store Cue 1",
+            "clear",
+            "list 2 Two",
+            "f 1",
+            "dimmer 100",
+            "Store Cue 1",
+            "Store Cue 2",
+            "clear",
+            "f 1",
+            "in 2 dimmer release",
+            "g 1",
+            "g 2",
+        ],
+    );
+    run(&mut r, LATER, &["g 2", "list 1"]);
+    // List 1 is on stage and has nothing to do with it.
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["status"], "down", "{dimmer}");
+    assert_eq!(dimmer["changed"], true);
 }
