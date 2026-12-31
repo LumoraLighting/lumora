@@ -171,6 +171,9 @@ impl Profiles {
     }
 
     pub fn load(&self, mut report: impl FnMut(String)) -> Result<Types, String> {
+        if !self.supplied.is_dir() {
+            report(format!("Profiles folder not found: {}. Check the installation or start in the Lumora folder.", self.supplied.display()));
+        }
         let mut types = Types::new();
         for path in self.entries()? {
             let name = type_name(&path);
