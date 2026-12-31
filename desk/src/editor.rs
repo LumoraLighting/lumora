@@ -137,6 +137,7 @@ fn attributes_of(effect: &library::Effect) -> BTreeSet<String> {
             library::Moves::Colour { .. } => vec!["cyan", "magenta", "yellow"],
         },
         library::Kind::Random(channels) => names(channels).collect(),
+        library::Kind::Frames(keys) => keys.frames().flat_map(|f| names(&f.levels)).collect(),
     };
     found.into_iter().map(str::to_string).collect()
 }
@@ -397,7 +398,8 @@ fn change_channel(c: &mut library::Channel, what: &str, word: &str) -> Result<()
     Ok(())
 }
 
-/// The kind of an effect as it is in the file, as `effect N new` names it.
+/// The kind of an effect as it is in the file, as `effect N new` names it. No
+/// command makes key frames yet.
 fn kind_of(effect: &serde_json::Value) -> &'static str {
     let kind = &effect["kind"];
     let moves = &kind["Relative"]["moves"];
@@ -407,6 +409,8 @@ fn kind_of(effect: &serde_json::Value) -> &'static str {
         "absolute"
     } else if kind.get("Random").is_some() {
         "random"
+    } else if kind.get("Frames").is_some() {
+        "key frames"
     } else if moves.get("Focus").is_some() {
         "focus"
     } else if moves.get("Colour").is_some() {
@@ -422,7 +426,7 @@ fn properties(kind: &str) -> &'static [&'static str] {
         "step" => &[
             "time", "beats", "master", "order", "run", "seed", "build", "negative",
         ],
-        "absolute" => &[
+        "absolute" | "key frames" => &[
             "time", "beats", "master", "order", "run", "seed", "grouping", "trail",
         ],
         // Each attribute has a cycle of its own, and no order.
@@ -2124,7 +2128,7 @@ fn changed_outside(old: &Show, new: &Show) -> Option<&'static str> {
 }
 
 /// [`Limits`] with the units in place of the groups.
-struct Bound {
+pub(crate) struct Bound {
     units: Option<BTreeSet<String>>,
     families: Option<Vec<String>>,
     lists: Option<Vec<u64>>,
@@ -2201,12 +2205,16 @@ impl Bound {
 
     /// Whether the user may use this lamp and attribute. A cell is theirs with
     /// its unit, but a unit is not with only one of its cells.
-    fn allows(&self, (unit, attribute): &Key) -> bool {
+    pub(crate) fn allows(&self, (unit, attribute): &Key) -> bool {
         let lamp = self.units.as_ref().is_none_or(|all| {
             let (_, cell) = cells::plain(attribute);
             all.contains(unit) || cell.is_some_and(|c| all.contains(&cells::id(unit, Some(c))))
         });
         lamp && self.family(attribute)
+    }
+
+    pub(crate) fn includes_list(&self, id: u64) -> bool {
+        self.lists.as_ref().is_none_or(|lists| lists.contains(&id))
     }
 
     /// Whether all that the cues set is theirs.
@@ -4608,7 +4616,7 @@ impl Editor {
     }
 
     /// The limits, with the units that the groups of `show` have.
-    fn bound(&self, show: &Show) -> Option<Bound> {
+    pub(crate) fn bound(&self, show: &Show) -> Option<Bound> {
         Some(Bound::of(self.limits.as_ref()?, show))
     }
 
@@ -7762,6 +7770,7 @@ impl Editor {
         };
         match &effect.kind {
             library::Kind::Absolute(actions) => actions.iter().any(|a| has(&a.levels)),
+            library::Kind::Frames(keys) => keys.frames().any(|f| has(&f.levels)),
             library::Kind::Step(steps) => steps
                 .steps
                 .iter()

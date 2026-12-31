@@ -77,3 +77,57 @@ pub fn fits(name: &str) -> bool {
         && !name.chars().any(char::is_control)
         && !name.eq_ignore_ascii_case("off")
 }
+
+/// The group of an attribute in the feature table, as the desk groups it. What
+/// steers the lamp, or says how fast it goes, is in none.
+pub(crate) fn feature(name: &str) -> Option<&'static str> {
+    const STEERS: [&str; 9] = [
+        "speed",
+        "time",
+        "function",
+        "functions",
+        "control",
+        "reset",
+        "fan",
+        "fans",
+        "blower",
+    ];
+    let steers = name.split('_').any(|word| STEERS.contains(&word));
+    let lamp = name.starts_with("led_frequency") || name == "max_light_intensity";
+    (!steers && !lamp).then(|| lumora_engine::cues::group_of(name))
+}
+
+/// The preset or palette that a link is to. `names` tells of each, and `rules`
+/// which one a group reference goes on to.
+pub(crate) fn feature_source(
+    names: &BTreeMap<String, Value>,
+    rules: &BTreeMap<String, String>,
+    link: &str,
+) -> Option<Value> {
+    let link = rules.get(link).map_or(link, String::as_str);
+    names.get(link).cloned()
+}
+
+pub(crate) fn screen_colour(values: &serde_json::Map<String, Value>) -> [u8; 3] {
+    let level = |name: &str| {
+        values
+            .get(name)
+            .and_then(|v| v["value"].as_f64())
+            .unwrap_or_default()
+            / 65535.
+    };
+    let cmy = ["cyan", "magenta", "yellow"];
+    let inks = cmy.iter().any(|n| values.contains_key(*n));
+    // White LEDs alone are dark until they are turned up.
+    let mixes = inks || !values.contains_key("white");
+    std::array::from_fn(|i| {
+        let warm = [0., 0.28, 0.58][i] * level("cto");
+        let base = if mixes {
+            (1. - level(cmy[i])) * (1. - warm)
+        } else {
+            0.
+        };
+        // More than full stays at 255.
+        ((base + level("white")) * 255.).round() as u8
+    })
+}

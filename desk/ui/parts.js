@@ -2247,6 +2247,7 @@ const NEW_EFFECTS = ["step", "absolute", "linear", "focus", "colour", "random"];
 /** The kind of a library effect, as `effect N new KIND` names it. */
 const effectKind = ({ kind }) => {
   const [name, of] = Object.entries(kind)[0];
+  if (name === "Frames") return "Key frames";
   return title((name === "Relative" ? Object.keys(of.moves)[0] : name).toLowerCase());
 };
 

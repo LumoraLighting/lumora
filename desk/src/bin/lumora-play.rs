@@ -2110,6 +2110,20 @@ fn desk(
                             .and_then(|sheet| sheet),
                         None => runner.fixture_sheet_page(selected, sources, page, 0),
                     },
+                    Call::Features(target) => {
+                        let network = user.is_some();
+                        let job = |r: &mut Runner| r.feature_sheet_job(target, 0);
+                        later = Some((
+                            network,
+                            match user {
+                                Some((name, _, from)) => {
+                                    runner.as_user(&name, &from, false, job).and_then(|job| job)
+                                }
+                                None => job(&mut runner),
+                            },
+                        ));
+                        Ok(Value::Null)
+                    }
                     Call::GroupSheet(list) => {
                         later = group_sheet(&mut runner, user, list, 0);
                         Ok(Value::Null)
