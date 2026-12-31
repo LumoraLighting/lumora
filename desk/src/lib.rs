@@ -49,6 +49,7 @@ pub mod package;
 pub mod plugins;
 pub mod runner;
 pub mod selection;
+pub mod sending;
 pub mod show;
 pub mod snapshots;
 pub mod songs;

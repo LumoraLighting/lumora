@@ -5480,6 +5480,20 @@ impl Runner {
                 };
                 return Ok(Reply::Network { network, on });
             }
+            ("cards", "") => return Ok(Reply::Text(crate::sending::cards())),
+            ("send", words) => {
+                self.unlimited("output on all network cards")?;
+                crate::sending::Change::parse(words)?;
+                return Ok(Reply::Text(
+                    "Ask for output directly on the control page".into(),
+                ));
+            }
+            ("yes", "") => {
+                self.unlimited("output on all network cards")?;
+                return Ok(Reply::Text(
+                    "Confirm output directly on the control page".into(),
+                ));
+            }
             ("networks", "") => return Ok(Reply::Text(self.networks_text())),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
@@ -6528,6 +6542,14 @@ impl Runner {
         };
         let send = client.welcome.send.as_ref()?;
         Some((send.to?, send.second.and_then(|s| s.to)))
+    }
+
+    /// Changing physical output affects the entire rig.
+    pub fn allow_output(&mut self, right: Right) -> Result<(), String> {
+        if right != Right::Change {
+            return Err("Changing output needs the right to change the show".into());
+        }
+        self.unlimited("output on all network cards")
     }
 
     /// Where the universes go, one line for those that go together.

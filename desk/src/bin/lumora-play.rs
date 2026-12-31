@@ -1836,6 +1836,7 @@ fn desk(
     let mut calendar = Calendar::open(&home_folder, taken);
     // The clock of the timelines.
     let started = Instant::now();
+    let mut confirmation = lumora_desk::sending::Confirmation::default();
     let mut keep_sending = false;
     let mut colour_show = None;
     let mut anchor = folders.colour_anchor(show.as_deref());
@@ -2009,6 +2010,45 @@ fn desk(
                 // A sheet that takes long, and is made in another thread.
                 let mut later = None;
                 let result = match call {
+                    Call::Command { lines, .. }
+                        if lines.len() == 1
+                            && matches!(
+                                lines[0].split_whitespace().next(),
+                                Some("send" | "yes")
+                            ) =>
+                    {
+                        let change = || -> Result<String, String> {
+                            let who = if let Some((name, right, from)) = user {
+                                runner
+                                    .as_user(&name, &from, false, |r| r.allow_output(right))??;
+                                format!("{name:?} from {from}")
+                            } else {
+                                "local".into()
+                            };
+                            let line = lines[0].trim();
+                            let preview = |change: &lumora_desk::sending::Change| {
+                                change.preview(
+                                    runner.universes(),
+                                    &runner.outputs(),
+                                    &lumora_engine::card::addresses(),
+                                )
+                            };
+                            if line == "yes" {
+                                let _change =
+                                    confirmation.confirm(&who, runner.opened(), preview)?;
+                                return Err(
+                                    "The engine cannot switch output yet. Nothing changed.".into(),
+                                );
+                            }
+                            let change = lumora_desk::sending::Change::parse(
+                                line.strip_prefix("send")
+                                    .ok_or("Use yes to confirm")?
+                                    .trim(),
+                            )?;
+                            Ok(confirmation.ask(who, runner.opened(), preview(&change)?, change))
+                        };
+                        change().map(|reply| json!({"reply":reply}))
+                    }
                     Call::Command { lines, gesture } if user.is_some() => {
                         let (name, right, from) =
                             user.unwrap_or((String::new(), Right::Look, String::new()));
