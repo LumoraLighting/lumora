@@ -1886,6 +1886,44 @@ fn key_frames_are_named_as_such_and_have_no_shape() {
     assert_eq!(effects(&r)[0]["effect"]["trail"], "Solo");
 }
 
+/// As [`frames`], in the second of two layers. The first is only for pan.
+fn layers(level: Value) -> Value {
+    let frame =
+        |levels| json!({ "start": 0, "fade": 0, "curve": "Linear", "size": 100, "levels": levels });
+    of(json!({ "Frames": { "overlap": 100, "layers": [
+        { "frames": [frame(json!({ "pan": { "Value": 1 } }))] },
+        { "frames": [frame(json!({ "dimmer": level }))] },
+    ] } }))
+}
+
+#[test]
+fn layers_go_on_the_selected_units_and_lose_those_that_leave() {
+    let mut r = open("[]").unwrap();
+    let level = json!({ "Units": { ONE: 65535, TWO: 65535 } });
+    r.set_effect("Keys", &layers(level.clone()), 0).unwrap();
+    say(&mut r, "f 1 thru 2");
+    assert_eq!(say(&mut r, "effect 1"), "effect 1 Keys on 2 units");
+    assert_eq!(dimmers(&mut r, 0), [100, 0]);
+    assert_eq!(dimmers(&mut r, 3 * S / 2), [100, 100]);
+    say(&mut r, "unpatch 2");
+    let levels = |r: &Runner| {
+        let kind = &effects(r)[0]["effect"]["kind"];
+        kind["Frames"]["layers"][1]["frames"][0]["levels"]["dimmer"].clone()
+    };
+    assert_eq!(levels(&r), json!({ "Units": { ONE: 65535 } }));
+    say(&mut r, "undo");
+    assert_eq!(levels(&r), level);
+}
+
+#[test]
+fn wrong_key_frames_are_refused_with_what_is_wrong() {
+    let mut r = open("[]").unwrap();
+    let mut effect = frames(json!({ "Value": 1 }));
+    effect["kind"]["Frames"][0]["curve"] = json!("Lin");
+    let error = r.set_effect("Keys", &effect, 0).unwrap_err();
+    assert!(error.contains("unknown variant `Lin`"), "{error}");
+}
+
 #[test]
 fn key_frames_go_on_the_selected_units() {
     let mut r = open("[]").unwrap();
@@ -1926,7 +1964,7 @@ fn levels_of_key_frames_count_to_the_limit_for_single_units() {
     // The preset is a level for each of the 24 units in the patch. Without the
     // key frames there is just room for it.
     full(&mut r, 24);
-    r.set_effect("Keys", &frames(json!({ "Units": { ONE: 1 } })), 0)
+    r.set_effect("Keys", &layers(json!({ "Units": { ONE: 1 } })), 0)
         .unwrap();
     let before = r.show();
     let preset = absolute(json!({ "Preset": "preset-1" }));
