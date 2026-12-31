@@ -44,7 +44,44 @@ class MacApp(unittest.TestCase):
         if not (OUT / "runtime/bin/ffmpeg").exists():
             self.skipTest("prepare the verified runtime with tools/mac/fetch.sh first")
         subprocess.run(["bash", TOOLS / "app.sh", "--offline"], cwd=ROOT, check=True)
-        app = OUT / "Lumora.app"
+        self.launch_copy(OUT / "Lumora.app")
+
+    def test_disk_instructions(self):
+        text = (TOOLS / "READ-ME-FIRST.txt").read_text()
+        for word in ("Applications", "Trash", "~/Lumora", "~/.lumora", "@FIRST_OPEN@"):
+            self.assertIn(word, text)
+        self.assertIn("Open Anyway", (TOOLS / "dmg.sh").read_text())
+
+    @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64",
+                         "requires Apple silicon")
+    def test_unsigned_disk(self):
+        if not (OUT / "Lumora.app").exists():
+            self.skipTest("build Lumora.app first")
+        env = os.environ.copy()
+        for key in ("LUMORA_SIGN_IDENTITY", "LUMORA_NOTARY_PROFILE"):
+            env.pop(key, None)
+        output = subprocess.check_output(["bash", TOOLS / "dmg.sh"], cwd=ROOT, env=env, text=True)
+        self.assertIn("Disk image unsigned", output)
+        version = plistlib.loads((TOOLS / "Info.plist").read_bytes())["CFBundleShortVersionString"]
+        name = f"Lumora-{version}-arm64.dmg"
+        subprocess.run(["shasum", "-a", "256", "-c", name + ".sha256"], cwd=OUT, check=True)
+        with tempfile.TemporaryDirectory(prefix="Lumora disk ") as root:
+            mount = Path(root) / "Volume"
+            copy = Path(root) / "Lumora.app"
+            subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-quiet",
+                            "-mountpoint", mount, OUT / name], check=True)
+            try:
+                self.assertEqual(os.readlink(mount / "Applications"), "/Applications")
+                text = (mount / "READ-ME-FIRST.txt").read_text()
+                self.assertIn("Open Anyway", text)
+                self.assertIn("Privacy & Security", text)
+                self.assertNotIn("@FIRST_OPEN@", text)
+                subprocess.run(["ditto", mount / "Lumora.app", copy], check=True)
+            finally:
+                subprocess.run(["hdiutil", "detach", "-quiet", mount], check=True)
+            self.launch_copy(copy)
+
+    def launch_copy(self, app):
         subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
         for item in ("runtime/bin/ffprobe", "runtime/python/bin/python3", "Lumora.icns",
                      "plugins/pixelmap/plugin.json", "gels", "profiles"):
