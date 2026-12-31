@@ -140,6 +140,7 @@ async function main() {
       part("keyboard", 420, 920, 720, 340),
       part("lists", 1150, 920, 360, 300),
       part("fixture_sheet", 1520, 920, 500, 300),
+      part("fixtures", 2040, 920, 700, 300),
     ].map(p => p.type === "cues" || p.type === "track" ? {...p, list: 1} : p)}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");

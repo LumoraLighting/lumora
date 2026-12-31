@@ -41,10 +41,15 @@ function askForKey(b, line, done = () => {}) {
 }
 
 const MOVES = ["Enter", "NumEnter", "Space", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown", "Delete", "Backspace"];
+/** An arrow in the table of the Fixtures part moves there, and never runs what
+ *  the show has on it, such as Go. */
+const tableArrow = (target, key) => target instanceof Element && target.closest(".feature-scroll") !== null
+  && /^(\w+\+)*(Up|Down|Left|Right)$/.test(key);
 /** Whether what has the focus needs this key for itself. */
 function wanted(target, key) {
   if (!(target instanceof Element)) return false;
   const writes = target.matches("textarea, select, input:not([type=range], [type=checkbox], [type=color], [type=file])");
+  if (tableArrow(target, key)) return true;
   if (writes) return !/^(\w+\+)*F\d+$/.test(key);
   const plain = key.replace(/^(\w+\+)+/, "");
   if (!MOVES.includes(plain)) return false;
