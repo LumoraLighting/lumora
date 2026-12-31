@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -635,7 +636,9 @@ fn all_of<'a>(changes: &[&'a Changes]) -> Vec<(&'a Key, Option<u16>)> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CueList {
-    cues: BTreeMap<String, Cue>,
+    /// Shared, so that a copy of a long list is quick: a cue is copied when it
+    /// is changed.
+    cues: BTreeMap<String, Arc<Cue>>,
 }
 
 /// Give `next` what `cue` set, for when `cue` is no longer before it.
@@ -751,7 +754,7 @@ impl CueList {
         }
         self.cues.insert(
             cue_id.to_string(),
-            Cue {
+            Arc::new(Cue {
                 number: number.to_string(),
                 parsed,
                 block: false,
@@ -767,7 +770,7 @@ impl CueList {
                 name: None,
                 tempo: None,
                 parts: Parts::new(),
-            },
+            }),
         );
         Ok(())
     }
@@ -777,7 +780,7 @@ impl CueList {
             return Err(Error::UnknownCue);
         }
         let parsed = self.check_number(number, Some(cue_id))?;
-        if let Some(cue) = self.cues.get_mut(cue_id) {
+        if let Some(cue) = self.cues.get_mut(cue_id).map(Arc::make_mut) {
             cue.number = number.to_string();
             cue.parsed = parsed;
         }
@@ -793,14 +796,14 @@ impl CueList {
         new_id: &str,
         number: &str,
     ) -> Result<(), Error> {
-        let mut cue = from.cues.get(cue_id).ok_or(Error::UnknownCue)?.clone();
+        let mut cue = Cue::clone(from.cues.get(cue_id).ok_or(Error::UnknownCue)?);
         text(new_id, "cue id")?;
         if self.cues.contains_key(new_id) {
             return Err(Error::DuplicateId);
         }
         cue.parsed = self.check_number(number, None)?;
         cue.number = number.to_string();
-        self.cues.insert(new_id.to_string(), cue);
+        self.cues.insert(new_id.to_string(), Arc::new(cue));
         Ok(())
     }
 
@@ -816,7 +819,11 @@ impl CueList {
         if let Some(t) = timing {
             check_timing(&t)?;
         }
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.timing = timing;
         Ok(())
     }
@@ -837,7 +844,11 @@ impl CueList {
         if let Some(t) = &timing {
             check_timing(t)?;
         }
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         match timing {
             Some(t) => cue.times.insert(name.to_string(), t),
             None => cue.times.remove(name),
@@ -861,7 +872,11 @@ impl CueList {
         if let Some(s) = &shift {
             s.check()?;
         }
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         match shift {
             Some(s) => cue.shifts.insert(name.to_string(), s),
             None => cue.shifts.remove(name),
@@ -872,7 +887,9 @@ impl CueList {
     /// Take units and their cells out of all shifts.
     pub fn forget_units(&mut self, units: &[String]) {
         let gone = |id: &str| units.iter().any(|u| u == id);
-        for cue in self.cues.values_mut() {
+        // Only those that change are copied, here and below.
+        let shifted = self.cues.values_mut().filter(|c| !c.shifts.is_empty());
+        for cue in shifted.map(Arc::make_mut) {
             for shift in cue.shifts.values_mut() {
                 let of = |id: &str| cells::from_id(id).is_some_and(|(u, _)| gone(u));
                 shift.units.retain(|id| !gone(id) && !of(id));
@@ -888,7 +905,11 @@ impl CueList {
     }
 
     pub fn set_mib(&mut self, cue_id: &str, on: bool) -> Result<(), Error> {
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.mib = on;
         Ok(())
     }
@@ -901,7 +922,11 @@ impl CueList {
     }
 
     pub fn set_assert(&mut self, cue_id: &str, on: bool) -> Result<(), Error> {
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.assert = on;
         Ok(())
     }
@@ -917,7 +942,11 @@ impl CueList {
     /// Setting a follow takes the hang away. `None` leaves it.
     pub fn set_follow(&mut self, cue_id: &str, follow_us: Option<i64>) -> Result<(), Error> {
         let follow_us = follow_us.map(time).transpose()?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.follow_us = follow_us;
         if follow_us.is_some() {
             cue.hang_us = None;
@@ -937,7 +966,11 @@ impl CueList {
     /// Setting a hang takes the follow away. `None` leaves it.
     pub fn set_hang(&mut self, cue_id: &str, hang_us: Option<i64>) -> Result<(), Error> {
         let hang_us = hang_us.map(hang).transpose()?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.hang_us = hang_us;
         if hang_us.is_some() {
             cue.follow_us = None;
@@ -953,7 +986,11 @@ impl CueList {
     /// `None` removes the name. Names need not be unique.
     pub fn set_name(&mut self, cue_id: &str, name: Option<&str>) -> Result<(), Error> {
         let name = name.map(|n| text(n, "name")).transpose()?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.name = name.map(str::to_string);
         Ok(())
     }
@@ -971,7 +1008,11 @@ impl CueList {
                 .ok_or(Error::InvalidTempo)
         };
         let tempo = tempo.map(check).transpose()?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.tempo = tempo;
         Ok(())
     }
@@ -991,7 +1032,11 @@ impl CueList {
     ) -> Result<(), Error> {
         let part = part_number(part)?;
         check_timing(&time)?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         let new = || Part {
             time,
             keys: BTreeSet::new(),
@@ -1004,7 +1049,11 @@ impl CueList {
     /// other. Nothing is moved on error.
     pub fn put_in_part(&mut self, cue_id: &str, part: i64, keys: &[Key]) -> Result<(), Error> {
         let part = part_number(part)?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         if !cue.parts.contains_key(&part) {
             return Err(Error::UnknownPart);
         }
@@ -1025,7 +1074,11 @@ impl CueList {
 
     /// Take keys out of the parts they are in. Returns how many were in one.
     pub fn take_from_parts(&mut self, cue_id: &str, keys: &[Key]) -> Result<usize, Error> {
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         let mut count = 0;
         for part in cue.parts.values_mut() {
             count += keys.iter().filter(|k| part.keys.remove(*k)).count();
@@ -1036,7 +1089,11 @@ impl CueList {
     /// Remove a part; its changes stay in the cue. Returns whether it was there.
     pub fn remove_part(&mut self, cue_id: &str, part: i64) -> Result<bool, Error> {
         let part = part_number(part)?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         Ok(cue.parts.remove(&part).is_some())
     }
 
@@ -1068,7 +1125,7 @@ impl CueList {
                     let state = self.state_at(cue_id)?;
                     let prev = state.get(&key);
                     let link = prev.and_then(|(_, src)| self.link_in(src, &key));
-                    if let Some(n) = self.cues.get_mut(next) {
+                    if let Some(n) = self.cues.get_mut(next).map(Arc::make_mut) {
                         n.changes.insert(key.clone(), prev.map(|(p, _)| *p));
                         if let Some(link) = link {
                             n.links.insert(key.clone(), link);
@@ -1077,7 +1134,7 @@ impl CueList {
                 }
             }
         }
-        if let Some(cue) = self.cues.get_mut(cue_id) {
+        if let Some(cue) = self.cues.get_mut(cue_id).map(Arc::make_mut) {
             cue.links.remove(&key);
             cue.changes.insert(key, Some(v));
         }
@@ -1100,7 +1157,11 @@ impl CueList {
     ) -> Result<(), Error> {
         let key = key(fixture, attribute)?;
         let preset = text(preset, "preset")?.to_string();
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         if !matches!(cue.changes.get(&key), Some(Some(_))) {
             return Err(Error::NothingToLink);
         }
@@ -1113,7 +1174,9 @@ impl CueList {
     /// values changed.
     pub fn update_links(&mut self, preset: &str, value: impl Fn(&Key) -> Option<u16>) -> usize {
         let mut changed = 0;
-        for cue in self.cues.values_mut() {
+        let linked = self.cues.values_mut();
+        let linked = linked.filter(|c| c.links.values().any(|n| n == preset));
+        for cue in linked.map(Arc::make_mut) {
             let changes = &mut cue.changes;
             cue.links.retain(|key, name| {
                 if name != preset {
@@ -1134,7 +1197,9 @@ impl CueList {
     /// many there were.
     pub fn retain(&mut self, keep: impl Fn(&Key) -> bool) -> usize {
         let mut gone = 0;
-        for cue in self.cues.values_mut() {
+        let losing = self.cues.values_mut();
+        let losing = losing.filter(|c| c.changes.keys().any(|k| !keep(k)));
+        for cue in losing.map(Arc::make_mut) {
             let before = cue.changes.len();
             cue.changes.retain(|k, _| keep(k));
             cue.links.retain(|k, _| keep(k));
@@ -1177,7 +1242,7 @@ impl CueList {
             .iter()
             .position(|c| c == cue_id)
             .and_then(|i| order.get(i + 1))
-            .and_then(|id| self.cues.get_mut(id));
+            .and_then(|id| self.cues.get_mut(id).map(Arc::make_mut));
         if let Some(next) = next {
             take_over(next, &cue);
         }
@@ -1222,8 +1287,8 @@ impl CueList {
         }
         self.cues.insert(id.clone(), cue.clone());
         let before = next.and_then(|n| n.cues.get(&after));
-        if let (Some(before), Some(now)) = (before, self.cues.get_mut(&after)) {
-            let mut then = before.clone();
+        if let (Some(before), Some(now)) = (before, self.cues.get_mut(&after).map(Arc::make_mut)) {
+            let mut then = Cue::clone(before);
             take_over(&mut then, cue);
             if (&then.changes, &then.links, then.block) == (&now.changes, &now.links, now.block) {
                 // Parts that were changed since are left as they are.
@@ -1238,7 +1303,7 @@ impl CueList {
         let is = self.state_at(&after)?;
         let level = |state: &State, key: &Key| state.get(key).map(|(v, _)| *v);
         let keys: BTreeSet<&Key> = was.keys().chain(is.keys()).collect();
-        if let Some(now) = self.cues.get_mut(&after) {
+        if let Some(now) = self.cues.get_mut(&after).map(Arc::make_mut) {
             for key in keys {
                 let old = level(&was, key);
                 if old != level(&is, key) {
@@ -1254,7 +1319,11 @@ impl CueList {
 
     pub fn release(&mut self, cue_id: &str, fixture: &str, attribute: &str) -> Result<(), Error> {
         let key = key(fixture, attribute)?;
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.links.remove(&key);
         if cue.block {
             cue.changes.remove(&key); // absent from a block means released
@@ -1268,7 +1337,11 @@ impl CueList {
     /// Let the cue say nothing about this, so that it goes on as it was before. A
     /// block cue lets go of it. Returns whether the cue said something.
     pub fn unset(&mut self, cue_id: &str, key: &Key) -> Result<bool, Error> {
-        let cue = self.cues.get_mut(cue_id).ok_or(Error::UnknownCue)?;
+        let cue = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .ok_or(Error::UnknownCue)?;
         cue.links.remove(key);
         let said = cue.changes.remove(key).is_some();
         cue.trim_parts();
@@ -1364,7 +1437,12 @@ impl CueList {
             0 => State::new(),
             at => self.state_at(&order[at - 1])?,
         };
-        if let Some(cue) = self.cues.get_mut(cue_id).filter(|c| c.block) {
+        if let Some(cue) = self
+            .cues
+            .get_mut(cue_id)
+            .map(Arc::make_mut)
+            .filter(|c| c.block)
+        {
             cue.block = false;
             for key in before.into_keys() {
                 cue.changes.entry(key).or_insert(None);
@@ -1400,7 +1478,7 @@ impl CueList {
             .iter()
             .filter_map(|(k, (_, src))| Some((k.clone(), self.link_in(src, k)?)))
             .collect();
-        if let Some(cue) = self.cues.get_mut(cue_id) {
+        if let Some(cue) = self.cues.get_mut(cue_id).map(Arc::make_mut) {
             cue.links = links;
             cue.changes = state.into_iter().map(|(k, (v, _))| (k, Some(v))).collect();
             cue.block = true;
@@ -1440,7 +1518,7 @@ impl CueList {
     ) -> Result<BTreeMap<&str, (u16, &str)>, Error> {
         let last = self.cues.get(cue_id).ok_or(Error::UnknownCue)?;
         let cues = self.cues.iter().filter(|(_, c)| c.parsed <= last.parsed);
-        let mut cues: Vec<(&String, &Cue)> = cues.collect();
+        let mut cues: Vec<(&String, &Cue)> = cues.map(|(id, c)| (id, &**c)).collect();
         cues.sort_by_key(|(_, cue)| &cue.parsed);
         let mut state = BTreeMap::new();
         for (id, cue) in cues {
@@ -1464,7 +1542,8 @@ impl CueList {
         if !self.cues.contains_key(cue_id) {
             return Err(Error::UnknownCue);
         }
-        let mut cues: Vec<(&String, &Cue)> = self.cues.iter().collect();
+        let cues = self.cues.iter().map(|(id, c)| (id, &**c));
+        let mut cues: Vec<(&String, &Cue)> = cues.collect();
         cues.sort_by_key(|(_, cue)| &cue.parsed);
         let last = cues.iter().position(|(id, _)| *id == cue_id);
         let last = last.ok_or(Error::UnknownCue)?;
@@ -1619,7 +1698,7 @@ impl CueList {
             let id = field("id")?.as_str().ok_or(Error::EmptyText("cue id"))?;
             let number = field("number")?.as_str().ok_or(Error::InvalidNumber)?;
             list.add_cue(id, number, &changes)?;
-            if let Some(cue) = list.cues.get_mut(id) {
+            if let Some(cue) = list.cues.get_mut(id).map(Arc::make_mut) {
                 cue.block = block;
                 cue.times = load_times(obj.get("times"))?;
                 cue.shifts = load_shifts(obj.get("shifts"))?;

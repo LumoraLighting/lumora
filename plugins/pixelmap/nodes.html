@@ -1,13 +1,13 @@
 <style>
-body{display:grid;grid-template-rows:auto minmax(200px,1fr) auto auto;gap:8px;margin:10px;font:14px system-ui}
+body{display:grid;grid-template-rows:auto minmax(200px,1fr) auto auto;gap:8px;margin:10px}
 header,footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-button,select{min-height:38px}main{overflow:auto;background-color:#12191f;background-image:radial-gradient(#34444c 1px,transparent 1px);background-size:18px 18px}
+main{overflow:auto;background-color:var(--well);background-image:radial-gradient(var(--dots) 1px,transparent 1px);background-size:18px 18px}
 #graph{position:relative;min-width:100%;min-height:100%}svg{position:absolute;inset:0;pointer-events:none}
-.node{position:absolute;display:grid;min-width:136px;padding:8px;gap:6px;border:1px solid #678391;border-radius:9px;color:#e5f4fc;background:#223443;box-shadow:0 6px 12px #0005}
-.node:last-child{border-color:#65d5b9}strong{cursor:grab;touch-action:none;padding:6px}
-.node select{width:128px;background:#182630;color:white}
-section{display:flex;gap:10px}textarea{flex:1;min-width:0;font:13px monospace;resize:vertical}
-canvas{width:160px;height:120px;background:#111;image-rendering:pixelated}#error{color:#ffb991;overflow-wrap:anywhere}
+.node{position:absolute;display:grid;min-width:136px;padding:8px;gap:6px;border:1px solid var(--line);border-radius:var(--round);background:var(--panel);box-shadow:0 6px 12px var(--shadow)}
+.node:last-child{border-color:var(--go)}strong{cursor:grab;touch-action:none;padding:6px}
+.node select{width:128px}
+section{display:flex;gap:10px}textarea{flex:1;min-width:0;font-family:monospace;resize:vertical}
+canvas{width:160px;height:120px;background:var(--dark);image-rendering:pixelated}#error{color:var(--held);overflow-wrap:anywhere}
 </style>
 <header><b>Pixel nodes</b><label>Layer <select id="layer"></select></label>
 <select id="op" aria-label="Operation"></select><button id="add">Add node</button><button id="undo">Remove last</button>
@@ -19,6 +19,7 @@ canvas{width:160px;height:120px;background:#111;image-rendering:pixelated}#error
 <span id="error" role="status"></span></footer>
 <script>
 (()=>{
+const IN_FILE="This mapping is kept in a file. Edit the nodes in that file and import it again with pixelmap.py --store-mapping.";
 const $=id=>document.getElementById(id),counts={colour:0,gradient:1,noise:1,time:0,tempo:0,variable:0,move:2,wave:1,shape:1,picture:1,mix:3};
 let rows=[],mapping=null,dirty=false,tempo=120,order=[],locations=new Map(),saved="",ok=false;
 for(const name of Object.keys(counts))$("op").add(new Option(name,name));
@@ -51,20 +52,22 @@ function validate(){
   }
   rows.forEach(visit);
 }
+let watch;
 function draw(){
   const g=$("graph");g.replaceChildren();
   const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");g.append(svg);
   const boxes=new Map();
+  const middle=(box,of,i=0)=>{const e=box.querySelectorAll(of)[i];return box.offsetTop+e.offsetTop+e.offsetHeight/2;};
   function lines(){
     svg.replaceChildren();let w=0,h=0;
     for(const n of rows){
-      const b=boxes.get(n.id);w=Math.max(w,b.offsetLeft+180);h=Math.max(h,b.offsetTop+b.offsetHeight+24);
+      const b=boxes.get(n.id);if(!b)continue;w=Math.max(w,b.offsetLeft+180);h=Math.max(h,b.offsetTop+b.offsetHeight+24);
       (n.inputs??[]).forEach((id,i)=>{
         const a=boxes.get(id);if(!a)return;
-        const path=document.createElementNS(svg.namespaceURI,"path"),x=a.offsetLeft+a.offsetWidth,y=a.offsetTop+22;
-        const u=b.offsetLeft,v=b.offsetTop+60+44*i;
+        const path=document.createElementNS(svg.namespaceURI,"path"),x=a.offsetLeft+a.offsetWidth,y=middle(a,"strong");
+        const u=b.offsetLeft,v=middle(b,"select",i);
         path.setAttribute("d","M"+x+" "+y+" C"+(x+45)+" "+y+" "+(u-45)+" "+v+" "+u+" "+v);
-        path.setAttribute("stroke","#65d5b9");path.setAttribute("stroke-width","3");path.setAttribute("fill","none");svg.append(path);
+        path.style.stroke="var(--go)";path.setAttribute("stroke-width","3");path.setAttribute("fill","none");svg.append(path);
       });
     }
     g.style.width=w+"px";g.style.height=h+"px";svg.setAttribute("width",w);svg.setAttribute("height",h);
@@ -91,6 +94,8 @@ function draw(){
     }
   });
   lines();
+  // Rows can be made Dense or Roomy while the page is open.
+  watch?.disconnect();watch=new ResizeObserver(lines);boxes.forEach(box=>watch.observe(box));
 }
 function sync(edit=true){
   if(edit){dirty=true;$("text").value=JSON.stringify(rows,null,2);}
@@ -115,9 +120,11 @@ $("undo").onclick=()=>{if(Array.isArray(rows)){rows.pop();sync();}};
 function load(){
   const layers=mapping?.layers??[];rows=structuredClone(layers[+$("layer").value]?.nodes??[]);
   $("text").value=JSON.stringify(rows,null,2);dirty=false;saved=JSON.stringify(mapping);sync(false);
+  if(mapping?.pixel_file)error(IN_FILE);
 }
 $("layer").onchange=$("reload").onclick=load;
 $("apply").onclick=()=>{
+  if(mapping?.pixel_file)return error(IN_FILE);
   if(!ok||!mapping)return error("Apply a strip mapping in Pixel mapping first");
   if(saved!==JSON.stringify(mapping))return error("Mapping changed. Reload first.");
   const m=structuredClone(mapping),i=+$("layer").value;

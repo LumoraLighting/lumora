@@ -84,7 +84,7 @@ Two optional plugins are included. Install/enable them and add their respective 
 - `settings.mapping.renderer` may be `"cpu"` (default when absent), `"gpu"` (optional procedural and RGBA media WebGPU compositor), or `"distributed"` (explicit TLS render workers). `shows.renderer` returns `requested`, `effective`, `reason`, and `pending`; a pending GPU setup cannot arm. Gamma below 1 or unavailable devices explicitly select CPU; GPU runtime failures release owned keys and rotate `shows.arm` before any CPU output can be rearmed. CPU retains the fixture encoding, calibration and source-lease rules.
 - Pixel mapping layers may use `kind: "stream"` and `_session_frame: {token,publisher,seq,raster:{width,height,rgba}}` with a current `shows.source.token`, 32 lowercase hex publisher characters, strictly increasing safe integer sequence and base64 RGBA no larger than 16×16. One publisher per lease; source expiry after 1.25 seconds releases all plugin-contributed keys and invalidates arm/source tokens. The browser samples newly presented local video frames at ≤4 Hz; frames never enter saved shows or engine guard restart records. The engine's existing 8 KiB settings limit applies; a stream mapping is limited to 6000 bytes.
 - Engine wire v40 adds connection-local `SetBatch` for Values-authorized plugins. Example: `{"SetBatch":{"Begin":{"id":1,"values":2,"gone":0}}}`, then `{"SetBatch":{"Chunk":{"id":1,"sequence":0,"values":[["fixture-a","red",32768]],"gone":[]}}}` and the remaining ordered chunks, then `{"SetBatch":{"Commit":{"id":1}}}`. Begin declares exact totals; IDs must strictly increase on this connection, chunk sequence starts at zero, no duplicate key across values/gone; `Abort` with the current ID discards staged data. All stages get normal Done/Err answers. Bounds: at most 32,768 combined rows, 2 MiB total encoded record bytes, existing 256 KiB line ceiling, 2 s absolute assembly deadline, one pending transaction per authenticated plugin connection. No stage reaches the engine mixer until a complete Commit; the engine validates all target values before applying one Set. Invalid/out-of-order/missing rows, duplicate keys, unrelated requests and expiry discard the batch; on a stalled or disconnected connection its previously accepted values are released by ordinary plugin teardown. No other user's or plugin's batch can be committed. Pixelmap preflights logical messages ≤1800 KiB, sends ordinary Set below 240 KiB and otherwise bounded chunks below 240 KiB including full release. These are allocation bounds, not a 40 Hz throughput claim. The previous plugin wire versions remain accepted for ordinary requests; matching v40 desk and engine are required.
-- Distributed mode: `shows.distributed` exposes `required,ready,token,error,workers,frame_ms` (worker status contains endpoint, shard pixel count and backend, never pairing secrets). Set live-only `_session_workers: {token,workers:[{address,port,fingerprint,token},...]}` with the current capability, 2–8 unique explicit IPv4 unicast endpoints (enough for at most 1024 pixels per worker) on ports 1024–65535 and 64-lowercase-hex SHA256 certificate fingerprints and independent pairing secrets. Clearing the setting, changing mapping/rig or a failed shard closes all connections, releases the entire mapping and rotates pairing/arm; explicit reconnection and arm required. No partial output, automatic retry, discovery or fallback to live CPU. The 8 KiB settings budget reserves 2200 bytes for worker descriptors (durable mapping limits 5400 static / 3800 stream / 1000 followed). Render-only workers use pinned TLS 1.2+ and a bounded version-1 protocol: 8-byte big-endian prefix (uint32 JSON header length, uint32 binary body length), UTF-8 header ≤128 KiB and body ≤282 KiB. Authenticated hello/version + configure(job, count, layers) fixes the shard; frame(job, sequence, seconds, count, source) carries ordered big-endian f64 XYZ plus two uint8 inside/linear flags (26 bytes per pixel), optional new tightly packed RGBA8 bytes (width/height ≤256) or explicit same/none source state. The result echoes exact job, sequence and count and contains four big-endian finite f64 RGBW values [0,1] per pixel. All responses must arrive within one 250 ms frame deadline; only the full ordered result is encoded centrally and sent via one atomic Set or SetBatch commit. No fixture identities, engine endpoints, DMX addresses, encoded output or live arm on workers. See the [worker setup](plugins/pixelmap/README.md#distributed-rendering-on-separate-computers).
+- Distributed mode: `shows.distributed` exposes `required,ready,token,error,workers,frame_ms` (worker status contains endpoint, shard pixel count and backend, never pairing secrets). Set live-only `_session_workers: {token,workers:[{address,port,fingerprint,token},...]}` with the current capability, 2–16 unique explicit IPv4 unicast endpoints (enough for at most 1024 pixels per worker) on ports 1024–65535 and 64-lowercase-hex SHA256 certificate fingerprints and independent pairing secrets. Clearing the setting, changing mapping/rig or a failed shard closes all connections, releases the entire mapping and rotates pairing/arm; explicit reconnection and arm required. No partial output, automatic retry, discovery or fallback to live CPU. The 8 KiB settings budget reserves 2200 bytes for worker descriptors (inline mapping limits 5400 static / 3800 stream / 1000 followed; 16 workers need more than the reserve, so a mapping near its limit must then be in a file). A larger mapping is stored with `pixelmap.py --store-mapping FILE` as `pixelmap-<sha256>.json` (at most 512 KiB) in the folder named by `LUMORA_PIXEL_MEDIA`, and the `mapping` setting is then `{"pixel_file":"<sha256>"}`; a missing or changed file releases the mapping. `shows.file` then gives `pixel_file,renderer,stream_input,loss,sources,axes,offset` for the part; it is `null` for an inline mapping. Render-only workers use pinned TLS 1.2+ and a bounded version-1 protocol: 8-byte big-endian prefix (uint32 JSON header length, uint32 binary body length), UTF-8 header ≤128 KiB and body ≤282 KiB. Authenticated hello/version + configure(job, count, layers) fixes the shard; frame(job, sequence, seconds, count, source) carries ordered big-endian f64 XYZ plus two uint8 inside/linear flags (26 bytes per pixel), optional new tightly packed RGBA8 bytes (width/height ≤256) or explicit same/none source state. The result echoes exact job, sequence and count and contains four big-endian finite f64 RGBW values [0,1] per pixel. All responses must arrive within one 250 ms frame deadline; only the full ordered result is encoded centrally and sent via one atomic Set or SetBatch commit. No fixture identities, engine endpoints, DMX addresses, encoded output or live arm on workers. See the [worker setup](plugins/pixelmap/README.md#distributed-rendering-on-separate-computers).
 - For a larger local frame source, persist `mapping.stream_input: "tcp"` (requires a `stream` layer; default `"browser"`). `shows.source` includes `input`, `size`, `port` and `error`. Explicitly set `_session_media_receiver: {token,port}` (current `shows.source.token`, port 1024–65535). The receiver binds exclusively to IPv4 loopback; `_session_frame` is ignored in this mode. The **LMP1** TCP protocol repeats a 48-byte big-endian header per frame: ASCII `LMP1` (4 bytes), token decoded from 32 lowercase hex characters (16 bytes), publisher ID decoded from 32 hex characters (16 bytes), strictly increasing uint64 sequence (8 bytes, maximum 2^53−1), uint16 width and height (2 bytes each, each 1–256), then exactly `width × height × 4` bytes of tightly packed top-row-first RGBA8 (sRGB RGB, straight alpha). TCP fragmentation/coalescing is supported, complete fresh frames only, one authenticated publisher/client, bounded parsing/read and frame burst, most recent complete frame sampled. Invalid authenticated records, disconnect, overflow, the existing 1.25 s lease expiry, explicit stop (`_session_media_receiver: null`) or config/rig change close the listener, invalidate tokens and release output; no automatic reconnect or rearm. The token is a local session capability, not encrypted network authentication. No frame bytes, ports, token or publisher settings persist. `tools/pixelmap-send-rgba.py` is the reference local sender; there is no native external media-server protocol claimed.
 - A followed strip is `{"targets":[{"id":"stable-id"}],"follow":{"center":[x,y,z],"span":metres}}`. `shows.geometry` exposes the independent source lease and ordered `ids`; `_session_geometry: {token,publisher,seq,places:[[id,x,y,z],...]}` must include exactly those IDs in order, at most 24. Coordinates in metres are bounded to ±100000 and are transient. Source loss/invalid data releases output; outside authored world bounds samples black. Both video and placement leases must be fresh before arming. Follow mappings are limited to 3000 bytes.
 - Pixel mapping Apply sends a new 32-lowercase-hex `_session_config` nonce; the renderer reports it as `shows.configuration` only after validating that mapping/rig. A fresh nonce invalidates the arm even when durable data is unchanged. The part waits for the matching acknowledgement before allowing output or source start.
@@ -268,10 +268,20 @@ timeline NUMBER go TIME
 - On disconnect the preview is held until explicit Done/Cancel; a removed or recreated account or changed limits prevents further editing/Done. The desk can revoke it. Grants are session-only and not recovered on restart/show load: a desk that starts again on an engine that goes on gets its programmers back, each with its own values and the newest of what was set by hand, and no preview. What `delegate done` returns is one undo step of the one who asked. Recent pending/returned/cancelled status appears in `/state.delegations` and the designer sheet. A returned color can then be stored in a palette or preset by switching back to the original programmer.
 - Boundaries of this increment: raw attribute and gel controls are integrated; the dedicated effect editor, other timing delegation than cue part times, rich Spectra editor integration, and shared persisted viewing groups are not implemented. Physical/show-scale acceptance remains outstanding.
 
-
 The page on the network starts with `lumora-play --cues shows/my-show.json --ui 7070 --network 192.168.1.20`. `--ui` serves the page to this computer only, and `--network` also serves it on that address. The program prints one link per network address, with a placeholder, such as `http://192.168.1.20:7070/#key=THEIR-KEY`. Each user puts their own key in place of `THEIR-KEY`.
 
 `lock cue CUE [LIST]`, `lock list LIST` and `lock group|preset|effect|macro|snapshot NUMBER` keep that thing from being changed by others, and `unlock` with the same words opens it.
+
+### Designer tools on the page (Step 14)
+
+The Lighting Designer part shows the tools of an assignment only to the one who may edit it. There are four:
+
+- Gels, for colour: a gel book, search by number or name, sorting by number, hue or name, and Apply gel. The fader moves the applied filter from Brightest to Best match. It does nothing for lamps with cyan, magenta and yellow flags.
+- Values: a slider and a typed value for each attribute of the family, such as `50` or `45deg`.
+- Effects: wave, ramp, step and chase, with circle for pan and tilt, and a size in percent. Speed is in BPM, spread in percent, and Stop effects stops them.
+- Times: up, down and delay in seconds, for a cue of the list the owner was in. Times are only proposed. No cue changes until the owner takes them with Done.
+
+Gels, values and effects are previews until Done. Done and Cancel are large buttons. Done returns the draft to the operator's programmer, and Cancel discards it.
 
 ## Undo for each user
 `undo` takes back the last change of the one who asks, and `redo` the last one of theirs that was taken back. Nobody undoes a change of another user, and a program (`app`) undoes only what it did itself. `undo all` takes back the latest step of anyone, and only the person at the computer can give it. What you change is yours for 30 seconds after your last change of it, and others cannot change it, also not by undo. `lock cue CUE [LIST]`, `lock list LIST` and `lock group|preset|effect|macro|snapshot NUMBER` keep that thing from being changed by others, and `unlock` with the same words opens it. For the person at the computer, `undo` also takes back what programs did, unless the program has locked it. Nothing is taken back if a later change of another is in the way.
@@ -450,6 +460,79 @@ when another show is opened.
   on the engine between desk polls may not be observed.
 - No physical MSC device has been tested. macOS/Windows output uses midir;
   Linux has no physical MIDI backend in this project.
+
+## Words of other desks (step 14)
+
+Operators who come from ETC Eos or grandMA3 can type their own names for today's commands. The names translate to the existing commands and keep their meaning. The names are in the table `OTHER_NAMES` in `desk/src/words.rs`. None of these names is a command, and none is in `help`: `help Chan` answers unknown command. The line reader turns them into Lumora commands before a line runs. The first two notes below say where they go on a line.
+
+| Name | Desk | In Lumora |
+|---|---|---|
+| Chan | Eos | `Fixture UNITS` |
+| Channel | grandMA | `Fixture UNITS` |
+| Record | Eos | `Store`, with what follows: `Store Cue CUE`, `Store Group NUMBER`, `Store Preset NUMBER`, `Store Palette FAMILY NUMBER` |
+| Enter | Eos | `Please`, at the end of the lines that the notes list |
+| Oops | grandMA | `undo` |
+| Previous | grandMA | `Last` |
+| Label | Eos | `name CUE [NAME]` and the other `name` forms |
+| Go | Eos | `g [LIST]` |
+| Go+ | grandMA | `g [LIST]` |
+| Go- | grandMA | `b [LIST]` |
+| Back | Eos | `b [LIST]` |
+| Goto | grandMA | `c CUE [LIST]` |
+| Go To Cue | Eos | `c CUE [LIST]` |
+| Pause | grandMA | `p` |
+| Off | grandMA | `r [LIST]` |
+| Cue Only | Eos | `store CUE only`, after a cue number |
+| IP | Eos | `Intensity Palette NUMBER` |
+| FP | Eos | `Position PALETTE` |
+| CP | Eos | `Color PALETTE` |
+| BP | Eos | `Beam PALETTE` |
+| At + 10 | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
+| At - 10 | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
+| +% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with 10 |
+| -% | Eos | `ATTRIBUTE by AMOUNT` for the dimmer, with -10 |
+
+- `Record`, `Oops`, `Previous`, `Label`, `Go`, `Go+`, `Go-`, `Back`, `Goto`, `Go To Cue`, `Pause` and `Off` begin a line. `Chan` and `Channel` begin a line, and in a selection they can also follow `Plus` or `Minus`, as in `Fixture 1 Plus Chan 2`.
+- `IP`, `FP`, `CP` and `BP` come before a palette number where a palette is recalled (`CP 1`, `Fixture 1 CP 1`) or stored (`Record CP 4`). `At +`, `At -`, `+%` and `-%` are values, as in `At + 10` and `Fixture 1 At + 10`. `Cue Only` comes after the cue number on a line that stores a cue.
+- The names in the table can be written with small or capital letters (`chan 1`, `CHAN 1`). Names that you give keep the letters that were typed.
+- A line that begins `Record` and goes on with something other than `off` is read as `Store`. So `Record Group 7` saves group 7, `Record Preset 3` saves preset 3 and `Record Cue 6` stores cue 6. `record 9` stores cue 9 too. In small letters, `record` alone starts a macro and `record off` stops it (`help record`). `Record` alone and `Record off` with a capital are unknown.
+- `Enter` at the end of these lines counts as `Please`, in small or capital letters:
+  - a line that begins with a name in the table, such as `Record Group 7 Enter` or `Go Enter`;
+  - a line that begins `Fixture`, `At`, `Intensity`, `Color`, `Position`, `Beam`, `Palette`, `Full`, `Out`, `Next`, `Last`, `Cue` or `Store Cue`;
+  - a line that begins `Clear`, `Undo` or `Update`, or `store` with a cue number, and the lines `effect NUMBER` and `effect off` with nothing else before `Enter`;
+  - a line that begins `Group` or `Preset`, if that word has a capital letter. `Group 5 Enter` selects group 5, while `group 5 Enter` saves a group named Enter.
+- After `Delegate To` on a `Fixture` or `Group` line, `Enter` is part of the name of who gets it. End that line with `Please`.
+- On other lines, leave `Enter` out. It can end up in a name, as with `name group 3 Front Enter`, `Store Group 12 Enter` or `Store Palette Position 2 Enter`, or the line is refused, as with `g Enter` or `home Enter`.
+- Storing a Position, Color or Beam palette needs values in that family in the selection. Recalling a palette number that does not exist says so.
+
+## Selection and copy commands (step 14)
+
+Each line below is in `help`. `home`, `sneak` and `copy cue` are undo steps. The selection commands, `highlight` and `remdim` are not.
+
+- `home [ATTRIBUTE]` sets the selected units to their default values, and stops their effects. Offsets stay until `offset off`.
+- `sneak [SECONDS]` lets go of what is set by hand on the selected units, fading to what is under it, in 5 seconds unless said.
+- `select last` selects what was selected before. `select active` selects the units that are lit.
+- `highlight [on|off]` shows the selected units at full, open and white. `remdim [on|off]` takes the other units to 0. Both are laid over the output only: they are not stored and are not undo steps.
+- `f next` and `f last` go through the selection one unit at a time, when more than one unit is selected. `select all of them` selects them all again.
+- `copy cue CUE [thru CUE] FREE` copies cues as they look to free numbers. With `to FREE LIST` the copies go to another cue list.
+
+## Keyboard layouts (step 14)
+
+The Keyboard part and the Settings menu have a Key layout list with three layouts. Each user chooses their own, which is kept in their browser.
+
+- **Lumora** is the layout as before.
+- **Eos** has the letters that ETC lists for a computer keyboard on Windows, for what Lumora has: Q Cue, R Record, F Full, N Sneak. Keys for things Lumora does not have do nothing (E, J, K, L, P, V, W, Y, Z, `;`, `'`, `/`, `[` and `]`). A line that begins with a number is read as Chan. Where the browser keeps a key, such as Ctrl+L, Lumora uses another, Alt+L here, and the page shows which.
+- **MA3** has the names of grandMA3 on the keys, and a Shift layer with Go+, Go-, Pause, Goto, Copy and Cue Only.
+
+The Keyboard part shows whether Highlight, Rem Dim, Blackout and Freeze are on, whichever layout is chosen. `tools/step12-browser.cjs` checks the three layouts in a browser. `test.sh` does not run it.
+
+## Step 14: not tried yet
+
+- Nothing has run with real lamps or DMX. The tests and dry runs send nothing.
+- The designer's tools, and the layouts, have not been used with a real operator or designer on real equipment. Physical and show-scale acceptance of the designer is still open (#511).
+- The layouts have not been tried on a real Eos or grandMA3 keyboard.
+- Two keyboard tests are still missing (#592).
+- Left out of step 14 by choice 5 of #511: Blind and Preview, Park, Solo in cues, Query, Trace, Make Null, Recall From, At filters, Assign and Align. The list is also in ROADMAP.md.
 
 ## Step 12: palettes, presets and travelling groups (draft #507)
 

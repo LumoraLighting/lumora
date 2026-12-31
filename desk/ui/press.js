@@ -120,6 +120,7 @@ parts.button = {
         const all = (own[way] ?? []).map(doing);
         const does = all.map((d) => d.does).join(", ");
         setText(name, o.text || does || "Press Edit to choose what it does");
+        b.classList.toggle("unset", !o.text && !does);
         setText(about, o.text ? does : "");
         const gone = Object.keys(WAYS).flatMap((w) => own[w] ?? []).some((kept) => doing(kept).line === null);
         about.classList.toggle("gone", gone);

@@ -42,14 +42,14 @@ use crate::cues::CueList;
 use crate::fade::FadeSettings;
 use crate::library::Library;
 use crate::masters::{Levels, Masters};
-use crate::playback::{Mix, Shape};
+use crate::playback::{Holder, Mix, Shape};
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 43;
+pub const VERSION: u32 = 47;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -506,6 +506,19 @@ pub enum Plugins {
 /// Each step receives Done; a rejected step discards the entire pending batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SetBatch {
+    /// Exactly this many bytes of UTF-8 JSON slot names follow the line.
+    PixelMap {
+        bytes: usize,
+        epoch: [u8; 16],
+    },
+    /// Exactly this many LPX1 bytes follow the line.
+    PixelFrame {
+        bytes: usize,
+    },
+    #[serde(skip)]
+    Register(Vec<(String, String)>, [u8; 16]),
+    #[serde(skip)]
+    Apply(Vec<u8>),
     Begin {
         id: u64,
         values: usize,
@@ -658,6 +671,8 @@ pub enum Ask {
     Unit(String),
     /// [`Answer::Why`], for a unit by its id.
     Why(String),
+    /// [`Answer::Holders`]
+    Holders,
     /// [`Answer::Rig`]
     Rig,
     /// [`Answer::Cues`], of the main list
@@ -960,6 +975,8 @@ pub enum Answer {
     },
     /// Each attribute of the unit, in order.
     Why(Vec<Why>),
+    /// What decides all that is held, see [`crate::playback::Playback::holders`].
+    Holders(Vec<Holder>),
     Programmer(Vec<(String, String, u16)>),
     /// The units in order.
     Rig(Vec<RigUnit>),
