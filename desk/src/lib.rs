@@ -55,6 +55,7 @@ pub mod songs;
 pub mod sound;
 pub mod spectra;
 pub mod spectrum_csv;
+pub mod start;
 pub mod sun;
 pub mod timecode;
 pub mod timeline;
