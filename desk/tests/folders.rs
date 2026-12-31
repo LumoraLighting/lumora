@@ -16,6 +16,19 @@ fn root(name: &str) -> PathBuf {
     path
 }
 
+fn install_program(exe: &Path) {
+    if exe.exists() {
+        return;
+    }
+    let built = env!("CARGO_BIN_EXE_lumora-play");
+    // A concurrent fork can inherit an open writer during copy on Linux,
+    // leaving the binary temporarily unexecutable. Both paths are in target.
+    #[cfg(target_os = "linux")]
+    fs::hard_link(built, exe).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    fs::copy(built, exe).unwrap();
+}
+
 #[test]
 fn legacy_imports_and_explicit_profiles_still_work() {
     let tmp = root("legacy");
@@ -60,7 +73,7 @@ fn imported_type_survives_restart_with_read_only_resources() {
     ] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::copy(env!("CARGO_BIN_EXE_lumora-play"), &exe).unwrap();
+    install_program(&exe);
     fs::write(resources.join("profiles/house.json"), DIM).unwrap();
     fs::write(
         resources.join("gels/examples.json"),
@@ -215,7 +228,7 @@ fn run_bundle(case: &str, commands: &str, setup: impl FnOnce(&Path, &Path, &Path
     ] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::copy(env!("CARGO_BIN_EXE_lumora-play"), &exe).unwrap();
+    install_program(&exe);
     fs::write(resources.join("profiles/generic-rgb.json"), RGB).unwrap();
     fs::write(
         resources.join("gels/examples.json"),
