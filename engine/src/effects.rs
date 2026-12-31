@@ -838,7 +838,7 @@ impl Clocks {
                     continue;
                 };
                 let (unit, attribute) = names.at(place as usize).unwrap_or_default();
-                ends = effect.ends(unit, attribute);
+                ends = effect.ends();
                 // A channel of a random effect and a layer of key frames have a
                 // cycle of their own.
                 match effect.cycle_of(unit, attribute) {

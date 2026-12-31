@@ -1916,6 +1916,15 @@ fn layers_go_on_the_selected_units_and_lose_those_that_leave() {
 }
 
 #[test]
+fn wrong_key_frames_are_refused_with_what_is_wrong() {
+    let mut r = open("[]").unwrap();
+    let mut effect = frames(json!({ "Value": 1 }));
+    effect["kind"]["Frames"][0]["curve"] = json!("Lin");
+    let error = r.set_effect("Keys", &effect, 0).unwrap_err();
+    assert!(error.contains("unknown variant `Lin`"), "{error}");
+}
+
+#[test]
 fn key_frames_go_on_the_selected_units() {
     let mut r = open("[]").unwrap();
     r.set_effect("Keys", &frames(json!({ "Value": 65535 })), 0)

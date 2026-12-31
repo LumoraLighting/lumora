@@ -107,6 +107,9 @@
 //! of a unit, the last one has it, also when it has ended: then nothing is held,
 //! and the light is as it is without the effect. A [`Run`] of the effect counts
 //! for all layers, and of its cycles and the rounds of a layer the fewer do.
+//! With rounds on one layer, the whole effect starts at its beginning and does
+//! not fall in with others, as with a [`Run`] that ends, so that its layers are
+//! in step on the beat too.
 //!
 //! [`Keys::overlap`] says how the groups share the time of a frame, until the
 //! next one starts. At 100 % each has all of it. At 0 % they have a part each,
@@ -146,10 +149,13 @@
 //! ends for all at once. A run starts again when the effect does.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cells;
 use crate::cues::MAX_TIME_US;
@@ -289,8 +295,8 @@ pub enum Kind {
 /// The key frames of [`Kind::Frames`]. One layer that has nothing of its own,
 /// with all overlap, is written as its frames alone, which is also how it was
 /// before there were layers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Written", into = "Written")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "Written")]
 pub struct Keys {
     /// 1 to [`MAX_LAYERS`]. A later one goes before an earlier one.
     pub layers: Vec<Layer>,
@@ -341,7 +347,7 @@ impl Keys {
 }
 
 /// [`Keys`] as they are written.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum Written {
     Frames(Vec<Frame>),
@@ -355,12 +361,30 @@ struct Layered {
     overlap: u8,
 }
 
-impl From<Written> for Keys {
-    fn from(written: Written) -> Keys {
-        match written {
-            Written::Frames(frames) => frames.into(),
-            Written::Layers(Layered { layers, overlap }) => Keys { layers, overlap },
+/// By hand, so that the error says what is wrong in the frames or the layers,
+/// which an untagged enum does not.
+impl<'de> Deserialize<'de> for Keys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Keys, D::Error> {
+        struct Read;
+        impl<'de> Visitor<'de> for Read {
+            type Value = Keys;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list of frames, or layers with overlap")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Keys, A::Error> {
+                let frames: Vec<Frame> = Vec::deserialize(SeqAccessDeserializer::new(seq))?;
+                Ok(frames.into())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Keys, A::Error> {
+                let read = Layered::deserialize(MapAccessDeserializer::new(map))?;
+                let Layered { layers, overlap } = read;
+                Ok(Keys { layers, overlap })
+            }
         }
+        d.deserialize_any(Read)
     }
 }
 
@@ -1506,10 +1530,14 @@ impl Ready {
         own.unwrap_or(self.cycle)
     }
 
-    /// Whether it can end for this attribute of the unit.
-    pub(crate) fn ends(&self, unit: &str, attribute: &str) -> bool {
-        let layer = self.layer(unit, attribute);
-        self.run != Run::On || layer.is_some_and(|(l, _)| l.rounds != u64::MAX)
+    /// Whether its run or one of its layers ends. Then all of it starts at the
+    /// beginning, so that the layers are in step with each other.
+    pub(crate) fn ends(&self) -> bool {
+        let rounds = match &self.play {
+            Play::Absolute(layers) => layers.iter().any(|l| l.rounds != u64::MAX),
+            _ => false,
+        };
+        self.run != Run::On || rounds
     }
 
     /// The last layer that has the attribute of the unit, and what it does.

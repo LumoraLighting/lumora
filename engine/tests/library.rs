@@ -2887,3 +2887,203 @@ fn layers_that_cannot_be_played_are_refused() {
     assert!(with(|l| l.cycle = Some(Cycle::Time(0))).is_err());
     assert!(with(|l| l.frames.clear()).is_err());
 }
+
+/// Two layers that go alike, on dimmer and pan, the second with rounds.
+fn alike(seconds: i64, rounds: u16) -> Effect {
+    let mut pan = square("pan", 10000, None);
+    pan.rounds = rounds;
+    layered(seconds, vec![square("dimmer", 10000, None), pan])
+}
+
+/// The units of the row with the effect on dimmer and pan, the first `first` of
+/// them from cue 1 and the others from cue 2.
+fn in_two_cues(effect: Effect, first: usize, count: usize) -> Edit {
+    let mut cues = [Vec::new(), Vec::new()];
+    for (n, &id) in ROW[..count].iter().enumerate() {
+        for attribute in ["dimmer", "pan"] {
+            // Nothing under the effect.
+            cues[usize::from(n >= first)].push((id, attribute.to_string(), Some(0)));
+            for (name, value) in [
+                ("effect", 1),
+                ("form", Form::Library.code()),
+                ("amount", FULL),
+                ("speed", 10000),
+                ("steps", count as u16),
+                ("phase", n as u16),
+            ] {
+                let name = format!("{attribute}.{name}");
+                cues[usize::from(n >= first)].push((id, name, Some(i64::from(value))));
+            }
+        }
+    }
+    let mut list = CueList::new();
+    for (name, number, values) in [("a", "1", &cues[0]), ("b", "2", &cues[1])] {
+        let values: Vec<_> = values
+            .iter()
+            .map(|(u, a, v)| (*u, a.as_str(), *v))
+            .collect();
+        list.add_cue(name, number, &values).unwrap();
+    }
+    let mut edit = show_of(&ROW[..count], one(effect), 0, &[]);
+    edit.lists[0].cues = list;
+    edit
+}
+
+/// Dimmer and pan of a unit.
+fn both(stage: &mut Stage, unit: &str, ms: i64) -> [u64; 2] {
+    stage.tick(ms * MS).unwrap();
+    let Answer::Values { output, .. } = stage.ask(&Ask::Values, ms * MS).unwrap() else {
+        panic!()
+    };
+    let values = output.to_values();
+    ["dimmer", "pan"].map(|a| values[unit][a])
+}
+
+fn on_beats(mut effect: Effect, beats: u16) -> Effect {
+    effect.cycle = Cycle::Beats {
+        beats: beats * 100,
+        master: 1,
+    };
+    effect
+}
+
+#[test]
+fn layers_with_and_without_rounds_are_in_step_on_the_beat() {
+    // 4 beats at 120 per minute are a round of 2 s. GO in the middle of one.
+    let mut stage = Stage::new().unwrap();
+    edit(&mut stage, in_two_cues(on_beats(alike(1, 8), 4), 1, 1), 0).unwrap();
+    act(&mut stage, Do::SpeedMaster(1, Rhythm::Tempo(12000)), 0).unwrap();
+    act(&mut stage, Do::Go, 2600 * MS).unwrap();
+    stage.tick(2600 * MS).unwrap();
+    for (ms, value) in [
+        (2700, 10000),
+        (3100, 10000),
+        (3700, 50000),
+        (4100, 50000),
+        (4700, 10000),
+    ] {
+        assert_eq!(both(&mut stage, "u0", ms), [value; 2], "at {ms}");
+    }
+
+    // 1, 4 and 16 beats, one with rounds: all start at GO.
+    let beats = |layer: Layer, beats: u16| Layer {
+        cycle: Some(Cycle::Beats {
+            beats: beats * 100,
+            master: 1,
+        }),
+        ..layer
+    };
+    let mut pan = beats(square("pan", 10000, None), 4);
+    pan.rounds = 8;
+    let effect = layered(
+        1,
+        vec![
+            beats(square("dimmer", 10000, None), 1),
+            pan,
+            beats(square("tilt", 10000, None), 16),
+        ],
+    );
+    let mut stage = Stage::new().unwrap();
+    edit(
+        &mut stage,
+        moving(effect, &[("dimmer", 0), ("pan", 0), ("tilt", 0)]),
+        0,
+    )
+    .unwrap();
+    act(&mut stage, Do::SpeedMaster(1, Rhythm::Tempo(12000)), 0).unwrap();
+    act(&mut stage, Do::Go, 2600 * MS).unwrap();
+    stage.tick(2600 * MS).unwrap();
+    for (ms, expected) in [
+        (2700, [10000, 10000, 10000]),
+        (2800, [10000, 10000, 10000]),
+        (2900, [50000, 10000, 10000]),
+        (3700, [10000, 50000, 10000]),
+        (4100, [10000, 50000, 10000]),
+        (6700, [10000, 10000, 50000]),
+    ] {
+        assert_eq!(values_of(&mut stage, THREE, ms), expected, "at {ms}");
+    }
+}
+
+#[test]
+fn a_unit_that_is_added_has_its_layers_in_step() {
+    for (rounds, beats) in [(100, false), (100, true), (0, false), (0, true)] {
+        // Rounds of 4 s.
+        let mut effect = alike(4, rounds);
+        if beats {
+            effect = on_beats(effect, 8);
+        }
+        effect.trail = Trail::Percent(0);
+        let mut stage = Stage::new().unwrap();
+        edit(&mut stage, in_two_cues(effect, 1, 2), 0).unwrap();
+        act(&mut stage, Do::SpeedMaster(1, Rhythm::Tempo(12000)), 0).unwrap();
+        act(&mut stage, Do::Go, 0).unwrap();
+        both(&mut stage, "u0", 2900);
+        act(&mut stage, Do::Go, 3 * S).unwrap();
+        for ms in (3100..16_000).step_by(500) {
+            let [dimmer, pan] = both(&mut stage, "u1", ms);
+            assert_eq!(dimmer, pan, "{rounds} {beats} at {ms}");
+            // Without rounds it falls in with the first.
+            if rounds == 0 {
+                let first = both(&mut stage, "u0", ms);
+                assert_eq!([dimmer, pan], first, "{beats} at {ms}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_layers_share_a_new_seed_also_on_units_that_are_added() {
+    for rounds in [0, 9999] {
+        let mut effect = alike(2, rounds);
+        (effect.seed, effect.order) = (Seed::New, Order::Random);
+        let mut stage = Stage::new().unwrap();
+        edit(&mut stage, in_two_cues(effect, 3, 6), 0).unwrap();
+        act(&mut stage, Do::Go, 1234 * MS).unwrap();
+        both(&mut stage, "u0", 4000);
+        act(&mut stage, Do::Go, 4321 * MS).unwrap();
+        for ms in (4400..30_000).step_by(170) {
+            for unit in &ROW[..6] {
+                let [dimmer, pan] = both(&mut stage, unit, ms);
+                assert_eq!(dimmer, pan, "{rounds} {unit} at {ms}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wrong_key_frames_say_what_is_wrong() {
+    let plain = encode(&one(keyed(4, vec![frame(0, 0, Some(1))]))).unwrap();
+    let layers = encode(&one(layered(4, vec![square("dimmer", 1, None); 2]))).unwrap();
+    for (line, from, to, says) in [
+        (&plain, r#""Linear""#, r#""Lin""#, "unknown variant `Lin`"),
+        (&plain, r#""size":100"#, r#""size":300"#, "integer `300`"),
+        (&plain, r#""start":0,"#, "", "missing field `start`"),
+        (&layers, r#""Linear""#, r#""Lin""#, "unknown variant `Lin`"),
+        (
+            &layers,
+            r#""overlap":100"#,
+            r#""overlap":300"#,
+            "integer `300`",
+        ),
+        (&layers, r#""offset":0"#, r#""offset":-1"#, "integer `-1`"),
+        (
+            &layers,
+            r#""offset""#,
+            r#""ofset""#,
+            "unknown field `ofset`",
+        ),
+        (&layers, r#","overlap":100"#, "", "missing field `overlap`"),
+        (
+            &plain,
+            r#""Frames":["#,
+            r#""Frames":5,"x":["#,
+            "a list of frames, or layers with overlap",
+        ),
+    ] {
+        let wrong = line.replacen(from, to, 1);
+        assert_ne!(&wrong, line, "{from}");
+        let error = decode::<Library>(&wrong).unwrap_err().to_string();
+        assert!(error.contains(says), "{wrong}: {error}");
+    }
+}
