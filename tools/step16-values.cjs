@@ -145,6 +145,22 @@ module.exports = async function valueStrip(browser, root, port) {
     await settled();
     await panned(-8, 32);
 
+    // A swipe that is mostly sideways scrolls the strip and changes nothing.
+    const scrolled = () => strip.locator(".value-strip").evaluate(e => e.scrollLeft);
+    await page.mouse.move(...await middle(slider("Pan")));
+    assert.equal(await scrolled(), 0);
+    sent.length = 0;
+    for (let i = 0; i < 30; i++) {
+      await page.evaluate(() => { window.wheeled = new Promise(done => addEventListener("wheel", done, {once: true, capture: true})); });
+      await page.mouse.wheel(30, 3);
+      await page.evaluate(() => window.wheeled);
+    }
+    await settled();
+    assert.deepEqual(sent, []);
+    await panned(-8, 32);
+    await page.waitForFunction(() => document.querySelector(".value-strip").scrollLeft > 0);
+    await strip.locator(".value-strip").evaluate(e => { e.scrollLeft = 0; });
+
     // The arrows do the same, and never run what the show has on them, nor Go.
     await command("Store Cue 1", "Store Cue 2", "c 1", "key Down g", "key Up g", "key Right g", "key Left g", "key Shift+Right g",
       "key Space g", "key Enter g");

@@ -89,8 +89,10 @@ function valueControl(attribute, held) {
   });
   control.addEventListener("lostpointercapture", () => {drag = null; held(false);});
   control.addEventListener("wheel", e => {
-    // With Shift many browsers turn the wheel sideways. Without it, that scrolls the strip.
-    const delta = (e.deltaY || (e.shiftKey ? e.deltaX : 0)) * (e.deltaMode ? 33 : 1);
+    // With Shift many browsers turn the wheel sideways. Without it, a swipe that
+    // is mostly sideways scrolls the strip, also if it goes a little up or down.
+    if (!e.shiftKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    const delta = (e.deltaY || e.deltaX) * (e.deltaMode ? 33 : 1);
     if (!delta || e.ctrlKey) return;
     e.preventDefault();
     e.stopPropagation();
