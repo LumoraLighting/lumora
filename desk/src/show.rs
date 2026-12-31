@@ -597,8 +597,8 @@ fn levels_mut(
             all.flat_map(|(i, s)| [(IN_ON, i, &mut s.on), (IN_OFF, i, &mut s.off)])
                 .collect()
         }
-        library::Kind::Frames(frames) => {
-            let all = frames.iter_mut().enumerate();
+        library::Kind::Frames(keys) => {
+            let all = keys.frames_mut().enumerate();
             all.map(|(i, f)| (IN_ACTION, i, &mut f.levels)).collect()
         }
         library::Kind::Relative(_) | library::Kind::Random(_) => Vec::new(),
@@ -669,7 +669,7 @@ pub(crate) fn unit_levels(effect: &library::Effect) -> usize {
             let steps = steps.steps.iter();
             steps.map(|s| s.units.len() + of(&s.on) + of(&s.off)).sum()
         }
-        library::Kind::Frames(frames) => frames.iter().map(|f| of(&f.levels)).sum(),
+        library::Kind::Frames(keys) => keys.frames().map(|f| of(&f.levels)).sum(),
         library::Kind::Relative(_) | library::Kind::Random(_) => 0,
     }
 }
