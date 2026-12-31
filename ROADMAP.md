@@ -276,8 +276,23 @@ Keep the existing order of work. These steps refine the operator workflow after 
    - Designer access is read-only unless control is explicitly granted. Later collaboration may include sending selections, suggestions, cue notes and 3D selections.
    - Delegate is an action and command, e.g. `Group 201 Color Delegate Please`. Bind the request to the originating user and programmer ID, target designer, selection and allowed attributes. Open the relevant designer tool: Spectra (filters and raw colour channels), effect editor (speed, size, phase, waveform and distribution), or position, intensity, beam or timing controls. Permit only the assigned scope; support independent concurrent requests and reject conflicting ownership.
    - The designer adjusts live through the existing source mixer. Done returns the edited data to the originating programmer and releases control atomically, without an output jump or an automatic cue store. Cancel/revoke restores the prior state of the delegated scope without touching unrelated edits. Define disconnect and conflict behaviour before enabling live delegation; keep the light running.
-   - First increment (#511): independent editing contexts and network ownership, mix precedence independent of selection, operator status and mix-winner counts. Session-local selections and list context; permission-tested named programmers. Second increment (merged PR #512, CI/browser passed): combined paged Designer View with compact rows and per-browser named viewing groups, scoped live fixed-attribute/gel preview including look-only recipients, concurrent assignments, permission/conflict checks, Done/Cancel, and same-operator fixed programmer merge. Automated acceptance exercises Group 201 Color, an independent position programmer, a second simultaneous assignment, rejection of unauthorized users, preview/save isolation, unchanged output on handover, and storing the returned color in a palette. Remaining under #511: full effect/timing assignment tools and richer Spectra integration, mixed fixed/reference delegation and merge, persisted/shared groups if needed, and physical/show-scale acceptance. See API.md for the precise scope and disconnect rules.
+   - First increment (#511): independent editing contexts and network ownership, mix precedence independent of selection, operator status and mix-winner counts. Session-local selections and list context; permission-tested named programmers. Second increment (merged PR #512, CI/browser passed): combined paged Designer View with compact rows and per-browser named viewing groups, scoped live fixed-attribute/gel preview including look-only recipients, concurrent assignments, permission/conflict checks, Done/Cancel, and same-operator fixed programmer merge. Automated acceptance exercises Group 201 Color, an independent position programmer, a second simultaneous assignment, rejection of unauthorized users, preview/save isolation, unchanged output on handover, and storing the returned color in a palette. Remaining under #511: the dedicated effect editor, timing beyond cue part times, richer Spectra integration, shared persisted viewing groups, and physical/show-scale acceptance. See API.md for the precise scope and disconnect rules.
    - Acceptance test: from programmer 1 delegate Group 201 Color, switch to programmer 2 and edit position. Designer finishes; colour returns only to programmer 1, programmer 2 remains unchanged, and output does not jump. Store just the returned colour in a palette or preset before storing a cue. Show pending, returned and unsaved states. Repeat with several operators and delegations.
+   - LUM-279 after a restart, each programmer keeps its own values and no preview is left; one undo takes back what the owner got back
+   - LUM-280 what uses a preset or palette follows when its families change: cues, presets and group references
+   - LUM-281 MIDI Show Control messages are not dropped without a word, and the warnings of a store with a fade are kept
+   - LUM-282 the sheets do not hold up GO or typed commands, and the Tracking Sheet shows the dimmers of single cells
+   - LUM-283 the designer can start, change and stop effects on what was given, and Cancel leaves the light to the cues
+   - LUM-284 the designer can propose fade and delay times for part of a cue; the owner takes them with Done
+   - LUM-285 a selection of group references can be given to a designer; a changed group is refused at Done
+   - LUM-286 the designer's tools open with the assignment: gels, values, effects and times, with large Done and Cancel buttons
+   - LUM-287 the names of Eos and grandMA3 for today's commands, in a table in desk/src/words.rs
+   - LUM-288 home, sneak, select last and select active
+   - LUM-289 highlight and remdim, next and last through the selection, and select all of them
+   - LUM-290 copy cues with their look to free numbers or to another cue list, as one undo step
+   - LUM-291 keyboard layouts Lumora, Eos and MA3, chosen by each user
+   - LUM-292 the documentation of step 14 in API.md, HANDOVER.md and this roadmap
+   - Later: Blind and Preview, Park, Solo in cues, Query, Trace, Make Null, Recall From, At filters, Assign and Align (choice 5 of #511). Viewing groups stay in each user's browser
 
 For these steps add small engine and UI tests, including show-file round trips, tracking filters, mixed fixed/reference cues after a rig change, and delegated-control permissions and handover. No real DMX transmission during automated tests.
 
@@ -288,7 +303,14 @@ Before step 15, so that the pages for sound are made in the new look from the st
 16. **The new interface** (78, #590). Done when a whole evening can be patched, programmed, run and busked on ready-made pages at 1440 × 900, with only a mouse or only a keyboard, and nothing cut off.
    - Dense parts on the free canvas in the look of ETC Eos, for mouse and keyboard first: fixtures by feature group with their presets, values, cues, playbacks and patch.
    - Effects of key frames, with curves, layers, overlap and Quick build.
-   - The installer is planned after this step.
+
+18. **Ready for a real show** (#598). Done when a tour show can be taken to a venue with other lamps, put right there and run, with what a desk needs for that.
+   - What a show needs first: lamps that hang the other way, park, gobos and colours by name, another type of lamp and clone without losing the show, blind, and paper.
+   - Then house and tour: DMX in, parts of other shows, versions for venues, finding where lamps hang, followspots and RDM. Boxes for DMX over USB are left out (maintainer, 2026-12-30).
+
+19. **An app for the Mac** (#608). Done when someone who has never used a terminal can download Lumora, open it, make a show and turn sending on.
+   - An app for Apple silicon with Python and ffmpeg inside, a start page, sending turned on from the page, and a file to download that GitHub builds and tries.
+   - Later: Windows, Macs with Intel, and signing with an Apple Developer account.
 
 ### G. Sound, video and pixels
 

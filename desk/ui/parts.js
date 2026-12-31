@@ -2247,6 +2247,7 @@ const NEW_EFFECTS = ["step", "absolute", "linear", "focus", "colour", "random"];
 /** The kind of a library effect, as `effect N new KIND` names it. */
 const effectKind = ({ kind }) => {
   const [name, of] = Object.entries(kind)[0];
+  if (name === "Frames") return "Key frames";
   return title((name === "Relative" ? Object.keys(of.moves)[0] : name).toLowerCase());
 };
 
@@ -4177,7 +4178,7 @@ const parts = {
           if (size > best[0]) best = [size, across];
         }
         box.style.gridTemplateColumns = `repeat(${best[1]}, minmax(0, 1fr))`;
-        box.style.fontSize = `${Math.min(16, Math.max(3, best[0] / 5.5))}px`;
+        box.style.fontSize = `${Math.min(13, Math.max(3, best[0] / 5.5))}px`;
       };
       return { draw, fit };
     },
@@ -5217,6 +5218,7 @@ const parts = {
       const t = target(o.to);
       if (t?.area) b.style.setProperty("--mark", mark(t.area.colour));
       b.append(make("span", "", o.text || t?.name || "Choose where to"));
+      b.classList.toggle("unset", !o.text && !t);
       if (t?.area) b.append(make("small", "", t.page.name));
       body.append(b);
       return {};

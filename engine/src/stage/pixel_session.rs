@@ -104,7 +104,7 @@ impl<'a> DryPixelSession<'a> {
     /// Stop closes the epoch BEFORE the action, even if the edit is rejected.
     pub fn act(&mut self, what: Do, now_us: i64) -> Result<Answer, String> {
         let invalidates = matches!(&what, Do::Stop)
-            || matches!(&what, Do::Edit(e) if e.patch.is_some() || e.whole || e.fresh || e.show.is_some());
+            || matches!(&what, Do::Edit(e) if e.patch.is_some() || e.whole || e.fresh);
         if invalidates {
             self.disconnect()?;
         }

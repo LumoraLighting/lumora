@@ -695,3 +695,47 @@ fn an_effect_value_let_go_without_its_amount_has_the_time_of_its_part() {
     assert_eq!(at(&p, 15 * S, "f1", "dimmer.speed"), 0);
     assert_eq!(at(&p, 15 * S, "f1", "dimmer.amount"), 60_000);
 }
+
+#[test]
+fn holders_are_the_list_that_changed_an_attribute_and_the_one_seen() {
+    let mut p = playback();
+    let cues = cues();
+    p.go(1, &cues, 0, fs(0, 0, 0)).unwrap();
+    p.go(1, &cues, 0, fs(0, 0, 0)).unwrap();
+    p.go(2, &cues, S, fs(0, 0, 0)).unwrap();
+    let holder = |p: &Playback, at| {
+        let all = p.holders(at).unwrap();
+        all.into_iter()
+            .find(|h| h.attribute == "dim")
+            .map(|h| (h.list, h.shows, h.value, h.went))
+    };
+    assert_eq!(holder(&p, 2 * S), Some((Some(2), Some(2), 65280, None)));
+    // A list that lets go has it until its fade is done.
+    p.release(2, 2 * S, fs(0, S, S)).unwrap();
+    assert_eq!(holder(&p, 2 * S + S / 2).unwrap().0, Some(2));
+    // Then that of list 1 is seen, and list 2 changed it, downwards.
+    assert_eq!(holder(&p, 4 * S), Some((Some(2), Some(1), 0, Some(-1))));
+    p.release(1, 4 * S, fs(0, 0, 0)).unwrap();
+    assert_eq!(holder(&p, 5 * S), None);
+}
+
+#[test]
+fn holders_of_an_offset_leave_out_a_list_that_let_go() {
+    let mut p = playback();
+    let mut offset = CueList::new();
+    let by = 40000;
+    offset
+        .add_cue("o", "1", &[("f1", "pan.offset", Some(by))])
+        .unwrap();
+    p.go(1, &offset, 0, fs(0, 0, 0)).unwrap();
+    p.go(2, &offset, S, fs(0, 0, 0)).unwrap();
+    let list = |p: &Playback, at| {
+        let all = p.holders(at).unwrap();
+        all.into_iter()
+            .find(|h| h.attribute == "pan.offset")
+            .and_then(|h| h.list)
+    };
+    assert_eq!(list(&p, 2 * S), Some(2));
+    p.release(2, 2 * S, fs(0, 0, 0)).unwrap();
+    assert_eq!(list(&p, 3 * S), Some(1));
+}

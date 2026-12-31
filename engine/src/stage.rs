@@ -170,6 +170,7 @@ pub struct Stage {
     /// Names of the plugins that have set values, by a number that is never
     /// used again.
     plugins: BTreeMap<u64, String>,
+    pixel_sessions: BTreeMap<u64, crate::pixelwire::Receiver>,
     /// Their values, under those above. The latest is last.
     plugin_values: BTreeMap<Key, Vec<(u64, u16)>>,
     rig: Vec<RigUnit>,
@@ -209,6 +210,7 @@ impl Stage {
             values: BTreeMap::new(),
             previews: Vec::new(),
             plugins: BTreeMap::new(),
+            pixel_sessions: BTreeMap::new(),
             plugin_values: BTreeMap::new(),
             rig: Vec::new(),
             frames: Vec::new(),
@@ -421,6 +423,9 @@ impl Stage {
                 *frame = *last;
             }
         }
+        // The takeover replaces the mixer, not the plugin TCP connections.
+        // Retain their sequence and baseline, as a JSON sender does locally.
+        next.pixel_sessions = std::mem::take(&mut self.pixel_sessions);
         next.output = self.output.take();
         next.problem = self.problem.take();
         next.one_card = self.one_card;
@@ -444,6 +449,7 @@ impl Stage {
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
             Ask::Unit(id) => self.unit(id, now_us)?,
             Ask::Why(id) => Answer::Why(self.why(id, now_us)?),
+            Ask::Holders => Answer::Holders(self.playback.holders(now_us).map_err(text)?),
             Ask::Programmer => {
                 let mut held = self.values.clone();
                 for (unit, attribute, under, _) in &self.previews {
@@ -731,8 +737,76 @@ impl Stage {
         Ok(Answer::Done)
     }
 
+    /// Bound to a single authenticated Values connection and current patch.
+    pub fn register_pixels(
+        &mut self,
+        id: u64,
+        keys: Vec<Key>,
+        epoch: [u8; 16],
+    ) -> Result<Answer, String> {
+        if self
+            .plugin_values
+            .values()
+            .any(|rows| rows.iter().any(|(owner, _)| *owner == id))
+            || self.pixel_sessions.contains_key(&id)
+            || self.patch.is_none()
+        {
+            return Err("expected a fresh pixel session".into());
+        }
+        let dictionary = crate::pixelwire::Dictionary::new(keys)?;
+        for (u, a) in dictionary.keys() {
+            if self.playback.renderer().default_of(u, a).is_none() {
+                return Err("invalid pixel attribute".into());
+            }
+            self.playback.can_set(u, a).map_err(text)?;
+        }
+        self.pixel_sessions
+            .insert(id, crate::pixelwire::Receiver::new(dictionary, epoch));
+        Ok(Answer::Done)
+    }
+
+    pub fn apply_pixels(&mut self, id: u64, name: &str, frame: &[u8]) -> Result<Answer, String> {
+        let mut receiver = self
+            .pixel_sessions
+            .remove(&id)
+            .ok_or("register the pixel map first")?;
+        let applied = (|| -> Result<(), String> {
+            let tx = receiver.prepare(frame)?;
+            if frame[4] == 3 {
+                self.leave(id)?;
+            } else if !tx.sets().is_empty() || !tx.releases().is_empty() {
+                let values: Vec<_> = tx
+                    .changes()
+                    .map(|(slot, v)| {
+                        let (u, a) = &tx.keys()[usize::from(slot)];
+                        (u.clone(), a.clone(), v)
+                    })
+                    .collect();
+                let gone: Vec<_> = tx
+                    .releases()
+                    .iter()
+                    .map(|slot| tx.keys()[*slot as usize].clone())
+                    .collect();
+                if !values.is_empty() || !gone.is_empty() {
+                    self.set(id, name, values, gone)?;
+                }
+            }
+            tx.commit();
+            Ok(())
+        })();
+        if let Err(why) = applied {
+            self.leave(id)?;
+            return Err(why);
+        }
+        if !receiver.closed() {
+            self.pixel_sessions.insert(id, receiver);
+        }
+        Ok(Answer::Done)
+    }
+
     /// Take back everything that the plugin has set.
     pub fn leave(&mut self, id: u64) -> Result<(), String> {
+        self.pixel_sessions.remove(&id);
         if self.plugins.remove(&id).is_none() {
             return Ok(());
         }
@@ -1050,6 +1124,9 @@ impl Stage {
             let renderer = renderer.as_ref().unwrap_or(self.playback.renderer());
             routes.targets(&universes(renderer))?;
         }
+        // LPX1 slots name stable fixture/attribute pairs, never addresses.
+        // As with Set, override_cues drops missing keys and set checks the
+        // new renderer. Keep the epoch so a rig change can still release.
         if edit.fresh {
             self.let_go(now_us)?;
         }

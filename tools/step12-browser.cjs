@@ -16,6 +16,92 @@ async function freePort() {
   return port;
 }
 
+// The words of a document that cannot be read on what is behind them, and, in a
+// part of the canvas or of a plugin, those that are not 13 px. What is large on
+// purpose keeps its size. With `force`, all that can be selected, pressed or on
+// is made so first, in the same turn, so that nothing is drawn in between.
+function unreadable(force) {
+  if (force) {
+    const all = selector => document.querySelectorAll(selector);
+    all(window === parent ? ".part button" : "button").forEach(e => e.setAttribute("aria-pressed", "true"));
+    all(".find li").forEach(e => e.setAttribute("aria-selected", "true"));
+    all(".calendar-pick, .timecode-tracks button, .timeline-rows button, .setlist-songs button, #pages button")
+      .forEach(e => e.setAttribute("aria-current", "true"));
+    all(".editor .chart .line:not(.head)").forEach(e => e.classList.add("picked"));
+    all(".cues button, .object, .playback button, .beat button, .finish, .program-lamp, .speed .light")
+      .forEach(e => e.classList.add("on"));
+    all(".sheet .rows button:not(.cue)").forEach(e => e.classList.add(...force === "held" ? ["set", "reached"] : ["on"]));
+    all(".lists li").forEach(e => e.classList.add("live"));
+    if (force === "live" || force === "down") all(".act").forEach(e => e.classList.add(force));
+    if (force === "live") all(".cues button").forEach(e => e.classList.add("now", "next"));
+    if (force === "held") all(".unit, .bar .cell, .fader").forEach(e => e.classList.add("held"));
+  }
+  const colour = s => { const [r, g, b, a = 1] = s.match(/[\d.]+/g).map(Number); return [r, g, b, a]; };
+  const premultiplied = ([r, g, b, a]) => [r * a, g * a, b * a, a];
+  const onTop = (top, under) => under.map((v, i) => top[i] + v * (1 - top[3]));
+  const light = c => {
+    const [r, g, b] = c.map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const panel = document.createElement("i");
+  panel.style.color = "var(--panel)";
+  document.body.append(panel);
+  const ground = colour(getComputedStyle(panel).color).slice(0, 3);
+  panel.remove();
+  const found = [];
+  for (const e of document.body.querySelectorAll("*")) {
+    const written = e.matches("select, textarea, input:not([type=range], [type=color], [type=checkbox], [type=file])")
+      || [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+    if (!written || e.closest("option, style, script, svg") || !e.checkVisibility({visibilityProperty: true})) continue;
+    // The colour of the words and of their ground, from the inside out, so that
+    // what is see-through or dimmed lets through what is behind it.
+    const style = getComputedStyle(e);
+    let ink = premultiplied(colour(style.color)), paper = [0, 0, 0, 0];
+    for (let n = e; n; n = n.parentElement) {
+      const {backgroundColor, opacity} = getComputedStyle(n);
+      const behind = premultiplied(colour(backgroundColor));
+      ink = onTop(ink, behind).map(v => v * opacity);
+      paper = onTop(paper, behind).map(v => v * opacity);
+    }
+    const [a, b] = [ink, paper].map(c => light(onTop(c, [...ground, 1]).slice(0, 3)));
+    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    const words = `${e.tagName}.${e.className} "${(e.textContent || e.value).slice(0, 30)}"`;
+    if (ratio < 4.5) found.push(`contrast ${ratio.toFixed(2)}: ${words}`);
+    const inPart = e.closest(".part") || window !== parent;
+    if (inPart && !e.closest(".go, .jump:not(.unset), .timecode-digits, .timeline-position, #live, #next") && style.fontSize !== "13px") found.push(`${style.fontSize}: ${words}`);
+  }
+  return found;
+}
+
+// A selected element must still look different when it is also held by hand,
+// live, held down or off limits. Gives those that do not.
+function hidden() {
+  const look = e => [e, ...e.querySelectorAll("*")].map(x => {
+    const s = getComputedStyle(x);
+    return [s.backgroundColor, s.color, s.outlineStyle, s.opacity].join();
+  }).join();
+  const found = [];
+  for (const e of document.querySelectorAll(window === parent ? ".part button, .part .fader" : "button")) {
+    const states = e.matches(".unit, .bar .cell, .fader") ? ["held"] : e.matches(".act") ? ["live", "down"] : ["disabled"];
+    const pressed = e.matches(".fader") ? e.querySelector("button.name") : e;
+    const was = {name: e.className, pressed: pressed?.getAttribute("aria-pressed"), disabled: e.disabled};
+    pressed?.setAttribute("aria-pressed", "true");
+    for (const state of states) {
+      e.classList.remove(...states);
+      if (state === "disabled") e.disabled = false;
+      const plain = look(e);
+      if (state === "disabled") e.disabled = true;
+      else e.classList.add(state);
+      if (look(e) === plain) found.push(`${state} is lost when selected: ${e.tagName}.${was.name} in .${e.parentElement.className}`);
+      e.className = was.name;
+      if (state === "disabled") e.disabled = was.disabled;
+    }
+    if (was.pressed === null) pressed?.removeAttribute("aria-pressed");
+    else if (pressed) pressed.setAttribute("aria-pressed", was.pressed);
+  }
+  return found;
+}
+
 async function main() {
   const root = path.resolve(__dirname, "..");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lumora-step12-"));
@@ -23,6 +109,9 @@ async function main() {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const part = (type, x, y, w, h) => ({ type, x, y, w, h });
+  for (const name of ["pixelmap", "reference-media", "cues", "breathe"]) {
+    fs.cpSync(path.join(root, "plugins", name), path.join(home, "plugins", name), {recursive: true});
+  }
   fs.writeFileSync(file, JSON.stringify({
     cues: [], groups: {}, presets: {},
     pages: [{id: "test", name: "Step 12", parts: [
@@ -34,7 +123,24 @@ async function main() {
       part("presets", 730, 0, 320, 340),
       {...part("fader", 1060, 0, 120, 340), own: {what: {master: "grand"}}},
       part("curves", 1190, 0, 360, 340),
-    ]}],
+    ]}, {id: "look", name: "Look", parts: [
+      part("units", 0, 0, 500, 400),
+      part("track", 510, 0, 500, 400),
+      part("cues", 1020, 0, 500, 400),
+      part("plugin:pixelmap/nodes", 0, 410, 500, 500),
+      part("plugin:pixelmap/map", 510, 410, 500, 500),
+      part("plugin:reference-media/transport", 1020, 410, 500, 500),
+      part("faders", 1530, 0, 420, 300),
+      part("position", 1530, 310, 300, 300),
+      part("colour", 1530, 620, 300, 300),
+      part("places", 1960, 310, 300, 300),
+      part("gels", 1960, 620, 340, 400),
+      part("jump", 0, 920, 200, 100),
+      part("button", 210, 920, 200, 100),
+      part("keyboard", 420, 920, 720, 340),
+      part("lists", 1150, 920, 360, 300),
+      part("fixture_sheet", 1520, 920, 500, 300),
+    ].map(p => p.type === "cues" || p.type === "track" ? {...p, list: 1} : p)}],
   }));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
   const desk = spawn(bin, ["--rig", "rigs/iforte-ltx-24", "--profile", "profiles/robe-iforte-ltx-mode-1.json",
@@ -361,6 +467,214 @@ async function main() {
       await page.waitForFunction(n => document.querySelectorAll(".curve button").length === n, left);
       assert.equal((await line()).trim(), "");
     }
+    // The look, with what is really put on top of what.
+    desk.stdin.write("plugin pixelmap on\nplugin reference-media on\n");
+    await command(() => page.evaluate(() => run("place 1 0 0 3", "place 2 1 0 3")));
+    await command(() => page.evaluate(() => run("f none", "clear", "f 1 thru 6", "dimmer 70")));
+    await page.locator("#pages button", {hasText: "Look"}).click();
+    await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length === 3);
+    const nodes = page.frameLocator('iframe.frame[src*="nodes"]');
+    await nodes.locator("#add").evaluate(e => e.click());
+    await nodes.locator("#add").evaluate(e => e.click());
+    // Does `run` in the page of each plugin part that is on the canvas now. A
+    // frame is there before its page is, and one that is replaced meanwhile
+    // starts it all again.
+    async function inFrames(run) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length
+            === page.parts.filter(o => o.type.startsWith("plugin:")).length);
+          const results = [];
+          for (const element of await page.$$("#world iframe.frame")) {
+            const frame = await element.contentFrame();
+            await frame.waitForFunction(() => document.readyState === "complete" && typeof lumora === "object");
+            results.push([frame.url(), await run(frame)]);
+          }
+          return results;
+        } catch (error) {
+          if (attempt === 5 || !/detached|not attached|context was destroyed|reading 'waitForFunction'|of null/i.test(error.message)) throw error;
+        }
+      }
+    }
+    const readable = async (what, force) => {
+      await settle();
+      const frames = await inFrames(frame => frame.evaluate(unreadable, force));
+      assert.deepEqual(await page.evaluate(unreadable, force), [], `${what} ${force ?? ""}`);
+      for (const [url, found] of frames) assert.deepEqual(found, [], `${what} ${force ?? ""}, ${url}`);
+    };
+    await readable("selected units and plugin parts");
+    const oneLine = [".sheet .rows .line", ".cues button", ".fixture-name button", ".lists .choose"];
+    await page.waitForFunction(all => all.every(s => [...document.querySelectorAll(s)].some(e => e.offsetHeight)), oneLine);
+    const look = await page.evaluate(oneLine => {
+      const of = (selector, name) => getComputedStyle(document.querySelector(selector))[name];
+      // The rows that are there, with the height they have.
+      const rows = oneLine
+        .flatMap(s => [...document.querySelectorAll(s)].filter(e => e.offsetHeight).slice(0, 3).map(e => [s, e.offsetHeight]));
+      return {
+        ground: of("body", "backgroundColor"),
+        panel: of(".part", "backgroundColor"),
+        heading: of(".part > h2", "backgroundColor"),
+        row: of(".sheet .rows .line", "backgroundColor"),
+        cue: of(".cues button:not(.now, .on)", "backgroundColor"),
+        text: of("body", "color"),
+        headings: [...new Set([...document.querySelectorAll(".part > h2")].map(e => e.offsetHeight))],
+        font: of(".part", "fontFamily"),
+        low: rows.filter(([, h]) => h < 19 || h > 24),
+        found: [...new Set(rows.map(([s]) => s))],
+        round: [...document.querySelectorAll("#world *")]
+          .map(e => getComputedStyle(e).borderTopLeftRadius).filter(r => parseFloat(r) > 2 && r !== "50%"),
+      };
+    }, oneLine);
+    assert.deepEqual(look, {
+      ground: "rgb(11, 12, 14)",
+      panel: "rgb(22, 24, 27)",
+      heading: "rgb(33, 36, 41)",
+      row: "rgb(33, 36, 41)",
+      cue: "rgb(33, 36, 41)",
+      text: "rgb(241, 242, 243)",
+      headings: [24],
+      font: '"Avenir Next Condensed", Bahnschrift, "Arial Narrow", "Liberation Sans Narrow", system-ui, sans-serif',
+      low: [],
+      found: oneLine,
+      round: [],
+    });
+    // What is selected is yellow, in every part that shows it.
+    for (const selected of [".unit[aria-pressed=true] .label", ".plan-unit[aria-pressed=true] b"]) {
+      assert.equal(await page.locator(selected).first().evaluate(e => getComputedStyle(e).backgroundColor), "rgb(242, 194, 48)", selected);
+    }
+    // Faders and pads with nothing selected are off, and can still be read.
+    await command(() => page.evaluate(() => run("f none", "clear")));
+    await page.waitForFunction(() => document.querySelector(".fader.off") && document.querySelector(".pad.off"));
+    await readable("off");
+    await command(() => page.evaluate(() => run("highlight on")));
+    await page.waitForFunction(() => document.querySelector(".program-main button[data-word=Highlight][aria-pressed=true]"));
+    await readable("a key that is on");
+    await command(() => page.evaluate(() => run("highlight off")));
+    await command(() => page.evaluate(() => run("f 1 thru 6", "dimmer 70")));
+    // By hand is still marked on a selected unit.
+    const ground = locator => locator.evaluate(e => getComputedStyle(e).backgroundColor);
+    assert.equal(await ground(page.locator(".unit.held[aria-pressed=true] .level").first()), "rgb(255, 138, 127)");
+    await page.locator(".cues button").first().hover();
+    await readable("a cue under the mouse");
+    await page.locator("#find").click();
+    await page.keyboard.type("1");
+    for (const row of [".find li[aria-selected=false]", ".find li[aria-selected=true]"]) {
+      await page.locator(row).first().hover();
+      await readable(row);
+    }
+    const found = row => page.locator(row).first().evaluate(e => getComputedStyle(e).backgroundColor);
+    await page.locator(".find li[aria-selected=false]").first().hover();
+    assert.equal(await found(".find li[aria-selected=true]"), "rgb(242, 194, 48)");
+    assert.equal(await found(".find li[aria-selected=false]:hover"), "rgb(47, 51, 56)");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    // No corner of a plugin part is rounder than 2 px.
+    for (const [url, round] of await inFrames(frame => frame.evaluate(() => [...document.querySelectorAll("*")]
+      .map(e => getComputedStyle(e).borderTopLeftRadius).filter(r => parseFloat(r) > 2 && r !== "50%")))) {
+      assert.deepEqual(round, [], url);
+    }
+    // Rows: Roomy is for this browser, also in the plugin parts and after a reload.
+    async function rows(want, height) {
+      await page.waitForFunction(h => document.querySelector(".sheet .rows .line")?.offsetHeight === h, height);
+      assert.equal(await page.evaluate(() => localStorage.getItem("lumora-rows")), want);
+      const told = async frame => {
+        await frame.waitForFunction(w => document.documentElement.dataset.rows === w, want);
+        return frame.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--press").trim());
+      };
+      for (const press of [await told(page.mainFrame()), ...(await inFrames(told)).map(([, p]) => p)]) {
+        assert.equal(press, `${height}px`);
+      }
+    }
+    async function choose(label) {
+      await page.getByRole("button", {name: "Settings", exact: true}).click();
+      await page.getByLabel("Rows:").selectOption({label});
+      await page.keyboard.press("Escape");
+    }
+    await choose("Roomy");
+    await rows("roomy", 36);
+    await page.reload();
+    await page.waitForFunction(() => state?.units?.length === 24);
+    await page.locator("#pages button", {hasText: "Look"}).click();
+    await page.waitForFunction(() => document.querySelectorAll("iframe.frame").length === 3);
+    await rows("roomy", 36);
+    await choose("Dense");
+    await rows("dense", 22);
+    // Every part, with the effect editor open: whatever is selected, pressed or
+    // on, its words can be read.
+    await command(() => page.evaluate(() => run("f 1 thru 6", "dimmer 70", "store group 1", "song add Opening")));
+    desk.stdin.write("plugin cues on\nplugin breathe on\n");
+    const every = await page.evaluate(() => [...Object.keys(parts), ...pluginParts().map(p => p[0])]);
+    const put = types => page.evaluate(types => {
+      page = pages[0];
+      page.parts = types.map((type, i) => ({type, x: i % 3 * 570, y: Math.floor(i / 3) * 460, w: 560, h: 450,
+        ...(partOf({type}).list && {list: state.lists[0].id})}));
+      show();
+    }, types);
+    const forced = async what => {
+      for (const force of ["on", "live", "down", "held"]) await readable(what, force);
+      assert.deepEqual(await page.evaluate(hidden), [], what);
+      for (const [url, found] of await inFrames(frame => frame.evaluate(hidden))) assert.deepEqual(found, [], `${what}, ${url}`);
+    };
+    // The rows of one line, in Dense.
+    const measure = () => page.evaluate(() => [".speed", ".raw-row", ".cues button", ".sheet .rows .line", ".fixture-name button"]
+      .flatMap(s => [...document.querySelectorAll(s)].filter(e => e.offsetHeight).map(e => [s, e.offsetHeight])));
+    const measured = new Set();
+    for (let at = 0; at < every.length; at += 6) {
+      const some = every.slice(at, at + 6);
+      await put(some);
+      await settle();
+      if (some.includes("library")) {
+        const library = page.locator(".part").filter({has: page.locator("h2", {hasText: "Effect library"})});
+        await library.getByRole("button", {name: "New step effect", exact: true}).click();
+        await library.locator(".tiles .object").first().waitFor();
+        await library.getByRole("button", {name: "Edit", exact: true}).click();
+        await library.locator(".tiles .object").first().click();
+        await library.locator(".chart .line input[type=checkbox]").first().check();
+        await readable("a chosen row of the effect editor");
+        const row = library.locator(".chart .line.picked").first();
+        assert.equal(await row.evaluate(e => getComputedStyle(e).backgroundColor), "rgb(242, 194, 48)");
+      }
+      for (const [type, rows] of [["speeds", ".speed"], ["raw", ".raw-row"], ["cues", ".cues button"],
+        ["track", ".sheet .rows .line"], ["fixture_sheet", ".fixture-name button"]]) {
+        if (some.includes(type)) await page.waitForFunction(s => [...document.querySelectorAll(s)].some(e => e.offsetHeight), rows);
+      }
+      for (const [selector, height] of await measure()) {
+        assert(height >= 19 && height <= 24, `${selector}: ${height}`);
+        measured.add(selector);
+      }
+      await forced(some.join(" "));
+    }
+    assert.equal(measured.size, 5, [...measured].join());
+    // By hand stays red on selected cells, with a bar that has several.
+    await command(() => page.evaluate(() => run("patch 25 generic-bar-12-rgb 9.1")));
+    await page.waitForFunction(() => state.units.some(u => u.number === 25 && u.cells.length === 12));
+    await command(() => page.evaluate(() => run("f none", "clear", "f 25")));
+    await put(["cells"]);
+    await page.getByRole("button", {name: "Select cells one by one"}).click();
+    await command(() => page.evaluate(() => run("dimmer 60")));
+    const cell = page.locator(".bar .cell.held[aria-pressed=true]").first();
+    await cell.waitFor();
+    assert.equal(await cell.evaluate(e => getComputedStyle(e).backgroundColor), "rgb(255, 138, 127)");
+    await readable("cells held by hand");
+    assert.deepEqual(await page.evaluate(hidden), [], "cells");
+    // Selected tags, picks, gels and designer choices are yellow, and the rows of
+    // Find are on the colour of rows, with or without data for them on the page.
+    assert.deepEqual(await page.evaluate(() => [
+      ["many", "row tags"], ["picks"], ["gels", "swatches"], ["designer", "designer-tools"], ["find"],
+    ].map(classes => {
+      const box = document.createElement("div");
+      let inner = box;
+      for (const name of classes) {
+        inner = inner.appendChild(document.createElement("div"));
+        inner.className = name;
+      }
+      const e = inner.appendChild(document.createElement(classes[0] === "find" ? "li" : "button"));
+      e.setAttribute("aria-pressed", "true");
+      document.body.append(box);
+      const ground = getComputedStyle(e).backgroundColor;
+      box.remove();
+      return ground;
+    })), [...Array(4).fill("rgb(242, 194, 48)"), "rgb(33, 36, 41)"]);
     assert.deepEqual(errors, []);
     assert.equal(v.sending, false);
     console.log("Step 12 browser smoke test passed.");
