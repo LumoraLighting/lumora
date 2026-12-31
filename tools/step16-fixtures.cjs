@@ -18,6 +18,29 @@ async function deskSelects(page, want) {
   assert.equal(got, want, "the selection of the desk");
 }
 
+// What can be seen of the label of a row: the numbers cut to what fits, and all
+// of the name of the group, both inside the first cell.
+async function labelSeen(button, name) {
+  const seen = await button.evaluate(b => {
+    const cell = b.closest("td").getBoundingClientRect();
+    const of = e => {
+      if (!e) return null;
+      const at = e.getBoundingClientRect();
+      const top = document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2);
+      return {wide: e.clientWidth, needs: e.scrollWidth, inside: at.left >= cell.left - 1 && at.right <= cell.right + 1,
+        onTop: top === e, dots: getComputedStyle(e).textOverflow, words: e.textContent};
+    };
+    return {button: of(b).inside, numbers: of(b.querySelector(".feature-numbers")),
+      name: of(b.querySelector(".feature-name")), title: b.title};
+  });
+  const said = JSON.stringify(seen);
+  assert(seen.button, said);
+  const {numbers} = seen;
+  assert(numbers.inside && numbers.onTop && numbers.wide > 100 && numbers.needs > numbers.wide && numbers.dots === "ellipsis", said);
+  if (name) assert(seen.name?.words === name && seen.name.inside && seen.name.onTop && seen.name.needs <= seen.name.wide, said);
+  assert.equal(seen.title, name ? `${numbers.words} ${name}` : numbers.words);
+}
+
 // A dry-run desk with these fixtures, and a page with the part, for `body`.
 async function withDesk(browser, root, port, profile, units, body) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lumora-fixtures-"));
@@ -444,6 +467,32 @@ module.exports = async function fixtureTable(browser, root, port) {
     await selects([]);
   });
 
+  // A long label shows the numbers that fit and always the name of the group.
+  const forty = units.slice(0, 40);
+  await withDesk(browser, root, port, "profiles/robe-iforte-ltx-mode-1.json", forty, async ({page, command}) => {
+    const odd = forty.map((_, i) => i + 1).filter(n => n % 2).join(" ");
+    await command(`Fixture ${odd}`, "group Odd side", "At 80", "f none");
+    const rows = page.locator(".features-table .feature-select");
+    await page.waitForFunction(() => document.querySelector(".features-table .feature-name"));
+    await labelSeen(rows.first(), "Odd side");
+    await labelSeen(rows.nth(1), null);
+    // Also when it is selected, which fills the cell.
+    await rows.first().click();
+    await deskSelects(page, odd.replaceAll(" ", ","));
+    await labelSeen(rows.first(), "Odd side");
+    // A busy desk after another selection leaves the table and what is open.
+    await page.locator(".features-table .feature-expand").first().click();
+    const count = () => page.evaluate(() => document.querySelector(".features-table table").ariaRowCount);
+    assert.equal(await count(), "23"); // The heading, two rows and twenty fixtures.
+    let busy = 0;
+    await page.route("**/sheet/features", route => { busy++; return route.fulfill({json: {error: "Lumora is busy"}}); });
+    await command("f 2");
+    for (let i = 0; i < 100 && busy < 2; i++) await page.waitForTimeout(50);
+    assert(busy >= 2);
+    assert.equal(await count(), "23");
+    await page.unrouteAll({behavior: "wait"});
+  });
+
   // Cells are dark with their fixture, and are selected by their numbers.
   const bar = [{fixture: "bar", universe: 1, address: 1, channels: 36}];
   await withDesk(browser, root, port, "profiles/generic-bar-12-rgb.json", bar, async ({page, command}) => {
@@ -453,6 +502,10 @@ module.exports = async function fixtureTable(browser, root, port) {
     await on(0); // The cells are at full, and their fixture is at 0.
     await command("Fixture 1", "At 50");
     await on(13);
+    // Many cells in one row: as many numbers as fit, and never nothing.
+    const cells = table.getByRole("button", {name: `Select ${Array.from({length: 12}, (_, i) => `1.${i + 1}`).join(", ")}`, exact: true});
+    await cells.waitFor();
+    await labelSeen(cells, null);
     await command("Fixture 1.2", "At 0");
     await on(12);
     await table.getByRole("button", {name: "Group equal"}).click();

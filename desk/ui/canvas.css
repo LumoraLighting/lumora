@@ -858,7 +858,7 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .features-table .feature-down { color: var(--down); }
 .features-table .feature-unchanged { color: var(--unchanged); }
 .features-table .feature-quiet { color: var(--muted); }
-.feature-scroll { overflow: auto; min-height: 0; scrollbar-width: thin; }
+.feature-scroll { flex: 1; overflow: auto; min-height: 0; scrollbar-width: thin; }
 .feature-scroll :is(table,thead,tbody) { display: block; width: max-content; min-width: 100%; text-align: left; white-space: nowrap; user-select: none; }
 /* fixtures.js draws the rows that are in view, so that 200 fixtures are drawn at
    once, and says how wide the columns are. */
@@ -871,6 +871,12 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 /* A finger drags over the fixtures to select, and elsewhere to scroll. */
 .feature-scroll td:first-child { touch-action: none; }
 .feature-scroll td button { min-height: 0; height: calc(var(--press) - 1px); vertical-align: top; line-height: 1.2; border: none; background: none; padding: 0 var(--gap); }
+/* The numbers give way, and then a very long name, inside the width of the cell. */
+.feature-scroll td:first-child { display: flex; }
+.feature-scroll .feature-select { display: flex; flex: 1; gap: var(--gap); align-items: center; min-width: 0; overflow: hidden; text-align: left; }
+.feature-numbers, .feature-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feature-numbers { min-width: 0; }
+.feature-name { flex: none; max-width: calc(100% - 6ch); }
 .feature-scroll tr.feature-child .feature-select { padding-left: var(--press); }
 .feature-scroll tr.feature-all td:first-child { background: var(--chosen); color: var(--on-next); }
 .feature-scroll tr.feature-some td:first-child { border-left: var(--gap) solid var(--chosen); }

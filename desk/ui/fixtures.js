@@ -168,6 +168,7 @@ function featureTable(body) {
     visible = lines;
     for (const line of lines) {
       const name = names.get(namesKey(line.members.map(m => m.id)));
+      line.name = name;
       line.text = name ? line.label + " " + name : line.label;
       line.cells = merged(line.members.map(m => display.get(m)));
     }
@@ -194,7 +195,7 @@ function featureTable(body) {
     const selected = r => chosen.has(r.number) || chosen.has(r.number.split(".")[0]);
     const keep = new Set();
     for (let i = first; i < last; i++) {
-      const {members, id, label, text, cells, open, child} = visible[i];
+      const {members, id, label, name, text, cells, open, child} = visible[i];
       keep.add(id);
       const signature = JSON.stringify([text, label, open, child, cells]);
       let item = cache.get(id);
@@ -223,7 +224,9 @@ function featureTable(body) {
           item.toggle.ariaExpanded = String(open);
           item.toggle.ariaLabel = (open ? "Collapse " : "Expand ") + label;
         }
-        setText(select, text);
+        // Apart, so that long numbers are cut and the name of the group stays.
+        select.replaceChildren(make("span", "feature-numbers", label));
+        if (name) select.append(" ", make("span", "feature-name", name));
         select.ariaLabel = "Select " + text;
         select.title = text;
         while (tr.lastChild !== td) tr.lastChild.remove();
@@ -330,7 +333,8 @@ function featureTable(body) {
       expanded.clear();
       paint();
     }
-    if (answer) {
+    // A desk that is too busy for a sheet says nothing of the fixtures.
+    if (answer && !(data && answer.error === "Lumora is busy")) {
       opened = state.opened;
       data = answer;
     }
