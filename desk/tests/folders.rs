@@ -1,7 +1,8 @@
 //! Exercise real resource discovery without changing the test process's cwd or home.
 use lumora_desk::{folders::Folders, gdtf};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -88,24 +89,41 @@ fn imported_type_survives_restart_with_read_only_resources() {
     assert_eq!(imported, "house-2");
     assert_eq!(profiles.store(&made).unwrap(), imported);
     assert!(home.join("profiles/house-2.json").is_file());
-    for _ in 0..2 {
+    for pass in 0..2 {
         let mut desk = Command::new(&exe)
             .current_dir(&other)
             .env("LUMORA_HOME", &home)
-            .arg("--cues")
+            .args(["--ui", "0", "--cues"])
             .arg(tmp.join("empty.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut output = BufReader::new(desk.stdout.take().unwrap());
+        let mut reply = String::new();
+        let address = loop {
+            let mut line = String::new();
+            assert!(output.read_line(&mut line).unwrap() > 0, "{reply}");
+            reply.push_str(&line);
+            if let Some(address) = line.strip_prefix("Control page: http://") {
+                break address.trim().trim_end_matches('/').to_owned();
+            }
+        };
+        if pass == 0 {
+            let imported = upload(&address);
+            assert!(home.join(format!("profiles/{imported}.json")).is_file());
+            assert!(home.join(format!("colour/lamps/{imported}.json")).is_file());
+            assert!(!tmp.join("colour").exists());
+        }
         desk.stdin
             .take()
             .unwrap()
-            .write_all(b"types\nq!\n")
+            .write_all(b"types\npatch 31 lys-spot-normal 10.1\nf 31\ngel check Examples EX1\nq!\n")
             .unwrap();
-        let result = desk.wait_with_output().unwrap();
-        assert!(result.status.success());
-        let reply = String::from_utf8_lossy(&result.stdout);
+        output.read_to_string(&mut reply).unwrap();
+        assert!(desk.wait().unwrap().success());
+        assert!(reply.contains("lys-spot-normal"), "{reply}");
+        assert!(!reply.contains("error:"), "{reply}");
         assert!(
             reply.contains("house-2") && reply.contains("Generic"),
             "{reply}"
@@ -128,4 +146,55 @@ fn imported_type_survives_restart_with_read_only_resources() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::remove_dir_all(tmp).unwrap();
+}
+
+/// Import through the same route as the desk, including the emitter data.
+fn upload(address: &str) -> String {
+    let mut emitters = String::new();
+    let mut channels = String::new();
+    for (i, (colour, peak)) in [("R", 620), ("G", 530), ("B", 460)].iter().enumerate() {
+        let points = [(peak - 20, 0), (*peak, 2), (peak + 20, 0)]
+            .into_iter()
+            .map(|(nm, energy)| {
+                format!(r#"<MeasurementPoint WaveLength="{nm}" Energy="{energy}"/>"#)
+            })
+            .collect::<String>();
+        emitters.push_str(&format!(r#"<Emitter Name="{colour}"><Measurement Physical="100" LuminousIntensity="50">{points}</Measurement></Emitter>"#));
+        channels.push_str(&format!(r#"<DMXChannel Offset="{}" Geometry="Body"><LogicalChannel Attribute="ColorAdd_{colour}"><ChannelFunction Attribute="ColorAdd_{colour}" Emitter="{colour}"/></LogicalChannel></DMXChannel>"#,i+1));
+    }
+    let xml = format!(
+        r#"<GDTF DataVersion="1.2"><FixtureType Manufacturer="Lys" Name="Spot"><PhysicalDescriptions><Emitters>{emitters}</Emitters></PhysicalDescriptions><Geometries><Geometry Name="Body"/></Geometries><DMXModes><DMXMode Name="Normal" Geometry="Body"><DMXChannels>{channels}</DMXChannels></DMXMode></DMXModes></FixtureType></GDTF>"#
+    );
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("description.xml", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(xml.as_bytes()).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    write!(stream,"POST /gdtf?mode=0 HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nContent-Length: {}\r\n\r\n",bytes.len()).unwrap();
+    stream.write_all(&bytes).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let result: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(result["type"], "lys-spot-normal", "{result}");
+    result["type"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn missing_supplied_profiles_are_reported() {
+    let dir = root("missing");
+    let mut notes = Vec::new();
+    let folders = Folders::at(&dir.join("bin/desk"), &dir, dir.join("home"));
+    folders
+        .profiles(None)
+        .load(|line| notes.push(line))
+        .unwrap();
+    assert!(notes
+        .iter()
+        .any(|line| line.contains("profiles") && line.contains("not found")));
+    fs::remove_dir_all(dir).unwrap();
 }
