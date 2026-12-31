@@ -39,7 +39,7 @@ export PATH="$prefix/bin":/usr/bin:/bin:/usr/sbin:/sbin
     --enable-avfoundation --enable-indev=avfoundation \
     --pkg-config=pkgconf --pkg-config-flags=--static --extra-libs=-lc++ \
     --enable-libdav1d --enable-libsrt --enable-protocol=file,pipe,udp,tcp,rtp,libsrt --enable-muxer=rawvideo --enable-encoder=rawvideo \
-    --enable-demuxer=rtsp,rtp,sdp,mov,matroska,avi,mpegps,mpegts,flv,ogg \
+    --enable-demuxer=rtsp,rtp,sdp,mov,matroska,avi,mpegps,mpegvideo,mpegts,flv,ogg \
     --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg \
     --enable-decoder=rawvideo,h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,prores,theora,flv,png \
     --enable-filter=fps,crop,scale,format,buffer,buffersink --enable-zlib || { tail -50 ffbuild/config.log; exit 1; }
