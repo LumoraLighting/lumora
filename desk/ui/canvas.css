@@ -859,18 +859,24 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .features-table .feature-unchanged { color: var(--unchanged); }
 .features-table .feature-quiet { color: var(--muted); }
 .feature-scroll { overflow: auto; min-height: 0; scrollbar-width: thin; }
-.feature-scroll table { width: 100%; border-spacing: 0; text-align: left; white-space: nowrap; user-select: none; }
-.feature-scroll :is(th,td) { padding: 0 var(--gap); border: solid var(--line); border-width: 0 1px 1px 0; }
-.feature-scroll th { position: sticky; top: 0; z-index: 2; }
+.feature-scroll :is(table,thead,tbody) { display: block; width: max-content; min-width: 100%; text-align: left; white-space: nowrap; user-select: none; }
+/* Rows out of sight are not laid out, so that 200 fixtures are drawn at once.
+   fixtures.js says how wide the columns are. */
+.feature-scroll tr { display: grid; grid-template-columns: var(--columns); width: var(--wide); min-width: 100%; }
+.feature-scroll tbody tr { content-visibility: auto; contain-intrinsic-height: auto calc(var(--press) + 1px); }
+.feature-scroll :is(th,td) { display: block; height: calc(var(--press) + 1px); line-height: var(--press); overflow: hidden; text-overflow: ellipsis; padding: 0 var(--gap); border: solid var(--line); border-width: 0 1px 1px 0; }
+.feature-scroll thead { position: sticky; top: 0; z-index: 2; }
 .feature-scroll td:first-child { position: sticky; left: 0; background: var(--panel); z-index: 1; }
-.feature-scroll th:first-child { left: 0; z-index: 3; }
-.feature-scroll td { cursor: pointer; touch-action: none; }
-.feature-scroll td button { min-height: 0; height: calc(var(--press) - 1px); border: none; background: none; padding: 0 var(--gap); }
-.feature-scroll tr.child .feature-select { padding-left: var(--press); }
-.feature-scroll tr:has(.feature-select[aria-pressed=true]) td:first-child { background: var(--chosen); color: var(--on-next); }
-.feature-scroll tr:has(.feature-select[aria-pressed=mixed]) td:first-child { border-left: var(--gap) solid var(--chosen); }
+.feature-scroll th:first-child { position: sticky; left: 0; z-index: 1; }
+.feature-scroll td { cursor: pointer; }
+/* A finger drags over the fixtures to select, and elsewhere to scroll. */
+.feature-scroll td:first-child { touch-action: none; }
+.feature-scroll td button { min-height: 0; height: calc(var(--press) - 1px); vertical-align: top; line-height: 1.2; border: none; background: none; padding: 0 var(--gap); }
+.feature-scroll tr.feature-child .feature-select { padding-left: var(--press); }
+.feature-scroll tr.feature-all td:first-child { background: var(--chosen); color: var(--on-next); }
+.feature-scroll tr.feature-some td:first-child { border-left: var(--gap) solid var(--chosen); }
 .feature-scroll tr:focus-within td { border-bottom-color: var(--chosen); }
-.feature-scroll td i { display: inline-block; vertical-align: middle; width: 1em; height: 1em; margin-right: var(--gap); }
+.feature-scroll td i { display: inline-block; vertical-align: middle; width: 1em; height: 1em; margin-right: var(--gap); border: 1px solid var(--muted); }
 
 /* Step 13: read the provenance in the cell without copying another console. */
 .track > .row { flex-wrap: wrap; }
