@@ -493,6 +493,30 @@ module.exports = async function fixtureTable(browser, root, port) {
     await page.unrouteAll({behavior: "wait"});
   });
 
+  // A long group name still leaves room for the numbers, and the name is seen.
+  await withDesk(browser, root, port, "profiles/robe-iforte-ltx-mode-1.json", forty, async ({page, command}) => {
+    const odd = forty.map((_, i) => i + 1).filter(n => n % 2).join(" ");
+    const long = "Front truss wash, stage left and right, odd side only";
+    await command(`Fixture ${odd}`, `group ${long}`, "At 80", "f none");
+    const row = page.locator(".features-table .feature-select").first();
+    await page.waitForFunction(() => document.querySelector(".features-table .feature-name"));
+    const seen = await row.evaluate(b => {
+      const cell = b.closest("td").getBoundingClientRect();
+      const of = e => {
+        if (!e) return null;
+        const at = e.getBoundingClientRect();
+        const top = document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2);
+        return {wide: e.clientWidth, needs: e.scrollWidth, inside: at.left >= cell.left - 1 && at.right <= cell.right + 1,
+          onTop: top === e, words: e.textContent};
+      };
+      return {numbers: of(b.querySelector(".feature-numbers")), name: of(b.querySelector(".feature-name"))};
+    });
+    const said = JSON.stringify(seen);
+    assert(seen.numbers && seen.numbers.inside && seen.numbers.onTop && seen.numbers.wide > 20, said);
+    // The name may be cut with dots, but it is on screen, inside the cell, and wide enough to read.
+    assert(seen.name && seen.name.words === long && seen.name.inside && seen.name.onTop && seen.name.wide > 100, said);
+  });
+
   // Cells are dark with their fixture, and are selected by their numbers.
   const bar = [{fixture: "bar", universe: 1, address: 1, channels: 36}];
   await withDesk(browser, root, port, "profiles/generic-bar-12-rgb.json", bar, async ({page, command}) => {
