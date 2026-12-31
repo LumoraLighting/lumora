@@ -1376,13 +1376,13 @@ fn loud(waiting: Option<&str>, alarm: Option<&str>, problem: Option<&str>) -> Op
 /// address of it. Its calls are answered by the main loop.
 fn serve(
     listener: TcpListener,
+    port: u16,
     network: Option<(Vec<IpAddr>, Users)>,
     events: mpsc::Sender<Event>,
     types: Profiles,
     plugins: PathBuf,
 ) -> Result<Option<SocketAddr>, String> {
     let address = listener.local_addr().map_err(|e| e.to_string())?;
-    let port = address.port();
     let failed = |e| format!("--ui {port}: {e}");
     let network = match network {
         Some((ips, users)) => {
@@ -1757,18 +1757,21 @@ fn desk(
     changes.offer_saved(&runner);
     let mut shared = None;
     let _instance = if let Some(page) = ui {
-        let (instance, listener) = match page {
+        // Preserve --ui 0 for each network listener. The OS must choose
+        // separate ports even when the addresses are the same.
+        let (instance, listener, requested) = match page {
             Page::Terminal(port) => (
                 None,
                 TcpListener::bind((Ipv4Addr::LOCALHOST, port))
                     .map_err(|e| format!("--ui {port}: {e}"))?,
+                port,
             ),
-            Page::App(instance, listener) => (Some(instance), listener),
+            Page::App(instance, listener) => (Some(instance), listener, 0),
         };
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let types = folders.profiles(base.profile.as_deref());
         let network = (!networks.is_empty()).then(|| (networks, Users::open(&home_folder).0));
-        shared = serve(listener, network, tx.clone(), types, own)?;
+        shared = serve(listener, requested, network, tx.clone(), types, own)?;
         if let Some(app) = &instance {
             app.publish(port)
                 .map_err(|e| format!("Cannot publish Lumora port: {e}"))?;

@@ -837,10 +837,11 @@ impl Clocks {
                 let Some(effect) = library.get(number) else {
                     continue;
                 };
-                ends = effect.run != library::Run::On;
-                // A channel of a random effect has a cycle of its own.
-                let attribute = names.at(place as usize).map_or("", |(_, a)| a);
-                match effect.cycle_of(attribute) {
+                let (unit, attribute) = names.at(place as usize).unwrap_or_default();
+                ends = effect.ends();
+                // A channel of a random effect and a layer of key frames have a
+                // cycle of their own.
+                match effect.cycle_of(unit, attribute) {
                     Cycle::Time(us) if beats == 0 => cycle_us = us,
                     Cycle::Time(_) => {}
                     Cycle::Beats {
