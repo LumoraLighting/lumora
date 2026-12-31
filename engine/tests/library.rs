@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use lumora_engine::cues::{CueList, Direction, Shift};
 use lumora_engine::effects::Form;
-use lumora_engine::fade::{Curve, FadeSettings};
+use lumora_engine::fade::{fade_value, Curve, FadeSettings};
 use lumora_engine::library::{
-    Action, Channel, Cycle, Effect, Grouping, Kind, Level, Library, Moves, Order, Point, Relative,
-    Run, Seed, Shape, Step, Steps, Trail, MAX_ACTIONS, MAX_CYCLE_US, MAX_POINTS, MAX_STEPS,
-    NEW_SCALE, POINT_ONE,
+    Action, Channel, Cycle, Effect, Frame, Grouping, Kind, Level, Library, Moves, Order, Point,
+    Relative, Run, Seed, Shape, Step, Steps, Trail, FRAME_ONE, MAX_ACTIONS, MAX_CYCLE_US,
+    MAX_FRAMES, MAX_POINTS, MAX_STEPS, NEW_SCALE, POINT_ONE,
 };
 use lumora_engine::masters::{Does, Master, Masters};
 use lumora_engine::profile::Profile;
@@ -18,6 +18,7 @@ use lumora_engine::server::allow;
 use lumora_engine::stage::Stage;
 use lumora_engine::wire::{
     decode, encode, Answer, Ask, Do, Edit, ListEdit, Patched, Request, Rhythm, Rights, MAIN,
+    VERSION,
 };
 
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -2090,4 +2091,284 @@ fn random_that_cannot_be_played_is_refused() {
     }
     assert!(library(channels([])).is_err());
     assert!(library(channels([("", channel())])).is_err());
+}
+
+/// A linear frame of full size for the dimmer. Its start and fade are in
+/// [`FRAME_ONE`].
+fn frame(start: u16, fade: u16, value: Option<u16>) -> Frame {
+    Frame {
+        start,
+        fade,
+        curve: Curve::Linear,
+        size: 100,
+        levels: value
+            .map(|v| ("dimmer".to_string(), Level::Value(v)))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn keyed(seconds: i64, frames: Vec<Frame>) -> Effect {
+    let mut effect = effect(Cycle::Time(seconds * S), Vec::new());
+    effect.kind = Kind::Frames(frames);
+    effect
+}
+
+fn playing_frames(seconds: i64, frames: Vec<Frame>) -> Stage {
+    playing(show(one(keyed(seconds, frames)), 2000, &[]))
+}
+
+#[test]
+fn each_curve_of_a_frame_at_its_start_middle_and_end() {
+    // At 2000, 2250, 2500, 3000 and 3500 ms: a quarter tells ease-in-out from
+    // linear.
+    for (curve, expected) in [
+        (Curve::Linear, [10000, 20000, 30000, 50000, 50000]),
+        (Curve::EaseIn, [10000, 12500, 20000, 50000, 50000]),
+        (Curve::EaseOut, [10000, 27500, 40000, 50000, 50000]),
+        (Curve::EaseInOut, [10000, 15000, 30000, 50000, 50000]),
+        (Curve::Snap, [10000, 10000, 10000, 50000, 50000]),
+        (Curve::Bounce, [10000, 28907, 40625, 50000, 50000]),
+    ] {
+        let mut second = frame(5000, 5000, Some(50000));
+        second.curve = curve;
+        let mut stage = playing_frames(4, vec![frame(0, 0, Some(10000)), second]);
+        for (ms, value) in [2000, 2250, 2500, 3000, 3500].into_iter().zip(expected) {
+            assert_eq!(dimmer(&mut stage, ms * MS), value, "{curve:?} at {ms} ms");
+        }
+    }
+}
+
+#[test]
+fn a_bounce_comes_back_three_times() {
+    let at =
+        |part: i64, of: i64| fade_value(0, 44000, part, 0, of, of, Curve::Bounce).expect("a fade");
+    // It touches the end at 4, 8 and 10 of 11 parts, and is lowest between.
+    let seen: Vec<u16> = [0, 4, 6, 8, 9, 10, 11].map(|p| at(p, 11)).into();
+    assert_eq!(seen, [0, 44000, 33000, 44000, 41250, 44000, 44000]);
+    assert!(at(21, 22) < 44000);
+    // Down too, and with times that are as long as can be.
+    let down = fade_value(44000, 0, 6, 0, 11, 11, Curve::Bounce);
+    assert_eq!(down, Ok(11000));
+    assert_eq!(at(i64::MAX / 2, i64::MAX), at(1, 2));
+    assert_eq!(Curve::Bounce.name(), "bounce");
+}
+
+#[test]
+fn frames_fade_within_their_own_time_and_hold_and_the_first_follows_the_last() {
+    // The second has 3 s of its own, half of which it fades for.
+    let frames = vec![frame(0, 10000, Some(10000)), frame(2500, 5000, Some(50000))];
+    let mut stage = playing_frames(4, frames);
+    check(
+        &mut stage,
+        &[
+            // The first turn starts where the light is.
+            (0, 2000),
+            (500, 6000),
+            (1000, 10000),
+            (1750, 30000),
+            (2500, 50000),
+            (3999, 50000),
+            // The way back to the first frame.
+            (4000, 50000),
+            (4500, 30000),
+            (5000, 10000),
+            (400_500, 30000),
+        ],
+    );
+}
+
+#[test]
+fn one_frame_fades_to_its_values_and_stays() {
+    let mut stage = playing_frames(4, vec![frame(0, 5000, Some(40000))]);
+    check(
+        &mut stage,
+        &[
+            (0, 2000),
+            (1000, 21000),
+            (2000, 40000),
+            (4000, 40000),
+            (5000, 40000),
+            (401_000, 40000),
+        ],
+    );
+}
+
+#[test]
+fn a_value_that_a_frame_does_not_have_stays() {
+    // Frames of 1 s. Only the second and fourth have a dimmer, and they fade
+    // for their own time, not until the next one that has it.
+    let frames = vec![
+        frame(0, 10000, None),
+        frame(2500, 10000, Some(10000)),
+        frame(5000, 10000, None),
+        frame(7500, 10000, Some(50000)),
+    ];
+    let mut stage = playing_frames(4, frames);
+    check(
+        &mut stage,
+        &[
+            (500, 2000),
+            (1500, 6000),
+            (2000, 10000),
+            (2999, 10000),
+            (3500, 30000),
+            (4000, 50000),
+            (4999, 50000),
+            (5500, 30000),
+            (6500, 10000),
+        ],
+    );
+}
+
+#[test]
+fn the_size_of_a_frame_is_how_far_it_goes_from_what_is_under() {
+    let mut half = frame(0, 0, Some(42000));
+    half.size = 50;
+    let mut none = frame(5000, 0, Some(42000));
+    none.size = 0;
+    let library = one(keyed(4, vec![half, none]));
+    let mut stage = playing(show(library.clone(), 2000, &[]));
+    check(&mut stage, &[(1000, 22000), (3000, 2000), (5000, 22000)]);
+    // And the size of the effect on top of it.
+    let halved = [("one", "amount", 32768)];
+    let mut stage = playing(show(library, 2000, &halved));
+    check(&mut stage, &[(1000, 12000)]);
+}
+
+#[test]
+fn frames_on_two_speed_masters() {
+    // 4 beats: 2 s at 120 per minute, 1 s at 240.
+    let mut effect = keyed(
+        1,
+        vec![frame(0, 5000, Some(10000)), frame(5000, 5000, Some(50000))],
+    );
+    effect.cycle = Cycle::Beats {
+        beats: 400,
+        master: 2,
+    };
+    let own = [("two", "master", 3)];
+    let mut stage = playing(show(one(effect), 2000, &own));
+    act(&mut stage, Do::SpeedMaster(3, Rhythm::Tempo(24000)), 0).unwrap();
+    for (ms, first, second) in [
+        (2250, 30000, 10000),
+        (3000, 10000, 50000),
+        (3125, 20000, 30000),
+    ] {
+        assert_eq!(dimmer_of(&mut stage, "one", ms * MS), first, "at {ms}");
+        assert_eq!(dimmer_of(&mut stage, "two", ms * MS), second, "at {ms}");
+    }
+}
+
+#[test]
+fn a_backup_takes_over_in_the_middle_of_a_frame() {
+    // One from before key frames is not let in.
+    const { assert!(VERSION > 44) };
+    let mut second = frame(5000, 10000, Some(40000));
+    second.curve = Curve::EaseIn;
+    second.size = 50;
+    let frames = vec![frame(0, 5000, Some(10000)), second];
+    let mut stage = playing_frames(2, frames);
+    // In the way back to the first frame, from 21000 to 10000.
+    check(&mut stage, &[(2250, 15500)]);
+
+    let show = encode(&stage.loaded().edit()).unwrap();
+    let live = encode(&stage.keep()).unwrap();
+    let mut next = Stage::new().unwrap();
+    next.act(Do::Edit(Box::new(decode(&show).unwrap())), 0)
+        .unwrap();
+    next.resume(decode(&live).unwrap()).unwrap();
+    let after = [(2250, 15500), (2500, 10000), (3500, 12750), (4250, 15500)];
+    check(&mut next, &after);
+    check(&mut stage, &after);
+}
+
+/// Key frames go by the order, grouping, trail and run as actions do.
+#[test]
+fn frames_go_as_actions_with_the_same_times() {
+    let actions = vec![
+        action(500, 500, Some(Level::Value(40000))),
+        action(1500, 1500, Some(Level::Value(10000))),
+    ];
+    let frames = vec![frame(0, 5000, Some(40000)), frame(2500, 5000, Some(10000))];
+    for (order, trail, grouping, run) in [
+        (Order::Forward, Trail::Even, Grouping::Spread, Run::On),
+        (Order::Reverse, Trail::Percent(10), Grouping::Of(2), Run::On),
+        (Order::Bounce, Trail::Even, Grouping::Spread, Run::Cycles(3)),
+        (Order::Random, Trail::Even, Grouping::Spread, Run::On),
+        (
+            Order::Forward,
+            Trail::Solo,
+            Grouping::Spread,
+            Run::Time(9 * S),
+        ),
+    ] {
+        let [mut old, mut new] = [
+            effect(Cycle::Time(4 * S), actions.clone()),
+            keyed(4, frames.clone()),
+        ]
+        .map(|mut effect| {
+            (effect.order, effect.trail) = (order, trail);
+            (effect.grouping, effect.run) = (grouping, run);
+            row(4, effect)
+        });
+        for ms in (0..20_000).step_by(250) {
+            for unit in &ROW[..4] {
+                let expected = dimmer_of(&mut old, unit, ms * MS);
+                let found = dimmer_of(&mut new, unit, ms * MS);
+                assert_eq!(found, expected, "{order:?} {trail:?} {unit} at {ms}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_older_show_gives_the_same_light() {
+    // As it was written before there were key frames.
+    let line = concat!(
+        r#"{"1":{"cycle":{"Time":4000000},"seed":{"Number":7},"kind":{"Absolute":["#,
+        r#"{"fade_us":1000000,"dwell_us":1000000,"step_us":null,"levels":{"dimmer":{"Value":40000}}},"#,
+        r#"{"fade_us":2000000,"dwell_us":0,"step_us":null,"levels":{"dimmer":{"Value":10000}}}]}}}"#,
+    );
+    let library: Library = decode(line).unwrap();
+    let mut stage = playing(show(library, 2000, &[]));
+    check(
+        &mut stage,
+        &[
+            (0, 2000),
+            (333, 14654),
+            (1000, 40000),
+            (2777, 28345),
+            (4000, 10000),
+            (4333, 19990),
+            (7001, 24985),
+        ],
+    );
+}
+
+#[test]
+fn frames_that_cannot_be_played_are_refused() {
+    let library = |frames| lumora_engine::library::check(&one(keyed(4, frames)));
+    let many = |n: usize| (0..n as u16).map(|i| frame(i, 0, None)).collect();
+    assert!(library(many(1)).is_ok());
+    assert!(library(many(MAX_FRAMES)).is_ok());
+    let last = vec![frame(0, FRAME_ONE, None), frame(FRAME_ONE - 1, 0, None)];
+    assert!(library(last).is_ok());
+    let mut large = frame(0, 0, None);
+    large.size = 101;
+    let mut nameless = frame(0, 0, None);
+    nameless.levels.insert(String::new(), Level::Value(1));
+    for bad in [
+        Vec::new(),
+        many(MAX_FRAMES + 1),
+        vec![frame(1, 0, None)],
+        vec![frame(0, 0, None), frame(0, 0, None)],
+        vec![frame(0, 0, None), frame(2, 0, None), frame(1, 0, None)],
+        vec![frame(0, 0, None), frame(FRAME_ONE, 0, None)],
+        vec![frame(0, FRAME_ONE + 1, None)],
+        vec![large],
+        vec![nameless],
+    ] {
+        assert!(library(bad.clone()).is_err(), "{bad:?}");
+    }
 }

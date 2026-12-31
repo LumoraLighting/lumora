@@ -90,8 +90,20 @@
 //! A change of a channel counts at once, so the light can jump then, but a new
 //! cycle time goes on from the same place.
 //!
-//! # Order, run, grouping and trail
+//! # Key frames
 //!
+//! Each [`Frame`] starts at its part of the round and has its own time until the
+//! next one starts, or the round ends. It fades from where the frame before left
+//! the light to its levels during its part of that time, along its curve, and
+//! then holds. The frame before the first is the last. An attribute without a
+//! level in a frame stays as it was. The size of a frame is how far it goes from
+//! what is under the effect to its levels.
+//!
+//! The rest is as for absolute effects, also that the first turn starts where
+//! the light is.
+//!
+//! # Order, run, grouping and trail
+//!//!
 //! [`Grouping`] puts the places into groups, and [`Trail`] says how far each
 //! group is behind the one before it in the [`Order`]. A cycle of the order
 //! starts with the first turn of the effect.
@@ -129,10 +141,15 @@ use serde::{Deserialize, Serialize};
 use crate::cells;
 use crate::cues::MAX_TIME_US;
 use crate::effects::{random, random_place, SPEED_MASTERS};
+use crate::fade::{fade_value, Curve, MAX_VALUE};
 
 pub const MAX_EFFECTS: usize = 1000;
 pub const MIN_ACTIONS: usize = 2;
 pub const MAX_ACTIONS: usize = 50;
+/// The most frames of [`Kind::Frames`], which has at least 1.
+pub const MAX_FRAMES: usize = MAX_ACTIONS;
+/// 1 in the start and fade of a [`Frame`].
+pub const FRAME_ONE: u16 = 10000;
 /// The most steps of [`Kind::Step`], which has at least 1.
 pub const MAX_STEPS: usize = 100;
 pub const MIN_POINTS: usize = 2;
@@ -250,6 +267,23 @@ pub enum Kind {
     /// By attribute, 1 to [`MAX_LEVELS`]. `dimmer` is also for the dimmers of
     /// cells.
     Random(BTreeMap<String, Channel>),
+    /// Key frames, 1 to [`MAX_FRAMES`].
+    Frames(Vec<Frame>),
+}
+
+/// One of [`Kind::Frames`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    /// The part of the round, of [`FRAME_ONE`], that it starts at. The first
+    /// is at 0 and they go upwards.
+    pub start: u16,
+    /// The part of its own time, of [`FRAME_ONE`], that it fades for.
+    pub fade: u16,
+    pub curve: Curve,
+    /// From 0 to 100 %.
+    pub size: u8,
+    /// As [`Action::levels`].
+    pub levels: BTreeMap<String, Level>,
 }
 
 /// How one attribute moves in [`Kind::Random`]. Variances, `ratio`, `attack` and
@@ -788,6 +822,25 @@ fn check_channel(channel: &Channel) -> Result<(), String> {
     Ok(())
 }
 
+fn check_frames(frames: &[Frame], unit_levels: &mut usize) -> Result<(), String> {
+    if !(1..=MAX_FRAMES).contains(&frames.len()) {
+        return Err(format!("it has 1 to {MAX_FRAMES} frames"));
+    }
+    if frames[0].start != 0 || frames.windows(2).any(|f| f[1].start <= f[0].start) {
+        return Err("the first frame starts at 0 and the others after each other".into());
+    }
+    for frame in frames {
+        if frame.start >= FRAME_ONE || frame.fade > FRAME_ONE {
+            return Err("a frame starts and fades within its time".into());
+        }
+        if frame.size > 100 {
+            return Err("the size of a frame is at most 100 %".into());
+        }
+        check_levels(&frame.levels, unit_levels)?;
+    }
+    Ok(())
+}
+
 /// Whether all of them can be played.
 pub fn check(library: &Library) -> Result<(), String> {
     if library.len() > MAX_EFFECTS {
@@ -839,6 +892,7 @@ pub fn check(library: &Library) -> Result<(), String> {
                 }
             }
             Kind::Relative(relative) => check_relative(relative).map_err(wrong)?,
+            Kind::Frames(frames) => check_frames(frames, &mut unit_levels).map_err(wrong)?,
             Kind::Random(channels) => {
                 if !(1..=MAX_LEVELS).contains(&channels.len()) {
                     return Err(wrong(format!("it has 1 to {MAX_LEVELS} channels")));
@@ -853,11 +907,15 @@ pub fn check(library: &Library) -> Result<(), String> {
     Ok(())
 }
 
-/// An action that has a level for an attribute. Times are parts of the cycle.
+/// An action or frame that has a level for an attribute. Times are parts of the
+/// cycle.
 #[derive(Debug)]
 struct Move {
     at: f64,
     fade: f64,
+    curve: Curve,
+    /// How far it goes from what is under the effect to the level, 0 to 1.
+    size: f64,
     level: Level,
 }
 
@@ -886,6 +944,8 @@ pub(crate) struct Now {
 struct Part {
     at: f64,
     fade: f64,
+    /// The way that the fade to `to` goes.
+    curve: Curve,
     /// Where it fades to, if not staying.
     to: Option<f64>,
     /// How long it stays there before it fades to `off`.
@@ -902,6 +962,14 @@ impl Part {
             None => self.fade,
         }
     }
+}
+
+/// How far a fade along this curve is after this `part` of its time.
+fn shaped(curve: Curve, part: f64) -> f64 {
+    const ALL: i64 = 1_000_000_000;
+    let at = (part * ALL as f64).round() as i64;
+    let gone = fade_value(0, MAX_VALUE, at, 0, ALL, ALL, curve);
+    gone.map_or(part, |gone| f64::from(gone) / MAX_VALUE as f64)
 }
 
 /// What an attribute of a unit does, at least one part.
@@ -926,6 +994,10 @@ impl Course<'_> {
             time / step.fade
         } else {
             1.0
+        };
+        let part = match step.curve {
+            Curve::Linear => part,
+            curve => shaped(curve, part),
         };
         let on = step.to.map_or(from, |to| from + (to - from) * part);
         let since = time - step.fade - step.hold;
@@ -1222,10 +1294,12 @@ fn target(level: &Level, (unit, cell): (&str, Option<&str>), base: f64) -> Optio
 impl Ready {
     fn new(effect: &Effect) -> Ready {
         let play = match &effect.kind {
-            Kind::Absolute(actions) => Play::Absolute(Ready::moves(actions)),
+            Kind::Absolute(actions) => Play::Absolute(Ready::actions(actions)),
             Kind::Step(steps) => Play::Step(ReadySteps::new(steps, effect.order)),
             Kind::Relative(relative) => Play::Relative(relative.clone()),
             Kind::Random(channels) => Play::Random(channels.clone()),
+            // They are played as actions are, with a curve and size of their own.
+            Kind::Frames(frames) => Play::Absolute(Ready::frames(frames)),
         };
         Ready {
             cycle: effect.cycle,
@@ -1247,16 +1321,41 @@ impl Ready {
         own.map_or(self.cycle, |(_, channel)| channel.cycle)
     }
 
-    fn moves(actions: &[Action]) -> BTreeMap<String, Vec<Move>> {
+    fn actions(actions: &[Action]) -> BTreeMap<String, Vec<Move>> {
         let all: i64 = actions.iter().map(Action::duration_us).sum();
         let part = |us: i64| us as f64 / all.max(1) as f64;
-        let mut attributes: BTreeMap<String, Vec<Move>> = BTreeMap::new();
         let mut at = 0;
-        for action in actions {
-            for (attribute, level) in &action.levels {
+        Ready::moves(actions.iter().map(|action| {
+            let from = part(at);
+            at += action.duration_us();
+            let fade = part(action.fade_us);
+            (from, fade, Curve::Linear, 1.0, &action.levels)
+        }))
+    }
+
+    fn frames(frames: &[Frame]) -> BTreeMap<String, Vec<Move>> {
+        let part = |of: u16| f64::from(of) / f64::from(FRAME_ONE);
+        let ends = frames.iter().skip(1).map(|f| part(f.start)).chain([1.0]);
+        Ready::moves(frames.iter().zip(ends).map(|(frame, end)| {
+            let at = part(frame.start);
+            let fade = (end - at) * part(frame.fade);
+            let size = f64::from(frame.size) / 100.0;
+            (at, fade, frame.curve, size, &frame.levels)
+        }))
+    }
+
+    /// By attribute, from the start, fade, curve, size and levels of each.
+    fn moves<'a>(
+        all: impl Iterator<Item = (f64, f64, Curve, f64, &'a BTreeMap<String, Level>)>,
+    ) -> BTreeMap<String, Vec<Move>> {
+        let mut attributes: BTreeMap<String, Vec<Move>> = BTreeMap::new();
+        for (at, fade, curve, size, levels) in all {
+            for (attribute, level) in levels {
                 let next = Move {
-                    at: part(at),
-                    fade: part(action.fade_us),
+                    at,
+                    fade,
+                    curve,
+                    size,
                     // The levels of single units are not copied.
                     level: level.clone(),
                 };
@@ -1267,7 +1366,6 @@ impl Ready {
                     }
                 }
             }
-            at += action.duration_us();
         }
         attributes
     }
@@ -1363,6 +1461,7 @@ impl Ready {
             let part = Part {
                 at: 0.0,
                 fade: step.fade,
+                curve: Curve::Linear,
                 to,
                 hold: step.hold,
                 decay: step.decay,
@@ -1721,10 +1820,12 @@ impl Ready {
         let mut all = [Part::default(); MAX_ACTIONS];
         let mut count = 0;
         let found = moves.iter().filter_map(|m| {
+            let to = target(&m.level, (unit, cell), base)?;
             Some(Part {
                 at: m.at,
                 fade: m.fade,
-                to: Some(target(&m.level, (unit, cell), base)?),
+                curve: m.curve,
+                to: Some(base + (to - base) * m.size),
                 ..Part::default()
             })
         });

@@ -137,6 +137,7 @@ fn attributes_of(effect: &library::Effect) -> BTreeSet<String> {
             library::Moves::Colour { .. } => vec!["cyan", "magenta", "yellow"],
         },
         library::Kind::Random(channels) => names(channels).collect(),
+        library::Kind::Frames(frames) => frames.iter().flat_map(|f| names(&f.levels)).collect(),
     };
     found.into_iter().map(str::to_string).collect()
 }
@@ -397,7 +398,8 @@ fn change_channel(c: &mut library::Channel, what: &str, word: &str) -> Result<()
     Ok(())
 }
 
-/// The kind of an effect as it is in the file, as `effect N new` names it.
+/// The kind of an effect as it is in the file, as `effect N new` names it. No
+/// command makes key frames yet.
 fn kind_of(effect: &serde_json::Value) -> &'static str {
     let kind = &effect["kind"];
     let moves = &kind["Relative"]["moves"];
@@ -407,6 +409,8 @@ fn kind_of(effect: &serde_json::Value) -> &'static str {
         "absolute"
     } else if kind.get("Random").is_some() {
         "random"
+    } else if kind.get("Frames").is_some() {
+        "key frames"
     } else if moves.get("Focus").is_some() {
         "focus"
     } else if moves.get("Colour").is_some() {
@@ -422,7 +426,7 @@ fn properties(kind: &str) -> &'static [&'static str] {
         "step" => &[
             "time", "beats", "master", "order", "run", "seed", "build", "negative",
         ],
-        "absolute" => &[
+        "absolute" | "key frames" => &[
             "time", "beats", "master", "order", "run", "seed", "grouping", "trail",
         ],
         // Each attribute has a cycle of its own, and no order.
@@ -7762,6 +7766,7 @@ impl Editor {
         };
         match &effect.kind {
             library::Kind::Absolute(actions) => actions.iter().any(|a| has(&a.levels)),
+            library::Kind::Frames(frames) => frames.iter().any(|f| has(&f.levels)),
             library::Kind::Step(steps) => steps
                 .steps
                 .iter()
