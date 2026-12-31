@@ -2411,3 +2411,221 @@ fn features_find_the_list_that_let_a_value_go() {
     assert_eq!(dimmer["status"], "down", "{dimmer}");
     assert_eq!(dimmer["changed"], true);
 }
+
+/// A show with this many lists of 150 cues, each with ten values on each of the
+/// 24 lamps.
+fn large_lists(lists: usize) -> Runner {
+    let attributes = [
+        "dimmer", "pan", "tilt", "cyan", "magenta", "yellow", "cto", "zoom", "focus", "iris",
+    ];
+    let cues: Vec<Value> = (1..=150)
+        .map(|c| {
+            let changes: Vec<Value> = (1..=24)
+                .flat_map(|unit| {
+                    let fixture = format!("iforte-ltx-{unit:02}");
+                    attributes
+                        .iter()
+                        .map(move |a| json!({"fixture": fixture, "attribute": a, "value": c * 100}))
+                })
+                .collect();
+            json!({"block": false, "changes": changes,
+                "id": format!("cue-{c}"), "number": c.to_string()})
+        })
+        .collect();
+    let others: serde_json::Map<String, Value> = (2..=lists)
+        .map(|n| (n.to_string(), json!({ "cues": cues })))
+        .collect();
+    let show = json!({"cues": cues, "groups": {}, "presets": {}, "lists": others});
+    Runner::load(PATCH, FIXTURES, PROFILE, &show.to_string(), 0).unwrap()
+}
+
+#[test]
+fn features_leave_the_playing_thread_free_with_many_large_lists() {
+    let mut r = large_lists(12);
+    let mut at = 0;
+    // One list playing, and then all of them.
+    for playing in [1, 12] {
+        for list in 1..=playing {
+            at += LATER;
+            run(&mut r, at, &[&format!("g {list}")]);
+        }
+        let mut taken: Vec<_> = (0..8)
+            .map(|n| {
+                at += LATER;
+                // A change, so that nothing can be kept from before.
+                run(&mut r, at, &["f 1", &format!("dimmer {}", n + 1), "g 1"]);
+                let asked = std::time::Instant::now();
+                let job = r.feature_sheet_job(None, at).unwrap();
+                let taken = asked.elapsed();
+                let started = std::time::Instant::now();
+                assert_eq!(job().unwrap()["rows"].as_array().unwrap().len(), 24);
+                println!(
+                    "{playing} playing: {taken:?}, made in {:?}",
+                    started.elapsed()
+                );
+                taken
+            })
+            .collect();
+        taken.sort();
+        // Not all of them, as a busy machine can hold up any one.
+        assert!(taken[5] < std::time::Duration::from_millis(50), "{taken:?}");
+    }
+}
+
+/// Two lists with two cues each, of the dimmer of fixture 1. `None` lets go.
+fn two_lists(mix: &str, one: [u8; 2], two: [Option<u8>; 2]) -> Runner {
+    let mut r = empty();
+    let set = |v: u8| format!("dimmer {v}");
+    for (list, cues) in [(1, one.map(Some)), (2, two)] {
+        run(&mut r, 0, &["clear", &format!("list {list} L{list}")]);
+        for (n, value) in (1..).zip(cues) {
+            let store = format!("Store Cue {n}");
+            let value = value.map_or_else(|| set(1), set);
+            run(&mut r, 0, &["f 1", &value, &store, "clear"]);
+        }
+        if cues[1].is_none() {
+            run(&mut r, 0, &["f 1", "in 2 dimmer release"]);
+        }
+    }
+    run(&mut r, 0, &["clear", "list 1", &format!("mix {mix} 2")]);
+    r
+}
+
+/// The dimmer of fixture 1, in percent, and its status, after these.
+fn after(r: &mut Runner, gos: &[&str], start: i64) -> (i64, String) {
+    let mut at = start;
+    for go in gos {
+        at += LATER;
+        run(r, at, &[go]);
+    }
+    let dimmer = now(r, "dimmer", "dimmer", at + LATER);
+    let level = (dimmer["value"].as_f64().unwrap() / 655.35).round() as i64;
+    (level, dimmer["status"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn features_go_the_way_of_the_latest_go_where_lists_add_up() {
+    let is = |level, status: &str| (level, status.to_string());
+    for gos in [["g 1", "g 2", "g 2", "g 1"], ["g 2", "g 1", "g 2", "g 1"]] {
+        let mut r = two_lists("add", [10, 50], [Some(40), Some(30)]);
+        assert_eq!(after(&mut r, &gos, 0), is(80, "up"), "{gos:?}");
+    }
+    let mut r = two_lists("add", [10, 50], [Some(40), Some(30)]);
+    assert_eq!(
+        after(&mut r, &["g 2", "g 1", "g 1", "g 2"], 0),
+        is(80, "down")
+    );
+    // All at one time, the last command says.
+    let mut r = two_lists("add", [10, 50], [Some(40), Some(30)]);
+    run(&mut r, 0, &["g 1", "g 2", "g 2", "g 1"]);
+    assert_eq!(now(&r, "dimmer", "dimmer", LATER)["status"], "up");
+    // To nothing, and let go, is down though another list went up before.
+    for two in [Some(0), None] {
+        let mut r = two_lists("add", [10, 50], [Some(40), two]);
+        let gos = ["g 1", "g 2", "g 1", "g 2"];
+        assert_eq!(after(&mut r, &gos, 0), is(50, "down"), "{two:?}");
+    }
+    // A GO that changes nothing does not bring back an old direction.
+    let mut r = two_lists("add", [10, 50], [Some(40), Some(40)]);
+    let gos = ["g 1", "g 2", "g 1", "g 2"];
+    assert_eq!(after(&mut r, &gos, 0), is(90, "unchanged"));
+}
+
+#[test]
+fn features_go_the_way_the_lamp_went_with_highest_and_subtract() {
+    let is = |level, status: &str| (level, status.to_string());
+    // The higher list drops under the other one.
+    let mut r = two_lists("highest", [30, 50], [Some(80), Some(20)]);
+    let gos = ["g 1", "g 2", "g 1", "g 2"];
+    assert_eq!(after(&mut r, &gos, 0), is(50, "down"));
+    // The one under drops, and the higher one is left.
+    let mut r = two_lists("highest", [50, 10], [Some(30), Some(30)]);
+    assert_eq!(after(&mut r, &["g 1", "g 2", "g 1"], 0), is(30, "down"));
+    // More taken away is down, and less is up.
+    let mut r = two_lists("subtract", [80, 80], [Some(10), Some(40)]);
+    assert_eq!(after(&mut r, &["g 1", "g 2", "g 2"], 0), is(40, "down"));
+    let mut r = two_lists("subtract", [80, 80], [Some(40), Some(10)]);
+    assert_eq!(after(&mut r, &["g 1", "g 2", "g 2"], 0), is(70, "up"));
+    let mut r = two_lists("subtract", [80, 80], [Some(40), None]);
+    assert_eq!(after(&mut r, &["g 1", "g 2", "g 2"], 0), is(80, "up"));
+    // Also when it only begins to subtract after its cue.
+    let mut r = two_lists("latest", [80, 80], [Some(10), Some(40)]);
+    after(&mut r, &["g 1", "g 2", "g 2"], 0);
+    assert_eq!(
+        after(&mut r, &["mix subtract 2"], 4 * LATER),
+        is(40, "down")
+    );
+}
+
+#[test]
+fn features_go_the_way_the_lamp_went_when_the_list_on_top_lets_go() {
+    let is = |level, status: &str| (level, status.to_string());
+    let gos = ["g 1", "g 2", "g 2"];
+    // Back to a higher one, and to a lower one.
+    for (under, then) in [(80, is(80, "up")), (10, is(10, "down"))] {
+        let mut r = two_lists("latest", [under, under], [Some(30), None]);
+        assert_eq!(after(&mut r, &gos, 0), then);
+    }
+    // One that lets go under another changes nothing that is seen.
+    let mut r = two_lists("latest", [80, 80], [Some(30), None]);
+    assert_eq!(after(&mut r, &["g 2", "g 1", "g 2"], 0), is(80, "up"));
+}
+
+#[test]
+fn features_take_the_offset_or_the_value_that_was_changed_last() {
+    let status = |r: &Runner, at| now(r, "position", "pan", at)["status"].clone();
+    let show = || {
+        let mut r = empty();
+        let lines = ["f 1", "pan 20", "Store Cue 1", "clear"];
+        run(&mut r, 0, &lines);
+        run(&mut r, 0, &["f 1", "pan 60", "Store Cue 2", "clear"]);
+        for (list, offsets) in [(2, [30, 10]), (3, [5, 5])] {
+            run(&mut r, 0, &[&format!("list {list} L{list}")]);
+            for (cue, offset) in (1..).zip(offsets) {
+                let (offset, store) = (format!("offset pan {offset}"), format!("Store Cue {cue}"));
+                run(&mut r, 0, &["f 1", &offset, &store, "clear"]);
+            }
+        }
+        run(&mut r, 0, &["list 1"]);
+        r
+    };
+    // The value went up, and then the offset down.
+    let mut r = show();
+    run(&mut r, LATER, &["g 1", "g 2"]);
+    run(&mut r, 2 * LATER, &["g 1"]);
+    run(&mut r, 3 * LATER, &["g 2"]);
+    assert_eq!(status(&r, 4 * LATER), "down");
+    // The other way round.
+    let mut r = show();
+    run(&mut r, LATER, &["g 1", "g 2"]);
+    run(&mut r, 2 * LATER, &["g 2"]);
+    run(&mut r, 3 * LATER, &["g 1"]);
+    assert_eq!(status(&r, 4 * LATER), "up");
+    // Of two lists with an offset, the one that was started last.
+    let mut r = show();
+    run(&mut r, LATER, &["g 1", "g 2", "g 3"]);
+    run(&mut r, 2 * LATER, &["g 3"]);
+    run(&mut r, 3 * LATER, &["g 2"]);
+    assert_eq!(status(&r, 4 * LATER), "down");
+}
+
+#[test]
+fn features_give_a_row_to_a_fixture_with_nothing_in_the_groups() {
+    let fan = r#"{"manufacturer":"Test","model":"Fan","mode":"f","channels":1,
+        "attributes":[{"name":"fan","coarse":1,"fine":null,"default":0}]}"#;
+    let mut r = Runner::load(
+        r#"[{"fixture":"a","universe":1,"address":1,"channels":1}]"#,
+        r#"{"a":7}"#,
+        fan,
+        "[]",
+        0,
+    )
+    .unwrap();
+    run(&mut r, 0, &["f 7"]);
+    let row = features(&r, None)["rows"][0].clone();
+    assert_eq!(
+        (&row["number"], &row["selected"]),
+        (&json!("7"), &json!(true))
+    );
+    assert_eq!(row["features"], json!({}));
+}

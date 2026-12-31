@@ -97,28 +97,17 @@ pub(crate) fn feature(name: &str) -> Option<&'static str> {
     (!steers && !lamp).then(|| lumora_engine::cues::group_of(name))
 }
 
+/// The preset or palette that a link is to. `names` tells of each, and `rules`
+/// which one a group reference goes on to.
 pub(crate) fn feature_source(
-    show: &crate::show::Show,
-    key: &lumora_engine::playback::Key,
+    names: &BTreeMap<String, Value>,
+    rules: &BTreeMap<String, String>,
     link: &str,
 ) -> Option<Value> {
-    let source = crate::track::source(show, key, link);
-    let source = if source["kind"] == "group" {
-        &source["linked"]
-    } else {
-        &source
-    };
-    let id = source["id"].as_str()?;
-    let name = show.presets.get(id).map(|p| &p.about.name).or_else(|| {
-        show.palettes
-            .iter()
-            .find(|(_, k, _)| k.as_str() == id)
-            .map(|(_, _, p)| &p.about.name)
-    })?;
-    Some(serde_json::json!({"id":id,"kind":source["kind"],"number":source["number"],"name":name}))
+    let link = rules.get(link).map_or(link, String::as_str);
+    names.get(link).cloned()
 }
 
-/// Same subtractive mix and CTO preview as colourOf in common.js.
 pub(crate) fn screen_colour(values: &serde_json::Map<String, Value>) -> [u8; 3] {
     let level = |name: &str| {
         values

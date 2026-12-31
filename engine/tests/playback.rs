@@ -697,7 +697,7 @@ fn an_effect_value_let_go_without_its_amount_has_the_time_of_its_part() {
 }
 
 #[test]
-fn holders_are_what_still_has_an_attribute() {
+fn holders_are_the_list_that_changed_an_attribute_and_the_one_seen() {
     let mut p = playback();
     let cues = cues();
     p.go(1, &cues, 0, fs(0, 0, 0)).unwrap();
@@ -707,13 +707,14 @@ fn holders_are_what_still_has_an_attribute() {
         let all = p.holders(at).unwrap();
         all.into_iter()
             .find(|h| h.attribute == "dim")
-            .map(|h| (h.list, h.value))
+            .map(|h| (h.list, h.shows, h.value, h.went))
     };
-    assert_eq!(holder(&p, 2 * S), Some((Some(2), 65280)));
+    assert_eq!(holder(&p, 2 * S), Some((Some(2), Some(2), 65280, None)));
     // A list that lets go has it until its fade is done.
     p.release(2, 2 * S, fs(0, S, S)).unwrap();
     assert_eq!(holder(&p, 2 * S + S / 2).unwrap().0, Some(2));
-    assert_eq!(holder(&p, 4 * S), Some((Some(1), 0)));
+    // Then that of list 1 is seen, and list 2 changed it, downwards.
+    assert_eq!(holder(&p, 4 * S), Some((Some(2), Some(1), 0, Some(-1))));
     p.release(1, 4 * S, fs(0, 0, 0)).unwrap();
     assert_eq!(holder(&p, 5 * S), None);
 }
