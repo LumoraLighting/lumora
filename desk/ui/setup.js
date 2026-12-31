@@ -401,3 +401,21 @@ click("output-off", () => ask(`output ${outputWhich()} off`));
   confirm.onclick = () => change("yes");
   setInterval(refresh, 300);
 })();
+
+// A release is a link for the operator. Opening it is always their choice.
+(() => {
+  const notice = make("a");
+  notice.hidden = true;
+  notice.rel = "noreferrer";
+  notice.target = "_blank";
+  $("output-status").before(notice);
+  setInterval(() => {
+    const tag = state?.updates?.latest;
+    notice.hidden = !tag;
+    if (tag && notice.textContent !== "Lumora " + tag) {
+      notice.textContent = "Lumora " + tag;
+      notice.title = "A newer version is available";
+      notice.href = "https://github.com/LumoraLighting/lumora/releases/tag/" + encodeURIComponent(tag);
+    }
+  }, 3000);
+})();

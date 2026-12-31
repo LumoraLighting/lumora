@@ -49,7 +49,7 @@ use lumora_engine::rig::{Rig, Units};
 use lumora_engine::wire::{Config, Offer, Patched, Readiness, Second, Send, Standby};
 use serde_json::{json, Value};
 
-use lumora_desk::start;
+use lumora_desk::{news, start};
 use std::sync::atomic::AtomicBool;
 
 // Dynamic values include commands, plugin replies and credentials. Only
@@ -635,6 +635,9 @@ fn begin_show(
     let _ = autosave::set_aside(&autosave::path_for(&path));
     let _ = autosave::set_aside(&history::path_for(&path));
     changes.follow(false);
+    if start::app() {
+        let _ = news::saved(&path);
+    }
     *current = Some(path.clone());
     Ok(path)
 }
@@ -691,6 +694,9 @@ fn save_show(
 ) -> Result<String, String> {
     let path = save_path(current.as_ref(), file)?;
     let text = runner.show();
+    if start::app() {
+        news::preserve(&path).map_err(|e| format!("Cannot keep the previous version: {e}"))?;
+    }
     let kept = earlier::keep(&path, &text);
     if current.as_ref() != Some(&path) {
         // Of a show that had this name before. Usually there is none.
@@ -700,6 +706,9 @@ fn save_show(
     changes.remember(runner, Some(&path));
     changes.writer.wait();
     write_file(&path, &text).map_err(|e| format!("not saved: {}: {e}", path.display()))?;
+    if start::app() {
+        let _ = news::saved(&path);
+    }
     runner.saved();
     runner.set_id(&id_of(&path));
     let reply = match kept {
@@ -1839,6 +1848,7 @@ fn desk(
     let mut calendar = Calendar::open(&home_folder, taken);
     // The clock of the timelines.
     let started = Instant::now();
+    let mut releases = start::app().then(|| news::News::open(&home_folder));
     let mut keep_sending = false;
     let mut colour_show = None;
     let mut anchor = folders.colour_anchor(show.as_deref());
@@ -2012,6 +2022,18 @@ fn desk(
                 // A sheet that takes long, and is made in another thread.
                 let mut later = None;
                 let result = match call {
+                    Call::Command { lines, .. }
+                        if user.is_none()
+                            && lines.len() == 1
+                            && matches!(lines[0].as_str(), "updates yes" | "updates no")
+                            && releases.is_some() =>
+                    {
+                        releases
+                            .as_mut()
+                            .ok_or_else(|| "Updates require the app".to_string())
+                            .and_then(|r| r.choose(lines[0] == "updates yes"))
+                            .map(|_| json!({"reply":"Update preference saved"}))
+                    }
                     Call::Command { lines, gesture } if user.is_some() => {
                         let (name, right, from) =
                             user.unwrap_or((String::new(), Right::Look, String::new()));
@@ -2061,6 +2083,9 @@ fn desk(
                         );
                         match view {
                             Ok(mut view) => {
+                                if let Some(r) = &releases {
+                                    view["updates"] = r.view();
+                                }
                                 runner.add_timecode_choices(&mut view);
                                 last = view.clone();
                                 Ok(view)
@@ -2433,6 +2458,13 @@ fn desk(
             }
             // Report a problem once.
             let look = runner.look(0);
+            if let Some(r) = &mut releases {
+                r.tick(
+                    look.as_ref().map_or(true, |l| l.sending)
+                        || engine_file().is_ok_and(|f| f.exists())
+                        || backup_engine_file().is_ok_and(|f| f.exists()),
+                );
+            }
             let result = look.map_or_else(Some, |look| look.problem);
             if result != problem {
                 match &result {
