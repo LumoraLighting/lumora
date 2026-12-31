@@ -8071,6 +8071,8 @@ impl Runner {
             json!({
                 "name": name,
                 "family": group_of(name),
+                // The group of the feature table, for the Values part.
+                "feature": crate::families::feature(name),
                 "physical": physical.map(why::physical),
                 "offset": offset.map(|(by, _)| by),
                 "offset_mixed": offset.is_some_and(|(_, mixed)| mixed),

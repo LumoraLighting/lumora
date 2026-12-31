@@ -511,6 +511,7 @@ Each line below is in `help`. `home`, `sneak` and `copy cue` are undo steps. The
 
 - `home [ATTRIBUTE]` sets the selected units to their default values, and stops their effects. Offsets stay until `offset off`.
 - `sneak [SECONDS]` lets go of what is set by hand on the selected units, fading to what is under it, in 5 seconds unless said.
+- `sneak only ATTRIBUTES` does the same for some values only, such as `sneak only pan tilt`. The Release button of a block in the Values part uses it, and its Home button uses `home only` with the same names.
 - `select last` selects what was selected before. `select active` selects the units that are lit.
 - `highlight [on|off]` shows the selected units at full, open and white. `remdim [on|off]` takes the other units to 0. Both are laid over the output only: they are not stored and are not undo steps.
 - `f next` and `f last` go through the selection one unit at a time, when more than one unit is selected. `select all of them` selects them all again.

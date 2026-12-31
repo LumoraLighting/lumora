@@ -42,7 +42,8 @@ async function labelSeen(button, name) {
 }
 
 // A dry-run desk with these fixtures, and a page with the part, for `body`.
-async function withDesk(browser, root, port, profile, units, body) {
+async function withDesk(browser, root, port, profile, units, body,
+  parts = [{type: "fixtures", x: 0, y: 0, w: 1500, h: 700}]) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lumora-fixtures-"));
   const rig = path.join(home, "rig");
   fs.mkdirSync(rig);
@@ -50,7 +51,7 @@ async function withDesk(browser, root, port, profile, units, body) {
   fs.writeFileSync(path.join(rig, "fixtures.json"), JSON.stringify(Object.fromEntries(units.map((u, i) => [u.fixture, i + 1]))));
   const file = path.join(home, "show.json");
   fs.writeFileSync(file, JSON.stringify({cues: [], groups: {}, presets: {},
-    pages: [{id: "test", name: "Fixtures", parts: [{type: "fixtures", x: 0, y: 0, w: 1500, h: 700}]}]}));
+    pages: [{id: "test", name: "Test", parts}]}));
   const bin = process.env.LUMORA_PLAY || path.join(root, "target", "debug", process.platform === "win32" ? "lumora-play.exe" : "lumora-play");
   const desk = spawn(bin, ["--rig", rig, "--profile", profile,
     "--cues", file, "--ui", String(port), "--fade", "0"], {
@@ -540,3 +541,5 @@ module.exports = async function fixtureTable(browser, root, port) {
     }
   });
 };
+
+module.exports.withDesk = withDesk;

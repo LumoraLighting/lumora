@@ -2715,9 +2715,7 @@ fn values_range_and_scoped_sneak_do_not_release_other_features() {
     let view = r.view(0).unwrap();
     let dim = attribute(&view, "dimmer");
     assert_eq!(dim["range"], json!([6554, 58982]));
-    for line in ["sneak only pan", "sneak only tilt"] {
-        r.command_in(Some(5), line, 0).unwrap();
-    }
+    run(&mut r, 0, &["sneak only pan tilt"]);
     let view = r.view(0).unwrap();
     assert_eq!(attribute(&view, "pan")["programmer"], false);
     assert_eq!(attribute(&view, "tilt")["programmer"], false);
@@ -2726,4 +2724,29 @@ fn values_range_and_scoped_sneak_do_not_release_other_features() {
     let view = r.view(0).unwrap();
     assert_eq!(attribute(&view, "pan")["programmer"], true);
     assert_eq!(attribute(&view, "tilt")["programmer"], true);
+}
+
+#[test]
+fn a_scoped_sneak_stops_its_own_effect_and_attributes_tell_their_group() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1 thru 2", "wave pan 20", "wave tilt 20"]);
+    let view = r.view(0).unwrap();
+    assert!(!attribute(&view, "pan")["effect"].is_null());
+    run(&mut r, 0, &["sneak only pan"]);
+    let view = r.view(0).unwrap();
+    assert!(attribute(&view, "pan")["effect"].is_null());
+    assert!(!attribute(&view, "tilt")["effect"].is_null());
+    // The groups of the feature table, and none for what steers the lamp.
+    assert_eq!(attribute(&view, "pan")["feature"], "position");
+    assert_eq!(attribute(&view, "zoom")["feature"], "beam");
+    assert!(attribute(&view, "pan_tilt_speed")["feature"].is_null());
+    // Several at once, which is one step.
+    run(&mut r, 0, &["pan 30", "tilt 20", "home only pan tilt"]);
+    let view = r.view(0).unwrap();
+    assert_eq!(attribute(&view, "pan")["value"], 32768);
+    assert_eq!(attribute(&view, "tilt")["value"], 32768);
+    run(&mut r, 0, &["undo"]);
+    let view = r.view(0).unwrap();
+    assert_ne!(attribute(&view, "pan")["value"], 32768);
+    assert_ne!(attribute(&view, "tilt")["value"], 32768);
 }

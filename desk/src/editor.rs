@@ -7185,13 +7185,25 @@ impl Editor {
             ("home", attribute)
                 if attribute.len() <= 1 && (args.is_empty() || !self.sets(word)) =>
             {
-                self.home(running, attribute.first().copied())
+                self.home(running, attribute)
+            }
+            // Several at once are one edit, so that Go does not wait for each.
+            ("home", ["only", attributes @ ..])
+                if !self.sets(word)
+                    && !attributes.is_empty()
+                    && attributes.iter().all(|a| self.sets(a)) =>
+            {
+                self.home(running, attributes)
             }
             ("sneak", time) if time.len() <= 1 && (args.is_empty() || !self.sets(word)) => {
-                self.sneak(time.first().copied(), None)
+                self.sneak(time.first().copied(), &[])
             }
-            ("sneak", ["only", attribute]) if !self.sets(word) && self.sets(attribute) => {
-                self.sneak(None, Some(attribute))
+            ("sneak", ["only", attributes @ ..])
+                if !self.sets(word)
+                    && !attributes.is_empty()
+                    && attributes.iter().all(|a| self.sets(a)) =>
+            {
+                self.sneak(None, attributes)
             }
             ("home" | "sneak", _) if !self.sets(word) => Err(actions::wrong_use(word)),
             // A unit could have an attribute with this name.
@@ -8438,14 +8450,14 @@ impl Editor {
         Some((first, units.iter().any(|t| get(t) != first)))
     }
 
-    /// `home [ATTRIBUTE]`: set the selected units by hand to the defaults of
+    /// `home [ATTRIBUTE]`, `home only ATTRIBUTES`: set the selected units by hand to the defaults of
     /// their profile. An effect there is stopped, as it would move them away.
-    fn home(&mut self, running: &Running, only: Option<&str>) -> Result<String, String> {
+    fn home(&mut self, running: &Running, only: &[&str]) -> Result<String, String> {
         let mut keys = self.capture_keys()?;
-        if let Some(only) = only {
-            keys.retain(|(_, name)| cells::plain(name).0 == only);
+        if !only.is_empty() {
+            keys.retain(|(_, name)| only.contains(&cells::plain(name).0.as_str()));
             if keys.is_empty() {
-                return Err(format!("the selected units have no {only}"));
+                return Err(format!("the selected units have no {}", only.join(" or ")));
             }
         }
         let default = |(unit, name): Key| {
@@ -8454,7 +8466,10 @@ impl Editor {
         };
         let values: Vec<(Key, u16)> = keys.into_iter().filter_map(default).collect();
         let many = amount(&self.selected());
-        let what = only.map(|only| format!("{only} of ")).unwrap_or_default();
+        let what = match only {
+            [] => String::new(),
+            _ => format!("{} of ", only.join(" ")),
+        };
         self.edit(|s, _, _| {
             for ((unit, attribute), value) in values {
                 s.end_on(running, &unit, &attribute);
@@ -8466,7 +8481,7 @@ impl Editor {
 
     /// `sneak [SECONDS]`: let go of all that is set by hand on the selected units
     /// and cells. The light fades to what is under it.
-    fn sneak(&mut self, time: Option<&str>, only: Option<&str>) -> Result<String, String> {
+    fn sneak(&mut self, time: Option<&str>, only: &[&str]) -> Result<String, String> {
         let us = time.map_or(Ok(SNEAK_US), seconds)?;
         let chosen = self.selected();
         if chosen.is_empty() {
@@ -8474,7 +8489,9 @@ impl Editor {
         }
         let its = |(unit, name): &Key| {
             let (base, cell) = cells::plain(name);
-            if only.is_some_and(|attribute| attribute != base) {
+            // Also an effect on it that was set by hand.
+            let base = effects::split(&base).map_or(&*base, |(of, _)| of);
+            if !only.is_empty() && !only.contains(&base) {
                 return false;
             }
             let of = |t: &Target| &t.unit == unit && t.cell.is_none_or(|c| cell == Some(c));
