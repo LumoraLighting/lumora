@@ -78,24 +78,23 @@ pub fn fits(name: &str) -> bool {
         && !name.eq_ignore_ascii_case("off")
 }
 
-/// The feature table excludes housekeeping channels that the engine
-/// deliberately includes in its catch-all Beam timing group.
+/// The group of an attribute in the feature table, as the desk groups it. What
+/// steers the lamp, or says how fast it goes, is in none.
 pub(crate) fn feature(name: &str) -> Option<&'static str> {
-    // How fast something moves is not a value of its group.
-    if ["pan_tilt_speed", "colour_time", "beam_time"].contains(&name) {
-        return None;
-    }
-    let group = lumora_engine::cues::group_of(name);
-    if group == "beam"
-        && ![
-            "zoom", "edge", "focus", "iris", "gobo", "prism", "strobe", "shutter", "frost",
-        ]
-        .iter()
-        .any(|part| name.split('_').any(|word| word == *part))
-    {
-        return None;
-    }
-    Some(group)
+    const STEERS: [&str; 9] = [
+        "speed",
+        "time",
+        "function",
+        "functions",
+        "control",
+        "reset",
+        "fan",
+        "fans",
+        "blower",
+    ];
+    let steers = name.split('_').any(|word| STEERS.contains(&word));
+    let lamp = name.starts_with("led_frequency") || name == "max_light_intensity";
+    (!steers && !lamp).then(|| lumora_engine::cues::group_of(name))
 }
 
 pub(crate) fn feature_source(

@@ -1017,7 +1017,19 @@ fn features_name_the_fixture_and_say_where_each_value_went() {
     assert_eq!(groups["colour"]["colour"], json!([0, 255, 255]));
     assert!(groups["dimmer"]["colour"].is_null());
     let has = |family: &str, name: &str| groups[family]["values"].get(name).is_some();
-    for name in ["zoom", "focus", "iris", "gobo_wheel", "prism_1", "shutter"] {
+    for name in [
+        "zoom",
+        "focus",
+        "iris",
+        "gobo_wheel",
+        "prism_1",
+        "shutter",
+        "blade_1",
+        "blade_1_swivel",
+        "framing_rotation",
+        "effect_wheel_1",
+        "effect_wheel_animation",
+    ] {
         assert!(has("beam", name), "{name}");
     }
     // What is in none of the four is left out.
@@ -1026,7 +1038,9 @@ fn features_name_the_fixture_and_say_where_each_value_went() {
         ("colour", "colour_time"),
         ("beam", "beam_time"),
         ("beam", "special_functions"),
-        ("beam", "effect_wheel_animation"),
+        ("beam", "effects_speed"),
+        ("beam", "led_frequency"),
+        ("beam", "max_light_intensity"),
     ] {
         assert!(!has(family, name), "{name}");
     }
@@ -1096,6 +1110,15 @@ fn features_keep_cell_addresses_and_user_limits() {
     assert_eq!(page["rows"][0]["number"], "2");
     assert_eq!(page["rows"][0]["features"].as_object().unwrap().len(), 1);
     assert!(page["rows"][0]["features"]["colour"].is_object());
+    // A group with a fixture that is left out is not told.
+    run(&mut r, 0, &["f 1 thru 2", "group Both"]);
+    let job = r
+        .as_user("Kim", "local", true, |r| r.feature_sheet_job(None, 0))
+        .unwrap()
+        .unwrap();
+    let groups = job().unwrap()["groups"].clone();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["name"], "Front");
     // Nor a cue of a list that is not theirs.
     run(
         &mut r,
@@ -1545,4 +1568,187 @@ fn canvas_selected_is_yellow() {
             );
         }
     }
+}
+
+const LATER: i64 = 100_000_000;
+
+/// What the live sheet says of one value of the first fixture, when all fades
+/// are done.
+fn now(r: &Runner, family: &str, name: &str, at: i64) -> Value {
+    let page = r.feature_sheet_job(None, at).unwrap()().unwrap();
+    page["rows"][0]["features"][family]["values"][name].clone()
+}
+
+#[test]
+fn features_take_source_and_status_from_what_wins() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "pan 20",
+            "Store Preset 1",
+            "clear",
+            "f 1",
+            "pan 80",
+            "Store Preset 2",
+            "clear",
+            "f 1",
+            "Preset 1",
+            "Store Cue 1",
+            "clear",
+            "list 2 Two",
+            "f 1",
+            "Preset 2",
+            "Store Cue 1",
+            "clear",
+        ],
+    );
+    run(&mut r, 1_000_000, &["g 1"]);
+    run(&mut r, 2_000_000, &["g 2", "list 1"]);
+    let said = |r: &Runner, at| {
+        let pan = now(r, "position", "pan", at);
+        let number = pan["source"]["number"].clone();
+        (pan["value"].clone(), number, pan["status"].clone())
+    };
+    let second = (json!(52428), json!("2"), json!("up"));
+    let first = (json!(13107), json!("1"), json!("down"));
+    // The list that was started last wins, though the other one is selected.
+    assert_eq!(said(&r, LATER), second);
+    let view = r.feature_sheet_job(None, LATER).unwrap()().unwrap();
+    assert_eq!(view["list"], 1);
+    // A higher priority wins over it.
+    run(&mut r, LATER, &["priority 6 1"]);
+    assert_eq!(said(&r, 2 * LATER), first);
+    run(&mut r, 2 * LATER, &["priority 5 1", "r 1", "list 2"]);
+    assert_eq!(said(&r, 3 * LATER), second);
+    let view = r.feature_sheet_job(None, 3 * LATER).unwrap()().unwrap();
+    assert_eq!(view["list"], 2);
+    // Another programmer that wins is by hand, with its own preset.
+    run(
+        &mut r,
+        3 * LATER,
+        &["programmer 2", "f 1", "Preset 1", "programmer 1"],
+    );
+    let other = (json!(13107), json!("1"), json!("hand"));
+    assert_eq!(said(&r, 4 * LATER), other);
+    // Paused, it says nothing.
+    run(&mut r, 4 * LATER, &["programmer pause 2"]);
+    assert_eq!(said(&r, 5 * LATER), second);
+    // One's own that is paused neither.
+    run(&mut r, 5 * LATER, &["f 1", "pan 30"]);
+    assert_eq!(said(&r, 6 * LATER).2, "hand");
+    run(&mut r, 6 * LATER, &["programmer pause 1"]);
+    assert_eq!(said(&r, 7 * LATER), second);
+    // Nor what a cue has taken from the programmer.
+    run(
+        &mut r,
+        7 * LATER,
+        &[
+            "programmer on 1",
+            "clear",
+            "f 1",
+            "pan 60",
+            "Store Cue 2",
+            "pan 30",
+        ],
+    );
+    assert_eq!(said(&r, 8 * LATER).2, "hand");
+    run(&mut r, 8 * LATER, &["g 2"]);
+    let taken = said(&r, 9 * LATER);
+    assert_eq!((taken.0, taken.2), (json!(39321), json!("down")));
+}
+
+#[test]
+fn features_do_not_name_a_preset_the_lamp_is_not_at() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 80",
+            "Store Preset 1",
+            "clear",
+            "f 1",
+            "Preset 1",
+            "Store Cue 1",
+            "clear",
+            "g 1",
+        ],
+    );
+    let dimmer = now(&r, "dimmer", "dimmer", LATER);
+    assert_eq!(dimmer["source"]["number"], "1");
+    run(&mut r, LATER, &["master 50"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert!(dimmer["source"].is_null());
+    assert_eq!(dimmer["status"], "up");
+}
+
+#[test]
+fn features_count_offsets() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "pan 50",
+            "Store Preset 1",
+            "clear",
+            "f 1",
+            "Preset 1",
+            "Store Cue 1",
+            "clear",
+            "f 1",
+            "offset pan 30",
+        ],
+    );
+    let by_hand = now(&r, "position", "pan", LATER);
+    assert_eq!(by_hand["status"], "hand");
+    assert!(by_hand["source"].is_null());
+    run(&mut r, LATER, &["Store Cue 2", "clear"]);
+    let page = features(&r, Some("2"));
+    let position = &page["rows"][0]["features"]["position"];
+    let pan = &position["values"]["pan"];
+    assert_eq!(position["changed"], true);
+    assert_eq!(pan["changed"], true);
+    assert_eq!(pan["status"], "up");
+    assert_eq!(pan["before"], 32768);
+    assert!(pan["value"].as_u64().unwrap() > 50000);
+    assert!(pan["source"].is_null());
+    run(&mut r, 2 * LATER, &["g 1"]);
+    run(&mut r, 3 * LATER, &["g 1"]);
+    let live = now(&r, "position", "pan", 4 * LATER);
+    assert_eq!(live["value"], pan["value"]);
+    assert_eq!(live["before"], 32768);
+    assert_eq!(live["changed"], true);
+    assert_eq!(live["status"], "up");
+    assert!(live["source"].is_null());
+}
+
+#[test]
+fn features_show_a_cue_that_only_moves_the_blades_and_whole_groups() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1 thru 2",
+            "group Pair",
+            "clear",
+            "f 1",
+            "blade_1 50",
+            "Store Cue 1",
+            "clear",
+        ],
+    );
+    let page = features(&r, Some("1"));
+    assert_eq!(page["list"], 1);
+    assert_eq!(page["rows"][0]["features"]["beam"]["changed"], true);
+    let group = &page["groups"][0];
+    assert_eq!(group["name"], "Pair");
+    let members = [&page["rows"][0]["id"], &page["rows"][1]["id"]];
+    assert_eq!(group["members"], json!(members));
 }
