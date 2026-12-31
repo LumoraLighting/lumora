@@ -279,6 +279,11 @@ impl Fade {
         })
     }
 
+    /// Where it came from.
+    pub fn start(&self) -> u16 {
+        self.start as u16
+    }
+
     pub fn value_at(&self, now_us: i64) -> u16 {
         // Fields were validated in `new`, so this cannot fail.
         value(

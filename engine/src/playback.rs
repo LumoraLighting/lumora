@@ -635,6 +635,24 @@ pub struct Claim {
     pub released: bool,
 }
 
+/// What decides an attribute, or a value of an effect or offset on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holder {
+    pub unit: String,
+    pub attribute: String,
+    /// The list whose cue changed it last. None is the programmer.
+    pub list: Option<u64>,
+    /// The list whose value is seen. With mixing it can be another one.
+    pub shows: Option<u64>,
+    /// What comes of it, without effects and masters.
+    pub value: u16,
+    /// When that list changed it, to compare with others.
+    pub at: i64,
+    /// Which way the last fade of that list took what is seen, -1 or 1, where
+    /// it mixes or has let go and that fade says.
+    pub went: Option<i8>,
+}
+
 /// The values of a frame.
 #[derive(Debug, Clone)]
 pub struct Drawn {
@@ -2139,6 +2157,20 @@ impl Playback {
         vt: i64,
         near: impl Fn(&str) -> Option<&'a [Layer]>,
     ) -> Pile {
+        self.pile_by(name, layers, vt, near, |_, _, _, _, _| {})
+    }
+
+    /// [`Playback::pile_in`]. `took` hears of each layer that takes part, whether
+    /// it changes what is seen, what is under it, how much of that is there and
+    /// the level of its list. Not for offsets, which are added up.
+    fn pile_by<'a>(
+        &self,
+        name: &str,
+        layers: &[Layer],
+        vt: i64,
+        near: impl Fn(&str) -> Option<&'a [Layer]>,
+        mut took: impl FnMut(&Layer, bool, u16, u16, u16),
+    ) -> Pile {
         if is_offset(name) {
             return self.offsets(name, layers, vt, near);
         }
@@ -2157,6 +2189,7 @@ impl Playback {
             out.under = under;
             if let Some((mix, _)) = &layer.mix {
                 if layer.is_over(vt) {
+                    took(layer, false, under, there, FULL);
                     out.own = under;
                     continue;
                 }
@@ -2168,12 +2201,14 @@ impl Playback {
                     value: between(under, mix.of(under, v, there, level), cover),
                     held: true,
                 };
+                took(layer, out.value != under, under, there, level);
                 there = between(there, FULL, cover);
                 continue;
             }
             let moved = i64::from(under) - i64::from(t.base);
             let arrived = v == t.target && moved == 0;
             if t.released && (arrived || i128::from(vt) >= t.end_us) {
+                took(layer, false, under, there, FULL);
                 out.own = under;
                 continue;
             }
@@ -2210,6 +2245,8 @@ impl Playback {
                 value,
                 held: true,
             };
+            // One that is faded down, or whose effect is hidden, does not show.
+            took(layer, value != under || level == FULL, under, there, level);
         }
         out
     }
@@ -2258,6 +2295,128 @@ impl Playback {
                 pile.held.then_some((&*h.key, pile.value))
             })
         })
+    }
+
+    /// What decides each attribute, and each value of an effect or offset on
+    /// one, that the programmer or a list holds, by the same rules as a frame.
+    ///
+    /// The list that is told of is the one that was changed last: by a cue that
+    /// was started, or one that lets go. Those under one that replaces them do
+    /// not count, nor does one that mixes and neither changes what is seen nor
+    /// did before its last cue. Changes nothing, and is not for a frame.
+    pub fn holders(&self, now_us: i64) -> Result<Vec<Holder>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let started = |list: u64| self.lists.get(&list).and_then(|l| l.started_us);
+        let when = |layer: &Layer| {
+            let begun = layer.track.begun_us;
+            let at = started(layer.list).map_or(begun, |s| s.max(begun));
+            (at, layer.set_at().1)
+        };
+        // The way the last fade of a layer takes what is seen, if it began with
+        // the last cue of its list or later and takes it anywhere.
+        let went = |layer: &Layer, under: u16, there: u16, level: u16| {
+            let t = &layer.track;
+            if started(layer.list).is_some_and(|s| t.begun_us < s) {
+                return None;
+            }
+            let seen = |v| match &layer.mix {
+                Some((mix, _)) => mix.of(under, v, there, level),
+                None => v,
+            };
+            let before = between(under, seen(t.fades.0.start()), t.fades.1.start());
+            let after = match t.released {
+                true => under,
+                false => seen(t.target),
+            };
+            Some(after.cmp(&before) as i8).filter(|way| *way != 0)
+        };
+        let mut all = BTreeMap::new();
+        for unit in self.tracks.units() {
+            for h in unit {
+                let near = |a: &str| find(unit, a);
+                let (mut changed, mut last) = (None, None);
+                // When, which list, and which way.
+                let mut latest: Option<((i64, u64), u64, Option<i8>)> = None;
+                let pile = match is_offset(&h.key.1) {
+                    true => {
+                        let on = h.layers.iter().filter(|l| !l.track.gone(vt));
+                        let newest = on.map(|l| (when(l), l.list)).max_by_key(|(at, _)| *at);
+                        latest = newest.map(|(at, list)| (at, list, None));
+                        changed = newest.map(|(_, list)| list);
+                        self.offsets(&h.key.1, &h.layers, vt, near)
+                    }
+                    false => self.pile_by(
+                        &h.key.1,
+                        &h.layers,
+                        vt,
+                        near,
+                        |layer, changes, under, there, level| {
+                            let released = layer.track.released;
+                            if !released {
+                                last = Some(layer.list);
+                            }
+                            if changes {
+                                changed = Some(layer.list);
+                            }
+                            let mixes = layer.mix.as_ref();
+                            let counts = match mixes {
+                                // It covers those under it.
+                                None if changes => {
+                                    latest = None;
+                                    true
+                                }
+                                // It has let go of what it covered.
+                                None => released,
+                                Some((mix, _)) => {
+                                    let from = layer.track.fades.0.start();
+                                    changes || mix.of(under, from, there, level) != under
+                                }
+                            };
+                            let at = when(layer);
+                            if counts && latest.is_none_or(|(best, ..)| at >= best) {
+                                let other_way = mixes.is_some() || released;
+                                let way = other_way
+                                    .then(|| went(layer, under, there, level))
+                                    .flatten();
+                                latest = Some((at, layer.list, way));
+                            }
+                        },
+                    ),
+                };
+                if pile.held {
+                    let shows = changed.or(last);
+                    let ((at, _), list, way) = match latest {
+                        Some((at, list, way)) => (at, Some(list), way),
+                        None => ((0, 0), shows, None),
+                    };
+                    all.insert(&*h.key, (list, shows, pile.value, at, way));
+                }
+            }
+        }
+        for (key, own) in &self.programmer {
+            if !own.passed {
+                all.insert(key, (None, None, own.value, 0, None));
+            }
+        }
+        // One that fades out, with nothing under it.
+        for key in self.glides.keys() {
+            if let Some((value, _)) = self.glide(key, now_us) {
+                all.entry(key).or_insert((None, None, value, 0, None));
+            }
+        }
+        let holder = |(key, held): (&Key, (_, _, u16, i64, _))| {
+            let ((unit, attribute), (list, shows, value, at, went)) = (key.clone(), held);
+            Holder {
+                unit,
+                attribute,
+                list,
+                shows,
+                value,
+                at,
+                went,
+            }
+        };
+        Ok(all.into_iter().map(holder).collect())
     }
 
     /// What lists hold of a fixture: each attribute, also of effects, with its

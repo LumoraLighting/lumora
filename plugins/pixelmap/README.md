@@ -187,7 +187,7 @@ The synthetic benchmark reports median/p95 frame times and maximum difference ag
 
 ## Distributed rendering on separate computers
 
-The desk's pixelmap process is the **coordinator**. Select **Distributed (workers)**, apply the mapping, and explicitly pair 2–8 workers. Each worker renders a balanced, contiguous shard of the same XYZ mapping, including procedural/masked layers and sampled RGBA media, at the same frame time. Neither fixture identities, patch addresses nor engine credentials are sent to a render worker. The coordinator retains exact fixture encoding, Spectra matrices, gamma, limits and all authority over a single atomic output transaction. CPU and optional WebGPU workers may be mixed; all workers must be CPU for gamma below 1. No automatic discovery, failover or CPU output fallback.
+The desk's pixelmap process is the **coordinator**. Select **Distributed (workers)**, apply the mapping, and explicitly pair 2–16 workers. Each worker renders a balanced, contiguous shard of the same XYZ mapping, including procedural/masked layers and sampled RGBA media, at the same frame time. Neither fixture identities, patch addresses nor engine credentials are sent to a render worker. The coordinator retains exact fixture encoding, Spectra matrices, gamma, limits and all authority over a single atomic output transaction. CPU and optional WebGPU workers may be mixed; all workers must be CPU for gamma below 1. No automatic discovery, failover or CPU output fallback.
 
 Copy the pixelmap plugin directory to each render machine, with Python 3.10+ and, for GPU workers, explicitly install `wgpu==0.33.0` and provide a compatible adapter. Generate a TLS certificate and private key **locally on each worker** (keep the key private):
 
@@ -200,7 +200,19 @@ Replace the bind address with the actual worker's IPv4 show-network interface. F
 
 In the pixel mapping part, open **Distributed render workers**, enter the numeric IPv4 endpoint, port, pinned fingerprint and secret for each worker, then **Connect workers**. The session-only request is visible to authorized live desk users; use trusted machines and an isolated show network. Workers receive media pixels and positions, so they too must be trusted. TLS verifies the manual certificate pin before any pairing secret is sent. No automatic outbound requests occur until the operator explicitly pairs the endpoints. Once all workers are ready, and any source leases are fresh, **Arm mapped output** separately. The status shows each worker's backend, shard size and frame time. **Disconnect & release** releases the entire mapping and rotates the pairing capability. A missing, late, malformed or disconnected shard likewise releases all owned keys, invalidates the pairing and arm and requires explicit reconnection. While disconnected the local CPU may generate a preview but cannot arm distributed output.
 
-Distributed bounds: up to 4,096 pixels, 16,384 destination keys, 2–8 nonempty shards (at most 1,024 pixels each; four or more for 4,096 pixels), subject to the bounded atomic SetBatch protocol. A complete new frame or release remains one mixer update regardless of how many record lines were sent. The durable mapping is limited to 5,400 bytes (3,800 for a stream layer, 1,000 for followed positions) to leave room in the existing 8 KiB settings budget for session-only worker descriptors and source leases. Setup waits at most four seconds and the complete render-shard response has a 250 ms deadline, not a guaranteed frame rate. A worker accepts one authenticated job at a time and closes idle sessions after five seconds. See API.md for the bounded wire protocol. Synthetic loopback separate-process tests exercise exact CPU parity, cached source changes, rejection and full release. Real separate-host latency, physical hardware and show-network throughput still need measurement.
+Distributed bounds: up to 4,096 pixels, 16,384 destination keys, 2–16 nonempty shards (at most 1,024 pixels each; four or more for 4,096 pixels), subject to the bounded atomic SetBatch protocol. A complete new frame or release remains one mixer update regardless of how many record lines were sent. The inline mapping is limited to 5,400 bytes (3,800 for a stream layer, 1,000 for followed positions) to leave room in the existing 8 KiB settings budget for session-only worker descriptors and source leases. That room is not enough for 16 workers beside an inline mapping near its limit: keep such a mapping [in its own file](#large-mapping-files). **Connect workers** counts the settings, with the largest video frame, placements and tracker request still to be sent, and for file inputs a command with a 128-character path for each source. If that does not fit, it says how many workers would instead of connecting. Play refuses only what the desk would refuse, and then releases the output. The limit is 4,096 RGBW pixels. The plugin does not send 30 frames a second at that size, nor at 1,024: after the work of each frame it waits 25 ms. See the [frame rates](#frame-rates-of-distributed-mappings). Setup waits at most four seconds and the complete render-shard response has a 250 ms deadline, not a guaranteed frame rate. A worker accepts one authenticated job at a time and closes idle sessions after five seconds. See API.md for the bounded wire protocol. Synthetic loopback separate-process tests exercise exact CPU parity, cached source changes, rejection and full release. Real separate-host latency, physical hardware and show-network throughput still need measurement.
+
+### Frame rates of distributed mappings
+
+Measured on one 4-core 2.1 GHz virtual machine with stand-ins for the engine and the workers that answer at once, a new colour on every pixel in every frame. No real engine, workers, network or lamps: those can only add time.
+
+| RGBW pixels | Time for a frame, median | Frames a second |
+|---:|---:|---:|
+| 1,024 | 36–38 ms | 26–28 |
+| 4,096 (the limit) | 72–77 ms | 13–14 |
+| 16,384 (above the limit, measured only) | 247–265 ms | about 4 |
+
+A frame is the work on the computer that runs the show and then the 25 ms wait. Most of the work turns colours into fixture values. 16,384 pixels are more than one atomic frame holds, so that row lifts the limits inside the measurement and encodes four blocks that are never sent. `python3 -O tools/pixelmap-benchmark.py --scale` measures the same on your computer.
 
 Large Set frames require matching v40 engine and desk; previous small frames still use ordinary Set. For larger messages the coordinator preflights every chunk before Begin, sends ordered chunks and commits once. A failed stage closes the connection rather than carrying stale output. The engine allows up to two seconds for assembly, not a display-frame deadline or a promised physical throughput. CPU-only exact separate-process parity tests exercise 4,096 pixels over four workers and reconstruct 16,384-key full frames and releases. Multi-host timing and large engine/physical output still need validation.
 
@@ -252,3 +264,17 @@ picture. A missing runtime leaves other inputs available. No SDK, runtime or
 tools are distributed. See the [vendor terms](https://docs.ndi.video/all/developing-with-ndi/sdk/licensing)
 before deployment, especially for fixed-purpose hardware. Only a simulated
 runtime has been tested.
+
+### Large mapping files
+
+For mappings beyond the inline limit, set `LUMORA_PIXEL_MEDIA` to the absolute
+path of the show's existing media folder before launching Lumora. From a shell
+with the same variable, run `python3 plugins/pixelmap/pixelmap.py --store-mapping draft.json`.
+Paste the printed JSON reference in the mapping editor, Apply, check the preview
+and save the show. The import writes a separate immutable pixelmap-*.json file
+(up to 512 KiB). Edit the source and import again for a new revision. Copy the
+media folder when moving the show and set the variable on the new machine.
+The page's input controls, sources and renderer follow what is in the file. Its draft
+tools and the node editor do not edit a file: change the source and import it again.
+No path comes from show data. Missing or changed content releases the mapping.
+Small mappings continue to work inline without a media folder.
