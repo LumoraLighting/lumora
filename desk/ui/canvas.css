@@ -860,10 +860,9 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .features-table .feature-quiet { color: var(--muted); }
 .feature-scroll { overflow: auto; min-height: 0; scrollbar-width: thin; }
 .feature-scroll :is(table,thead,tbody) { display: block; width: max-content; min-width: 100%; text-align: left; white-space: nowrap; user-select: none; }
-/* Rows out of sight are not laid out, so that 200 fixtures are drawn at once.
-   fixtures.js says how wide the columns are. */
+/* fixtures.js draws the rows that are in view, so that 200 fixtures are drawn at
+   once, and says how wide the columns are. */
 .feature-scroll tr { display: grid; grid-template-columns: var(--columns); width: var(--wide); min-width: 100%; }
-.feature-scroll tbody tr { content-visibility: auto; contain-intrinsic-height: auto calc(var(--press) + 1px); }
 .feature-scroll :is(th,td) { display: block; height: calc(var(--press) + 1px); line-height: var(--press); overflow: hidden; text-overflow: ellipsis; padding: 0 var(--gap); border: solid var(--line); border-width: 0 1px 1px 0; }
 .feature-scroll thead { position: sticky; top: 0; z-index: 2; }
 .feature-scroll td:first-child { position: sticky; left: 0; background: var(--panel); z-index: 1; }

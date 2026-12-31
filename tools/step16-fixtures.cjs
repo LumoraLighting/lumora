@@ -91,13 +91,50 @@ module.exports = async function fixtureTable(browser, root, port) {
     await row("1–6, 25–30 Singers").click();
     await selects(singers);
     assert.equal(await row("1–6, 25–30 Singers").getAttribute("aria-pressed"), "true");
+    // Selected shows only what is.
+    assert.equal(await tool("Selected").textContent(), "Selected 12");
+    await tool("Selected").click();
+    await rowsAre("1–6, 25–30 Singers");
+    await tool("All").click();
+    await rowsAre("1–6, 25–30 Singers", "7–24, 31–200");
     await row("7–24, 31–200").click({modifiers: ["Control"]});
     await selects([...singers, ...others]);
     await tool("Selected").click();
     await rowsAre("1–6, 25–30 Singers", "7–24, 31–200");
     await tool("All").click();
+    // An edit of the show leaves a row open, and a drag goes on over it.
+    const rowCount = () => page.evaluate(() => Number(document.querySelector(".features-table table").ariaRowCount) - 1);
+    const sheet = () => page.waitForResponse(r => r.url().endsWith("/sheet/features"));
+    const middle = async name => {
+      const box = await name.boundingBox();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    };
+    await table.getByRole("button", {name: "Expand 7–24, 31–200"}).click();
+    assert.equal(await rowCount(), 2 + 188);
+    assert((await lines.count()) < 80, "rows out of sight are drawn");
+    await page.mouse.move(...await middle(row("1–6, 25–30 Singers")));
+    await page.mouse.down();
+    await page.mouse.move(...await middle(row("8")), {steps: 3});
+    let asked = sheet();
+    await command("name cue 1 Opening");
+    await asked;
+    await (await sheet()).finished();
+    await page.mouse.up();
+    await selects([...singers, 7, 8]);
+    assert.equal(await rowCount(), 2 + 188);
+    // A range into an open group ends where it was let go.
+    await row("1–6, 25–30 Singers").click();
+    await selects(singers);
+    await row("9").click({modifiers: ["Shift"]});
+    await selects([...singers, 7, 8, 9]);
+    await row("8").click();
+    await selects([8]);
+    await row("1–6, 25–30 Singers").click({modifiers: ["Shift"]});
+    await selects([...singers, 7, 8]);
+    await table.getByRole("button", {name: "Collapse 7–24, 31–200"}).click();
+
     await tool("Group equal").click();
-    await page.waitForFunction(() => document.querySelectorAll(".features-table tbody tr").length === 200);
+    await page.waitForFunction(() => document.querySelector(".features-table table").ariaRowCount === "201");
     const at = n => lines.nth(n - 1).locator(".feature-select");
     await at(2).click();
     await selects([2]);
@@ -109,24 +146,23 @@ module.exports = async function fixtureTable(browser, root, port) {
     await at(7).click({modifiers: ["Shift"]});
     await selects([3, 4, 5, 6, 7]);
     // Dragging.
-    const middle = async n => {
-      const box = await at(n).boundingBox();
-      return [box.x + box.width / 2, box.y + box.height / 2];
-    };
-    await page.mouse.move(...await middle(8));
+    await page.mouse.move(...await middle(at(8)));
     await page.mouse.down();
-    await page.mouse.move(...await middle(11), {steps: 5});
+    await page.mouse.move(...await middle(at(11)), {steps: 5});
     await page.mouse.up();
     await selects([8, 9, 10, 11]);
     // Ctrl and a click on a Mac asks for a menu, and nothing comes up.
     await page.keyboard.down("Control");
-    await page.mouse.move(...await middle(13));
+    await page.mouse.move(...await middle(at(13)));
     await page.mouse.down();
     assert.equal(await at(13).evaluate(e => e.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true, ctrlKey: true}))), false);
     await selects([8, 9, 10, 11, 13]);
     await page.mouse.up();
     await page.keyboard.up("Control");
-    // The arrows.
+    // The arrows, which never run what the show has on them, such as Go.
+    await command("c 1", "key Down g", "key Up g", "key Right g");
+    const cue = () => page.evaluate(() => state.lists[0].cue);
+    assert.equal(await cue(), "1");
     await at(5).click();
     await selects([5]);
     await page.keyboard.press("ArrowDown");
@@ -140,6 +176,18 @@ module.exports = async function fixtureTable(browser, root, port) {
     await selects([10]);
     await page.keyboard.press("Meta+ArrowDown");
     await selects([10, 11]);
+    await page.keyboard.press("ArrowRight");
+    // Also when the row with the focus is scrolled out of sight.
+    await at(3).click();
+    await selects([3]);
+    await page.locator(".feature-scroll").evaluate(e => { e.scrollTop = e.scrollHeight; });
+    await row("200").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.className), "feature-scroll");
+    await page.keyboard.press("ArrowDown");
+    await selects([4]);
+    await row("4").and(page.locator(":focus")).waitFor();
+    assert.equal(await cue(), "1");
+    await command("key Down off", "key Up off", "key Right off", "c 2");
 
     // On, and a selection that was made elsewhere.
     await command("clear", "Fixture 3");
@@ -166,7 +214,7 @@ module.exports = async function fixtureTable(browser, root, port) {
       const from = performance.now();
       button.click();
       document.querySelector(".features-table table").getBoundingClientRect();
-      return [performance.now() - from, document.querySelectorAll(".features-table tbody tr").length];
+      return [performance.now() - from, Number(document.querySelector(".features-table table").ariaRowCount) - 1];
     }, name);
     // The middle of three, each from a table that was drawn as groups.
     async function ungrouped() {
@@ -186,6 +234,30 @@ module.exports = async function fixtureTable(browser, root, port) {
     console.log(`200 fixtures drawn in ${presets.toFixed(1)} ms with presets and ${each.toFixed(1)} ms with values.`);
     assert(presets < 50, `presets took ${presets} ms`);
     assert(each < 50, `values took ${each} ms`);
+
+    // 200 fixtures that all differ, in Values, while they fade.
+    const each200 = value => units.flatMap((_, i) => [`Fixture ${i + 1}`, `pan ${value(i) / 4}`, `At ${value(i) / 2}`]);
+    await command("clear", ...each200(i => i + 1), "Store Cue 10", "clear",
+      ...each200(i => 200 - i), "Store Cue 11", "clear", "time 10 0", "time 11 8", "c 10");
+    await page.waitForFunction(() => document.querySelector(".features-table table").ariaRowCount === "201");
+    const dimmer = () => lines.first().locator("td").nth(1).textContent();
+    const before = await dimmer();
+    await page.evaluate(() => {
+      window.blocked = [];
+      new PerformanceObserver(list => blocked.push(...list.getEntries().map(e => e.duration)))
+        .observe({entryTypes: ["longtask"]});
+    });
+    await command("c 11");
+    await page.waitForTimeout(5000);
+    const blocked = await page.evaluate(() => blocked);
+    assert.notEqual(await dimmer(), before);
+    assert.equal(await rowCount(), 200);
+    console.log(`During a fade the page was blocked for 50 ms or more ${blocked.length} times.`);
+    assert.deepEqual(blocked, []);
+    for (const name of ["Presets", "Values"]) {
+      const [time] = await drawn(name);
+      assert(time < 50, `${name} with fixtures that differ took ${time} ms`);
+    }
     assert.deepEqual(errors, []);
   } finally {
     if (page) await page.close();

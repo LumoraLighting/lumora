@@ -13,13 +13,16 @@ function featureTable(body) {
   table.ariaLabel = "Fixtures";
   table.append(head, rows);
   viewport.append(table);
+  // So that the focus, and with it the arrows, stays when its row goes out of sight.
+  viewport.tabIndex = -1;
   const note = make("span", "none", "Reading fixtures…");
   note.role = "status";
   box.append(tools, note, viewport);
   body.append(box);
   let scope = "All", grouped = true, detailed = false, data;
-  let visible = [], anchor = null, drag = null, context = "", lastHeader = "";
-  const expanded = new Set(), cache = new Map(), filters = new Map();
+  let visible = [], anchor = null, current = null, drag = null, opened, lastHeader = "";
+  // The rows that are open, with the view that each was opened in.
+  const expanded = new Map(), cache = new Map(), filters = new Map();
   for (const name of ["All", "On", "Selected", "Group equal", "Presets", "Values"]) {
     const b = button(name, () => {
       if (name === "Group equal") grouped = !grouped;
@@ -151,11 +154,12 @@ function featureTable(body) {
     const groups = compactFixtures(shown, r => grouped ? sameAs(display.get(r)) : r.id);
     // Of two groups with the same fixtures the first.
     const names = new Map([...data.groups ?? []].reverse().map(g => [namesKey(g.members), g.name]));
+    const view = JSON.stringify([scope, grouped, detailed]);
     const lines = [];
     for (const {members, label} of groups) {
       const id = keyOf(members);
       const open = members.length > 1 && expanded.has(id);
-      lines.push({members, id, label:label.replaceAll(" Thru ", "–").replaceAll(" + ", ", "), open});
+      lines.push({members, id, label:label.replaceAll(" Thru ", "–").replaceAll(" + ", ", "), open, view});
       if (open) for (const r of members) lines.push({members:[r], id:keyOf([r]), label:r.number, child:true});
     }
     visible = lines;
@@ -167,8 +171,27 @@ function featureTable(body) {
     widths(columns, lines);
     note.hidden = !!lines.length;
     if (!note.hidden) setText(note, data.error || "No matching fixtures");
+    // A row that was opened is gone when the view that it was opened in no longer has it.
+    const ids = new Set(lines.map(l => l.id));
+    for (const [id, at] of expanded) if (at === view && !ids.has(id)) expanded.delete(id);
+    paint();
+  }
+
+  // Every row has this height, so that only those in view need to be drawn.
+  const height = () => parseFloat(getComputedStyle(box).getPropertyValue("--press")) + 1;
+  function paint() {
+    const h = height();
+    const first = Math.max(0, Math.min(visible.length - 1, Math.floor(viewport.scrollTop / h) - 5));
+    const last = Math.min(visible.length, first + Math.ceil((viewport.clientHeight || 800) / h) + 10);
+    const held = rows.contains(document.activeElement) ? document.activeElement : null;
+    rows.style.paddingTop = first * h + "px";
+    rows.style.paddingBottom = (visible.length - last) * h + "px";
+    // By the desk, which is ahead of the sheet after a press.
+    const chosen = new Set(state.selection.map(String));
+    const selected = r => chosen.has(r.number) || chosen.has(r.number.split(".")[0]);
     const keep = new Set();
-    lines.forEach(({members, id, label, text, cells, open, child}, i) => {
+    for (let i = first; i < last; i++) {
+      const {members, id, label, text, cells, open, child} = visible[i];
       keep.add(id);
       const signature = JSON.stringify([text, label, open, child, cells]);
       let item = cache.get(id);
@@ -187,7 +210,8 @@ function featureTable(body) {
         if (members.length > 1) {
           if (!item.toggle) {
             item.toggle = button("", () => {
-              if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+              if (expanded.has(id)) expanded.delete(id);
+              else expanded.set(id, visible.find(l => l.id === id).view);
               render();
             }, "feature-expand");
             td.prepend(item.toggle);
@@ -207,23 +231,43 @@ function featureTable(body) {
       tr.classList.toggle("feature-all", n === members.length);
       tr.classList.toggle("feature-some", n > 0 && n < members.length);
       tr.dataset.at = i;
-      if (rows.children[i] !== tr) rows.insertBefore(tr, rows.children[i] || null);
-    });
+      tr.ariaRowIndex = i + 2; // Those above are not drawn, and the heading is one.
+      if (rows.children[i - first] !== tr) rows.insertBefore(tr, rows.children[i - first] || null);
+    }
     for (const [id, item] of cache) if (!keep.has(id)) { item.tr.remove(); cache.delete(id); }
-    for (const id of expanded) if (!keep.has(id)) expanded.delete(id);
+    table.ariaRowCount = visible.length + 1;
+    // A row that moved or went has lost the focus, which must stay in the table.
+    if (held && document.activeElement !== held)
+      (held.isConnected ? held : viewport).focus({preventScroll:true});
+  }
+  viewport.addEventListener("scroll", paint);
+  new ResizeObserver(() => { if (data) paint(); }).observe(viewport);
+
+  // Far enough that the row is under the heading and above the lower edge.
+  function reveal(i) {
+    const h = height();
+    viewport.scrollTop = Math.min(i * h, Math.max(viewport.scrollTop, (i + 1) * h + head.offsetHeight - viewport.clientHeight));
+    paint();
   }
 
   function choose(start, end, add) {
-    if (!visible[end] || !visible[start] || context !== identity()) return;
+    // Rows of another show are not to be used.
+    if (!visible[end] || !visible[start] || opened !== state.opened) return;
     const numbers = new Set(add ? state.selection : []);
-    for (const line of visible.slice(Math.min(start,end), Math.max(start,end)+1))
-      for (const r of line.members) numbers.add(r.number.includes(".") ? r.number : Number(r.number));
+    const last = Math.max(start,end);
+    for (let i = Math.min(start,end); i <= last; i++) {
+      // An open group is its fixtures, so that only those in the range are taken.
+      if (visible[i].open && i < last) continue;
+      for (const r of visible[i].members) numbers.add(r.number.includes(".") ? r.number : Number(r.number));
+    }
     const {id} = visible[end];
+    current = id;
     choosing(() => [...numbers]);
     render();
-    const b = cache.get(id)?.select;
-    b?.focus({preventScroll:true});
-    b?.scrollIntoView({block:"nearest",inline:"nearest"});
+    const i = visible.findIndex(l => l.id === id);
+    if (i < 0) return viewport.focus({preventScroll:true});
+    reveal(i);
+    cache.get(id).select.focus({preventScroll:true});
   }
   const index = target => Number(target?.closest("tr[data-at]")?.dataset.at);
   function from(i, shift) {
@@ -264,25 +308,30 @@ function featureTable(body) {
     const i = index(e.target);
     choose(from(i,e.shiftKey), i, e.ctrlKey || e.metaKey);
   });
-  rows.addEventListener("keydown", e => {
+  viewport.addEventListener("keydown", e => {
     if (!["ArrowDown","ArrowUp"].includes(e.key)) return;
+    // The focus is on the table itself when its row is out of sight.
+    const i = e.target === viewport ? visible.findIndex(l => l.id === current) : index(e.target);
+    if (!(i >= 0)) return;
     e.preventDefault();
     e.stopPropagation();
-    const i = index(e.target), next = i + (e.key === "ArrowDown" ? 1 : -1);
+    const next = i + (e.key === "ArrowDown" ? 1 : -1);
     if (visible[next]) choose(from(e.shiftKey ? i : next,e.shiftKey),next,e.ctrlKey || e.metaKey);
   });
   const identity = () => JSON.stringify([state.opened,state.edits,state.programmers.find(p => p.chosen)?.number]);
   const draw = sheetPoll(() => "sheet/features", () => [identity(),state.selection], answer => {
-    if (!answer) {
-      if (context && context !== identity()) {
-        drag = anchor = null;
-        expanded.clear();
-      } else if (context) render(); // Only the selection is another.
-      return;
+    // Only another show closes the rows and drops a drag. An edit asks anew.
+    if (data && opened !== state.opened) {
+      data = drag = anchor = current = null;
+      visible = [];
+      expanded.clear();
+      paint();
     }
-    context = identity();
-    data = answer;
-    render();
+    if (answer) {
+      opened = state.opened;
+      data = answer;
+    }
+    render(); // With no answer yet, only the selection may be another.
   }, 250);
   return {draw};
 }
