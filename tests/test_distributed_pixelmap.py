@@ -374,7 +374,7 @@ class FileMappingTests(unittest.TestCase):
                 readings += [at, at+first/1000, at+(first+second)/1000]
                 at += 10
             out = io.StringIO()
-            with contextlib.redirect_stdout(out), \
+            with contextlib.redirect_stdout(out), patch.object(benchmark,"loop",return_value=[.04]*20), \
                  patch.object(benchmark.time,"perf_counter",side_effect=readings):
                 benchmark.scale(20,(64,))
             return out.getvalue()
@@ -383,14 +383,52 @@ class FileMappingTests(unittest.TestCase):
         self.assertIn("convert median 49.50 ms p95 58.00 ms",slow)
         self.assertIn("encode median 1.00 ms p95 1.00 ms",slow)
         self.assertIn("total median 50.50 ms p95 59.00 ms",slow)
-        self.assertIn("convert takes the most time; median host time is over",slow)
-        self.assertIn("encode takes the most time; median host time is within",run(1,15))
+        self.assertIn("convert takes the most time of the work, which leaves out the loop's wait",slow)
+        self.assertIn("encode takes the most time",run(1,15))
+
+    def test_benchmark_counts_the_wait_of_the_plugin_loop_in_its_claim(self):
+        import contextlib, io
+        benchmark = self.benchmark()
+        def run(work, count=64):
+            # A clock that only the frame's work and the loop's own waits move.
+            clock = [0.]
+            def advance(seconds):
+                clock[0] += seconds
+            render = p.render
+            def slow(*args, **options):
+                advance(work)
+                return render(*args, **options)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), patch.object(p,"render",slow), \
+                 patch.object(benchmark,"render",slow), patch.object(time,"sleep",advance), \
+                 patch.object(time,"monotonic",lambda: clock[0]), \
+                 patch.object(time,"perf_counter",lambda: clock[0]):
+                benchmark.scale(10,(count,))
+            return out.getvalue()
+        # 20 ms of work is inside 33.33 ms, but with the wait of 25 ms it is not.
+        late = run(.020)
+        self.assertIn("convert median 20.00 ms",late)
+        self.assertIn("median 45.00 ms a frame, p95 45.00 ms, 22.2 frames/s",late)
+        self.assertIn("does not reach 30 frames/s",late)
+        self.assertNotIn("within",late)
+        soon = run(.004)
+        self.assertIn("median 29.00 ms a frame, p95 29.00 ms, 34.5 frames/s",soon)
+        self.assertIn("  reaches 30 frames/s",soon)
+
+    def test_benchmark_loop_runs_above_the_limit_without_keeping_it_lifted(self):
+        benchmark = self.benchmark()
+        before = (p.distributed.MAX_PIXELS, p.MAX_BATCH_ROWS, p.MAX_LOGICAL_BYTES, p.MAX_BATCH_BYTES)
+        periods = benchmark.loop(8200,2)
+        self.assertEqual(len(periods),2)
+        self.assertTrue(all(period >= .025 for period in periods),periods)
+        self.assertEqual((p.distributed.MAX_PIXELS, p.MAX_BATCH_ROWS, p.MAX_LOGICAL_BYTES,
+                          p.MAX_BATCH_BYTES),before)
 
     def test_benchmark_measures_whole_frames_above_one_codec_block(self):
         import contextlib, io
         benchmark = self.benchmark()
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), patch.object(benchmark,"loop",return_value=[.04]*10):
             benchmark.scale(10,(4097,))
         self.assertIn("4097 dense RGBW, 2 codec block(s)",out.getvalue())
         with patch.object(benchmark,"render",return_value=({},[])):

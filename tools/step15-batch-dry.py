@@ -136,7 +136,8 @@ def main():
                 if snapshot() != held or len(held) != len(wanted):
                     raise AssertionError("dense LPX1 frame differs from rendered values")
                 print(f"4096 RGBW conversion through ACK: median {statistics.median(times):.2f} ms "
-                      f"p95 {sorted(times)[28]:.2f} ms (30 frames)",flush=True)
+                      f"p95 {sorted(times)[28]:.2f} ms (30 frames; not a frame rate: "
+                      "the plugin also waits 25 ms after each frame)",flush=True)
                 setter.send_pixels(None,wanted,held)
                 newer = dict(wanted)
                 newer[next(iter(wanted))] = 100
