@@ -116,6 +116,27 @@ impl Library {
         library
     }
 
+    // Only the active show sees bundled books. Store operations use read()
+    // directly so a supplied file can never become a write destination.
+    fn for_show(folder: &Path) -> Self {
+        let mut library = Self::read(folder);
+        if let Some(books) = crate::folders::Folders::discover()
+            .ok()
+            .and_then(|folders| folders.supplied_books())
+        {
+            // add_book keeps the first book by logical name and reports duplicates.
+            let mut left = MAX_TOTAL_BYTES;
+            library.load(
+                &books,
+                MAX_BOOKS,
+                gels::MAX_BYTES,
+                &mut left,
+                Library::add_book,
+            );
+        }
+        library
+    }
+
     /// Read the library of `show`, if it is in another folder than the one that
     /// was read last. Without a show the library is empty. Tells whether this
     /// changed which folder the library is of.
@@ -124,7 +145,7 @@ impl Library {
         if folder == self.folder {
             return false;
         }
-        *self = folder.map(|f| Library::read(&f)).unwrap_or_default();
+        *self = folder.map(|f| Library::for_show(&f)).unwrap_or_default();
         true
     }
 
@@ -132,7 +153,7 @@ impl Library {
     /// to it.
     pub fn reread(&mut self) {
         if let Some(folder) = &self.folder {
-            *self = Library::read(folder);
+            *self = Library::for_show(folder);
         }
     }
 

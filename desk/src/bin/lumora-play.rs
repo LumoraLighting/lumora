@@ -1648,9 +1648,6 @@ fn desk(
     let goes_on = taken.is_some();
     // Those that come with Lumora, and the user's own.
     let folders = Folders::discover()?;
-    if let Err(e) = folders.install_books() {
-        println!("Colour library: {e}");
-    }
     let home = folders.home.clone();
     let home_folder = home.clone();
     let own = Host::own(&home);
@@ -2024,6 +2021,20 @@ fn desk(
                             .and_then(|sheet| sheet),
                         None => runner.fixture_sheet_page(selected, sources, page, 0),
                     },
+                    Call::Features(target) => {
+                        let network = user.is_some();
+                        let job = |r: &mut Runner| r.feature_sheet_job(target, 0);
+                        later = Some((
+                            network,
+                            match user {
+                                Some((name, _, from)) => {
+                                    runner.as_user(&name, &from, false, job).and_then(|job| job)
+                                }
+                                None => job(&mut runner),
+                            },
+                        ));
+                        Ok(Value::Null)
+                    }
                     Call::GroupSheet(list) => {
                         later = group_sheet(&mut runner, user, list, 0);
                         Ok(Value::Null)
