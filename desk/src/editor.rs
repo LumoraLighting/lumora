@@ -398,7 +398,8 @@ fn change_channel(c: &mut library::Channel, what: &str, word: &str) -> Result<()
     Ok(())
 }
 
-/// The kind of an effect as it is in the file, as `effect N new` names it.
+/// The kind of an effect as it is in the file, as `effect N new` names it. No
+/// command makes key frames yet.
 fn kind_of(effect: &serde_json::Value) -> &'static str {
     let kind = &effect["kind"];
     let moves = &kind["Relative"]["moves"];
@@ -408,6 +409,8 @@ fn kind_of(effect: &serde_json::Value) -> &'static str {
         "absolute"
     } else if kind.get("Random").is_some() {
         "random"
+    } else if kind.get("Frames").is_some() {
+        "key frames"
     } else if moves.get("Focus").is_some() {
         "focus"
     } else if moves.get("Colour").is_some() {
@@ -423,7 +426,7 @@ fn properties(kind: &str) -> &'static [&'static str] {
         "step" => &[
             "time", "beats", "master", "order", "run", "seed", "build", "negative",
         ],
-        "absolute" => &[
+        "absolute" | "key frames" => &[
             "time", "beats", "master", "order", "run", "seed", "grouping", "trail",
         ],
         // Each attribute has a cycle of its own, and no order.
