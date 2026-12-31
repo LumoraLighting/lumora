@@ -32,13 +32,17 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Curve {
+    #[default]
     Linear,
     EaseIn,
     EaseOut,
     EaseInOut,
     Snap,
+    /// To the end, and three smaller bounces back from it. Only key frames have
+    /// it: the name is not read, as `lumora/fade.py` does not have it.
+    Bounce,
 }
 
 impl Curve {
@@ -49,6 +53,7 @@ impl Curve {
             Curve::EaseOut => "ease-out",
             Curve::EaseInOut => "ease-in-out",
             Curve::Snap => "snap",
+            Curve::Bounce => "bounce",
         }
     }
 }
@@ -161,6 +166,11 @@ fn value(
     }
     // 0 < x < d < 2^63, so everything below fits in u128.
     let (x, d) = (x as u128, d as u128);
+    if curve == Curve::Bounce {
+        let (num, den) = bounce(x, d);
+        let step = mul_div_round(start.abs_diff(end), num, den) as i64;
+        return Ok(apply(start, end, step));
+    }
     let den = d * d;
     let num = match curve {
         Curve::Linear => {
@@ -177,10 +187,29 @@ fn value(
                 den - 2 * (d - x) * (d - x)
             }
         }
-        Curve::Snap => unreachable!(),
+        Curve::Snap | Curve::Bounce => unreachable!(),
     };
     let step = mul_div_round(start.abs_diff(end), num, den) as i64;
     Ok(apply(start, end, step))
+}
+
+/// How far a bounce is after `x` of `d`, as a fraction. Four parabolas, the
+/// first to the end and the others down from it and back.
+fn bounce(x: u128, d: u128) -> (u128, u128) {
+    // So that 64 * d * d fits.
+    let shift = if d >> 60 == 0 { 0 } else { 3 };
+    let (x, d) = (x >> shift, d >> shift);
+    // In parts of 1 / (8 * d): where it is, where the parabola is lowest and
+    // how high that is.
+    let at = 22 * x;
+    let (low, height) = match at {
+        _ if at < 8 * d => (0, 0),
+        _ if at < 16 * d => (12 * d, 48),
+        _ if at < 20 * d => (18 * d, 60),
+        _ => (21 * d, 63),
+    };
+    let from = at.abs_diff(low);
+    (from * from + height * d * d, 64 * d * d)
 }
 
 fn apply(start: i64, end: i64, step: i64) -> u16 {

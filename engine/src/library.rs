@@ -90,8 +90,36 @@
 //! A change of a channel counts at once, so the light can jump then, but a new
 //! cycle time goes on from the same place.
 //!
-//! # Order, run, grouping and trail
+//! # Key frames
 //!
+//! Each [`Frame`] starts at its part of the round and has its own time until the
+//! next one starts, or the round ends. It fades from where the frame before left
+//! the light to its levels during its part of that time, along its curve, and
+//! then holds. The frame before the first is the last. An attribute without a
+//! level in a frame stays as it was. The size of a frame is how far it goes from
+//! what is under the effect to its levels.
+//!
+//! The rest is as for absolute effects, also that the first turn starts where
+//! the light is.
+//!
+//! [`Layer`]s run at once, each with its frames and its own cycle, offset and
+//! rounds. A round is a turn. Of the layers that have a level for an attribute
+//! of a unit, the last one has it, also when it has ended: then nothing is held,
+//! and the light is as it is without the effect. A [`Run`] of the effect counts
+//! for all layers, and of its cycles and the rounds of a layer the fewer do.
+//! With rounds on one layer, the whole effect starts at its beginning and does
+//! not fall in with others, as with a [`Run`] that ends, so that its layers are
+//! in step on the beat too.
+//!
+//! [`Keys::overlap`] says how the groups share the time of a frame, until the
+//! next one starts. At 100 % each has all of it. At 0 % they have a part each,
+//! one after the other in the [`Order`], so a frame is done for one group before
+//! it starts for the next. In between the parts overlap. A group holds what it
+//! had until its part, and fades for the fade of the frame of that part. This is
+//! on top of [`Trail`]. With [`Trail::Solo`] a group is alone, with all the time.
+//!
+//! # Order, run, grouping and trail
+//!//!
 //! [`Grouping`] puts the places into groups, and [`Trail`] says how far each
 //! group is behind the one before it in the [`Order`]. A cycle of the order
 //! starts with the first turn of the effect.
@@ -121,18 +149,28 @@
 //! ends for all at once. A run starts again when the effect does.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cells;
 use crate::cues::MAX_TIME_US;
 use crate::effects::{random, random_place, SPEED_MASTERS};
+use crate::fade::{fade_value, Curve, MAX_VALUE};
 
 pub const MAX_EFFECTS: usize = 1000;
 pub const MIN_ACTIONS: usize = 2;
 pub const MAX_ACTIONS: usize = 50;
+/// The most frames of a [`Layer`], which has at least 1.
+pub const MAX_FRAMES: usize = MAX_ACTIONS;
+/// The most layers of [`Kind::Frames`], which has at least 1.
+pub const MAX_LAYERS: usize = 8;
+/// 1 in the start and fade of a [`Frame`].
+pub const FRAME_ONE: u16 = 10000;
 /// The most steps of [`Kind::Step`], which has at least 1.
 pub const MAX_STEPS: usize = 100;
 pub const MIN_POINTS: usize = 2;
@@ -250,6 +288,135 @@ pub enum Kind {
     /// By attribute, 1 to [`MAX_LEVELS`]. `dimmer` is also for the dimmers of
     /// cells.
     Random(BTreeMap<String, Channel>),
+    /// Key frames.
+    Frames(Keys),
+}
+
+/// The key frames of [`Kind::Frames`]. One layer that has nothing of its own,
+/// with all overlap, is written as its frames alone, which is also how it was
+/// before there were layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "Written")]
+pub struct Keys {
+    /// 1 to [`MAX_LAYERS`]. A later one goes before an earlier one.
+    pub layers: Vec<Layer>,
+    /// 0 to 100 %.
+    pub overlap: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer {
+    /// 1 to [`MAX_FRAMES`].
+    pub frames: Vec<Frame>,
+    /// How long a round takes, if not as the cycle of the effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<Cycle>,
+    /// How much later each round starts, 0 to 360 degrees of it.
+    #[serde(default)]
+    pub offset: u16,
+    /// How many rounds it runs, at most [`MAX_CYCLES`]. 0 is without end.
+    #[serde(default)]
+    pub rounds: u16,
+}
+
+impl From<Vec<Frame>> for Keys {
+    /// One layer.
+    fn from(frames: Vec<Frame>) -> Keys {
+        let layer = Layer {
+            frames,
+            ..Layer::default()
+        };
+        Keys {
+            layers: vec![layer],
+            overlap: 100,
+        }
+    }
+}
+
+impl Keys {
+    /// Those of all layers, one layer after the other.
+    pub fn frames(&self) -> impl Iterator<Item = &Frame> {
+        self.layers.iter().flat_map(|l| &l.frames)
+    }
+
+    /// As [`Keys::frames`].
+    pub fn frames_mut(&mut self) -> impl Iterator<Item = &mut Frame> {
+        self.layers.iter_mut().flat_map(|l| &mut l.frames)
+    }
+}
+
+/// [`Keys`] as they are written.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Written {
+    Frames(Vec<Frame>),
+    Layers(Layered),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layered {
+    layers: Vec<Layer>,
+    overlap: u8,
+}
+
+/// By hand, so that the error says what is wrong in the frames or the layers,
+/// which an untagged enum does not.
+impl<'de> Deserialize<'de> for Keys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Keys, D::Error> {
+        struct Read;
+        impl<'de> Visitor<'de> for Read {
+            type Value = Keys;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list of frames, or layers with overlap")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Keys, A::Error> {
+                let frames: Vec<Frame> = Vec::deserialize(SeqAccessDeserializer::new(seq))?;
+                Ok(frames.into())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Keys, A::Error> {
+                let read = Layered::deserialize(MapAccessDeserializer::new(map))?;
+                let Layered { layers, overlap } = read;
+                Ok(Keys { layers, overlap })
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+impl From<Keys> for Written {
+    fn from(
+        Keys {
+            mut layers,
+            overlap,
+        }: Keys,
+    ) -> Written {
+        let plain = |l: &Layer| l.cycle.is_none() && l.offset == 0 && l.rounds == 0;
+        match overlap == 100 && layers.len() == 1 && plain(&layers[0]) {
+            true => Written::Frames(layers.swap_remove(0).frames),
+            false => Written::Layers(Layered { layers, overlap }),
+        }
+    }
+}
+
+/// One of a [`Layer`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    /// The part of the round, of [`FRAME_ONE`], that it starts at. The first
+    /// is at 0 and they go upwards.
+    pub start: u16,
+    /// The part of its own time, of [`FRAME_ONE`], that it fades for.
+    pub fade: u16,
+    pub curve: Curve,
+    /// From 0 to 100 %.
+    pub size: u8,
+    /// As [`Action::levels`].
+    pub levels: BTreeMap<String, Level>,
 }
 
 /// How one attribute moves in [`Kind::Random`]. Variances, `ratio`, `attack` and
@@ -788,6 +955,47 @@ fn check_channel(channel: &Channel) -> Result<(), String> {
     Ok(())
 }
 
+fn check_frames(frames: &[Frame], unit_levels: &mut usize) -> Result<(), String> {
+    if !(1..=MAX_FRAMES).contains(&frames.len()) {
+        return Err(format!("it has 1 to {MAX_FRAMES} frames"));
+    }
+    if frames[0].start != 0 || frames.windows(2).any(|f| f[1].start <= f[0].start) {
+        return Err("the first frame starts at 0 and the others after each other".into());
+    }
+    for frame in frames {
+        if frame.start >= FRAME_ONE || frame.fade > FRAME_ONE {
+            return Err("a frame starts and fades within its time".into());
+        }
+        if frame.size > 100 {
+            return Err("the size of a frame is at most 100 %".into());
+        }
+        check_levels(&frame.levels, unit_levels)?;
+    }
+    Ok(())
+}
+
+fn check_keys(keys: &Keys, unit_levels: &mut usize) -> Result<(), String> {
+    if !(1..=MAX_LAYERS).contains(&keys.layers.len()) {
+        return Err(format!("it has 1 to {MAX_LAYERS} layers"));
+    }
+    if keys.overlap > 100 {
+        return Err("overlap is at most 100 %".into());
+    }
+    for layer in &keys.layers {
+        if layer.cycle.is_some_and(|c| !fits_cycle(c)) {
+            return Err("the cycle of a layer cannot be used".into());
+        }
+        if layer.offset > 360 {
+            return Err("an offset is at most 360 degrees".into());
+        }
+        if layer.rounds > MAX_CYCLES {
+            return Err(format!("a layer runs at most {MAX_CYCLES} rounds"));
+        }
+        check_frames(&layer.frames, unit_levels)?;
+    }
+    Ok(())
+}
+
 /// Whether all of them can be played.
 pub fn check(library: &Library) -> Result<(), String> {
     if library.len() > MAX_EFFECTS {
@@ -839,6 +1047,7 @@ pub fn check(library: &Library) -> Result<(), String> {
                 }
             }
             Kind::Relative(relative) => check_relative(relative).map_err(wrong)?,
+            Kind::Frames(keys) => check_keys(keys, &mut unit_levels).map_err(wrong)?,
             Kind::Random(channels) => {
                 if !(1..=MAX_LEVELS).contains(&channels.len()) {
                     return Err(wrong(format!("it has 1 to {MAX_LEVELS} channels")));
@@ -853,11 +1062,17 @@ pub fn check(library: &Library) -> Result<(), String> {
     Ok(())
 }
 
-/// An action that has a level for an attribute. Times are parts of the cycle.
+/// An action or frame that has a level for an attribute. Times are parts of the
+/// cycle.
 #[derive(Debug)]
 struct Move {
     at: f64,
     fade: f64,
+    /// The time of its frame, which overlap shares. 0 for an action.
+    window: f64,
+    curve: Curve,
+    /// How far it goes from what is under the effect to the level, 0 to 1.
+    size: f64,
     level: Level,
 }
 
@@ -885,7 +1100,11 @@ pub(crate) struct Now {
 #[derive(Debug, Clone, Copy, Default)]
 struct Part {
     at: f64,
+    /// How long after `at` the fade to `to` starts, for each place in the order.
+    wait: f64,
     fade: f64,
+    /// The way that the fade to `to` goes.
+    curve: Curve,
     /// Where it fades to, if not staying.
     to: Option<f64>,
     /// How long it stays there before it fades to `off`.
@@ -904,8 +1123,17 @@ impl Part {
     }
 }
 
-/// What an attribute of a unit does, at least one part.
-struct Course<'a>(&'a [Part]);
+/// How far a fade along this curve is after this `part` of its time.
+fn shaped(curve: Curve, part: f64) -> f64 {
+    const ALL: i64 = 1_000_000_000;
+    let at = (part * ALL as f64).round() as i64;
+    let gone = fade_value(0, MAX_VALUE, at, 0, ALL, ALL, curve);
+    gone.map_or(part, |gone| f64::from(gone) / MAX_VALUE as f64)
+}
+
+/// What an attribute of a unit does, at least one part, and the place of its
+/// group in the order, for [`Part::wait`].
+struct Course<'a>(&'a [Part], f64);
 
 impl Course<'_> {
     fn first(&self) -> f64 {
@@ -921,11 +1149,19 @@ impl Course<'_> {
     }
 
     /// Where a fade from `from` is after so much of the cycle.
-    fn gone(from: f64, step: Part, time: f64) -> f64 {
+    fn gone(&self, from: f64, step: Part, time: f64) -> f64 {
+        let time = time - step.wait * self.1;
+        if time < 0.0 {
+            return from;
+        }
         let part = if time < step.fade {
             time / step.fade
         } else {
             1.0
+        };
+        let part = match step.curve {
+            Curve::Linear => part,
+            curve => shaped(curve, part),
         };
         let on = step.to.map_or(from, |to| from + (to - from) * part);
         let since = time - step.fade - step.hold;
@@ -951,9 +1187,9 @@ impl Course<'_> {
             let lasts = self.lasts(i);
             let here = into < lasts || (end && into <= lasts + 1e-9);
             if i + 1 == self.0.len() || here {
-                return Self::gone(x, step, into.max(0.0));
+                return self.gone(x, step, into.max(0.0));
             }
-            x = Self::gone(x, step, lasts);
+            x = self.gone(x, step, lasts);
         }
         x
     }
@@ -980,7 +1216,7 @@ impl Course<'_> {
                 off: step.off.map(|_| 0.0),
                 ..step
             };
-            kept *= Self::gone(1.0, none, time);
+            kept *= self.gone(1.0, none, time);
         }
         (kept, added)
     }
@@ -1020,9 +1256,21 @@ struct Orders {
     order: Order,
     trail: Trail,
     seed: u64,
+    /// How much later the layer starts each round, in cycles.
+    offset: f64,
+    /// The most turns of each group.
+    cycles: u64,
 }
 
 impl Orders {
+    /// The place in this round that [`Part::wait`] counts.
+    fn slot(&self, round: u64) -> f64 {
+        match self.trail {
+            Trail::Solo => 0.0,
+            _ => f64::from(self.position(round)),
+        }
+    }
+
     /// Where the group is in the order of this round.
     fn position(&self, round: u64) -> u32 {
         let (group, last) = (self.group, self.groups - 1);
@@ -1158,11 +1406,23 @@ struct Mixed {
 
 #[derive(Debug)]
 enum Play {
-    /// What each attribute does, in order.
-    Absolute(BTreeMap<String, Vec<Move>>),
+    /// Actions are one layer.
+    Absolute(Vec<ReadyLayer>),
     Step(ReadySteps),
     Relative(Relative),
     Random(BTreeMap<String, Channel>),
+}
+
+/// A [`Layer`], ready to be played.
+#[derive(Debug)]
+struct ReadyLayer {
+    cycle: Cycle,
+    /// In cycles.
+    offset: f64,
+    /// The most rounds.
+    rounds: u64,
+    /// What each attribute does, in order.
+    moves: BTreeMap<String, Vec<Move>>,
 }
 
 /// What is under the effect on another attribute of the unit, by its name.
@@ -1187,6 +1447,8 @@ pub(crate) struct Ready {
     pub(crate) run: Run,
     grouping: Grouping,
     trail: Trail,
+    /// 0 to 1.
+    overlap: f64,
     play: Play,
 }
 
@@ -1221,11 +1483,31 @@ fn target(level: &Level, (unit, cell): (&str, Option<&str>), base: f64) -> Optio
 
 impl Ready {
     fn new(effect: &Effect) -> Ready {
+        let mut overlap = 1.0;
         let play = match &effect.kind {
-            Kind::Absolute(actions) => Play::Absolute(Ready::moves(actions)),
+            Kind::Absolute(actions) => Play::Absolute(vec![ReadyLayer {
+                cycle: effect.cycle,
+                offset: 0.0,
+                rounds: u64::MAX,
+                moves: Ready::actions(actions),
+            }]),
             Kind::Step(steps) => Play::Step(ReadySteps::new(steps, effect.order)),
             Kind::Relative(relative) => Play::Relative(relative.clone()),
             Kind::Random(channels) => Play::Random(channels.clone()),
+            // They are played as actions are, with a curve and size of their own.
+            Kind::Frames(keys) => {
+                overlap = f64::from(keys.overlap) / 100.0;
+                let layers = keys.layers.iter().map(|layer| ReadyLayer {
+                    cycle: layer.cycle.unwrap_or(effect.cycle),
+                    offset: f64::from(layer.offset) / 360.0,
+                    rounds: match layer.rounds {
+                        0 => u64::MAX,
+                        rounds => u64::from(rounds),
+                    },
+                    moves: Ready::frames(&layer.frames),
+                });
+                Play::Absolute(layers.collect())
+            }
         };
         Ready {
             cycle: effect.cycle,
@@ -1234,31 +1516,94 @@ impl Ready {
             run: effect.run,
             grouping: effect.grouping,
             trail: effect.trail,
+            overlap,
             play,
         }
     }
 
-    /// The cycle that the clock of this attribute goes by.
-    pub(crate) fn cycle_of(&self, attribute: &str) -> Cycle {
+    /// The cycle that the clock of this attribute of the unit goes by.
+    pub(crate) fn cycle_of(&self, unit: &str, attribute: &str) -> Cycle {
         let own = match &self.play {
-            Play::Random(channels) => channel_of(channels, attribute),
-            _ => None,
+            Play::Random(channels) => channel_of(channels, attribute).map(|(_, c)| c.cycle),
+            _ => self.layer(unit, attribute).map(|(layer, _)| layer.cycle),
         };
-        own.map_or(self.cycle, |(_, channel)| channel.cycle)
+        own.unwrap_or(self.cycle)
     }
 
-    fn moves(actions: &[Action]) -> BTreeMap<String, Vec<Move>> {
+    /// Whether its run or one of its layers ends. Then all of it starts at the
+    /// beginning, so that the layers are in step with each other.
+    pub(crate) fn ends(&self) -> bool {
+        let rounds = match &self.play {
+            Play::Absolute(layers) => layers.iter().any(|l| l.rounds != u64::MAX),
+            _ => false,
+        };
+        self.run != Run::On || rounds
+    }
+
+    /// The last layer that has the attribute of the unit, and what it does.
+    fn layer(&self, unit: &str, attribute: &str) -> Option<(&ReadyLayer, &[Move])> {
+        let Play::Absolute(layers) = &self.play else {
+            return None;
+        };
+        let cell = cells::split(attribute);
+        // One that does not fit cannot be in the levels.
+        let mut name = [0; MAX_NAME + 1];
+        let id = cell.and_then(|(_, c)| joined(&mut name, unit, '#', c));
+        layers.iter().rev().find_map(|layer| {
+            let moves = layer.moves.get(attribute);
+            let moves = moves.or_else(|| layer.moves.get(cell?.0))?;
+            let has = |m: &Move| target(&m.level, (unit, id), 0.0).is_some();
+            moves.iter().any(has).then_some((layer, moves.as_slice()))
+        })
+    }
+
+    fn actions(actions: &[Action]) -> BTreeMap<String, Vec<Move>> {
         let all: i64 = actions.iter().map(Action::duration_us).sum();
         let part = |us: i64| us as f64 / all.max(1) as f64;
-        let mut attributes: BTreeMap<String, Vec<Move>> = BTreeMap::new();
         let mut at = 0;
-        for action in actions {
-            for (attribute, level) in &action.levels {
+        Ready::moves(actions.iter().map(|action| {
+            let from = part(at);
+            at += action.duration_us();
+            let next = Move {
+                at: from,
+                fade: part(action.fade_us),
+                window: 0.0,
+                curve: Curve::Linear,
+                size: 1.0,
+                level: Level::Background,
+            };
+            (next, &action.levels)
+        }))
+    }
+
+    fn frames(frames: &[Frame]) -> BTreeMap<String, Vec<Move>> {
+        let part = |of: u16| f64::from(of) / f64::from(FRAME_ONE);
+        let ends = frames.iter().skip(1).map(|f| part(f.start)).chain([1.0]);
+        Ready::moves(frames.iter().zip(ends).map(|(frame, end)| {
+            let at = part(frame.start);
+            let next = Move {
+                at,
+                fade: (end - at) * part(frame.fade),
+                window: end - at,
+                curve: frame.curve,
+                size: f64::from(frame.size) / 100.0,
+                level: Level::Background,
+            };
+            (next, &frame.levels)
+        }))
+    }
+
+    /// By attribute, from each and its levels, whose place in it is taken.
+    fn moves<'a>(
+        all: impl Iterator<Item = (Move, &'a BTreeMap<String, Level>)>,
+    ) -> BTreeMap<String, Vec<Move>> {
+        let mut attributes: BTreeMap<String, Vec<Move>> = BTreeMap::new();
+        for (of, levels) in all {
+            for (attribute, level) in levels {
                 let next = Move {
-                    at: part(at),
-                    fade: part(action.fade_us),
                     // The levels of single units are not copied.
                     level: level.clone(),
+                    ..of
                 };
                 match attributes.get_mut(attribute) {
                     Some(moves) => moves.push(next),
@@ -1267,7 +1612,6 @@ impl Ready {
                     }
                 }
             }
-            at += action.duration_us();
         }
         attributes
     }
@@ -1305,14 +1649,29 @@ impl Ready {
                 Seed::Number(n) => u64::from(n),
                 Seed::New => now.seed_us as u64,
             },
+            offset: 0.0,
+            cycles: self.cycles(),
         };
         let start = from.unwrap_or(base);
         match &self.play {
             Play::Absolute(_) => {
-                let found = self.course(name, base, |course| match self.trail {
-                    Trail::Solo => self.solo(&course, orders, now, (base, start)),
-                    _ if self.changes() => self.changing(&course, orders, now, start),
-                    _ => self.steady(&course, orders.behind(0), now, start),
+                // How many share the time of a frame.
+                let sharing = match self.trail {
+                    Trail::Solo => 1,
+                    _ => groups,
+                };
+                let found = self.course(name, base, sharing, |layer, parts| {
+                    let orders = Orders {
+                        offset: layer.offset,
+                        cycles: orders.cycles.min(layer.rounds),
+                        ..orders
+                    };
+                    let course = Course(parts, orders.slot(0));
+                    match self.trail {
+                        Trail::Solo => self.solo(&course, orders, now, (base, start)),
+                        _ if self.changes() => self.changing(&course, orders, now, start),
+                        _ => self.steady(&course, orders, now, start),
+                    }
                 });
                 found.flatten()
             }
@@ -1362,7 +1721,9 @@ impl Ready {
             }
             let part = Part {
                 at: 0.0,
+                wait: 0.0,
                 fade: step.fade,
+                curve: Curve::Linear,
                 to,
                 hold: step.hold,
                 decay: step.decay,
@@ -1417,7 +1778,7 @@ impl Ready {
                 parts = course(round);
             }
         }
-        let own = Course(&parts[..count]);
+        let own = Course(&parts[..count], 0.0);
         let last = parts[count - 1];
         if over && phase - last.at >= last.length() {
             return None;
@@ -1436,7 +1797,7 @@ impl Ready {
             }
             round -= 1;
             let before = course(round);
-            let before = Course(&before[..count]);
+            let before = Course(&before[..count], 0.0);
             let (k, a) = before.part(1.0 - before.first() + next);
             added += kept * a;
             kept *= k;
@@ -1569,12 +1930,12 @@ impl Ready {
     }
 
     /// With the same order in each cycle.
-    fn steady(&self, course: &Course, behind: f64, now: Now, start: f64) -> Option<f64> {
-        let (more, phase) = split(now.phase - behind);
+    fn steady(&self, course: &Course, orders: Orders, now: Now, start: f64) -> Option<f64> {
+        let (more, phase) = split(now.phase - orders.behind(0) - orders.offset);
         let turn = now.turns.checked_add_signed(more);
         // The turn of this attribute, which may start later in the cycle.
         let own = turn.and_then(|t| t.checked_sub(u64::from(phase < course.first())));
-        match own.is_some_and(|t| t >= self.cycles()) {
+        match own.is_some_and(|t| t >= orders.cycles) {
             true => None,
             false => Some(course.turn(start, (turn, phase))),
         }
@@ -1588,14 +1949,14 @@ impl Ready {
         now: Now,
         (base, start): (f64, f64),
     ) -> Option<f64> {
-        let (more, phase) = split(now.phase - course.first());
+        let (more, phase) = split(now.phase - course.first() - orders.offset);
         let whole = now.turns.saturating_add(now.lead);
         let Some(whole) = whole.checked_add_signed(more) else {
             return Some(start);
         };
         let groups = u64::from(orders.groups);
         let (round, slot) = (whole / groups, whole % groups);
-        if round >= self.cycles() {
+        if round >= orders.cycles {
             return None;
         }
         let own = u64::from(orders.position(round));
@@ -1611,7 +1972,7 @@ impl Ready {
     fn pass_now(&self, orders: Orders, now: Now, first: f64) -> PassNow {
         // An order lasts long enough for all groups to start in it.
         let lasts = orders.delay(orders.groups - 1).floor() as u64 + 1;
-        let (more, phase) = split(now.phase - first);
+        let (more, phase) = split(now.phase - first - orders.offset);
         let whole = now.turns.saturating_add(now.lead);
         let Some(whole) = whole.checked_add_signed(more) else {
             return PassNow::Before;
@@ -1638,7 +1999,7 @@ impl Ready {
         // orders. Longer ones do not have the same number of passes each, so
         // there it is the passes that start within that many cycles of the
         // first.
-        let cycles = self.cycles();
+        let cycles = orders.cycles;
         let over = match lasts {
             1 => round >= cycles || (round == cycles - 1 && since >= 1.0),
             _ => {
@@ -1661,6 +2022,9 @@ impl Ready {
             PassNow::Over => return None,
             PassNow::In(passes, gone) => (passes, gone),
         };
+        // The same, with the place of the group in that round.
+        let of = |round| Course(course.0, orders.slot(round));
+        let own = of(passes.round);
         // Where this pass started from: what the passes before made of where
         // the first one did.
         let (mut kept, mut added) = (1.0, 0.0);
@@ -1671,18 +2035,19 @@ impl Ready {
             if passes.start() <= lead || !passes.back() {
                 break start;
             }
-            let (k, a) = course.part(passes.length());
+            let before = of(passes.round);
+            let (k, a) = before.part(passes.length());
             added += kept * a;
             kept *= k;
             back += 1;
             if back == LOOK_BACK || kept * f64::from(u16::MAX) < 0.5 {
-                break course.settled(start);
+                break before.settled(start);
             }
         };
         let x = added + kept * first;
         // After the end it waits there.
         let end = gone >= 1.0;
-        Some(course.pass(x, course.first() + gone.min(1.0), end))
+        Some(own.pass(x, own.first() + gone.min(1.0), end))
     }
 
     /// Where the attribute of this unit is, `phase` (0 to 1) into this `turn`,
@@ -1696,35 +2061,40 @@ impl Ready {
         (base, from): (f64, Option<f64>),
         (turn, phase): (Option<u64>, f64),
     ) -> Option<f64> {
-        self.course((unit, attribute), base, |course| {
-            course.turn(from.unwrap_or(base), (turn, phase))
+        self.course((unit, attribute), base, 1, |_, parts| {
+            Course(parts, 0.0).turn(from.unwrap_or(base), (turn, phase))
         })
     }
 
-    /// Call `with` with what the attribute of the unit does, if anything.
+    /// Call `with` with the layer that has the attribute of the unit and what
+    /// it does, if any, with the time of each frame shared by `sharing` groups.
     fn course<T>(
         &self,
         (unit, attribute): (&str, &str),
         base: f64,
-        with: impl FnOnce(Course) -> T,
+        sharing: u16,
+        with: impl FnOnce(&ReadyLayer, &[Part]) -> T,
     ) -> Option<T> {
-        let Play::Absolute(attributes) = &self.play else {
-            return None;
-        };
-        let cell = cells::split(attribute);
-        let moves = attributes.get(attribute);
-        let moves = moves.or_else(|| attributes.get(cell?.0))?;
-        // One that does not fit cannot be in the levels.
+        let (layer, moves) = self.layer(unit, attribute)?;
         let mut name = [0; MAX_NAME + 1];
+        let cell = cells::split(attribute);
         let cell = cell.and_then(|(_, c)| joined(&mut name, unit, '#', c));
+        // The part of its time that each group has, and how far apart they are.
+        let apart = 1.0 - self.overlap;
+        let each = 1.0 / (1.0 + f64::from(sharing - 1) * apart);
         // Those that this unit has.
         let mut all = [Part::default(); MAX_ACTIONS];
         let mut count = 0;
         let found = moves.iter().filter_map(|m| {
+            let to = target(&m.level, (unit, cell), base)?;
+            // An action has no time of a frame to share.
+            let each = if m.window > 0.0 { each } else { 1.0 };
             Some(Part {
                 at: m.at,
-                fade: m.fade,
-                to: Some(target(&m.level, (unit, cell), base)?),
+                wait: m.window * each * apart,
+                fade: m.fade * each,
+                curve: m.curve,
+                to: Some(base + (to - base) * m.size),
                 ..Part::default()
             })
         });
@@ -1732,7 +2102,7 @@ impl Ready {
             *slot = found;
             count += 1;
         }
-        (count > 0).then(|| with(Course(&all[..count])))
+        (count > 0).then(|| with(layer, &all[..count]))
     }
 }
 

@@ -64,6 +64,14 @@ fn random() -> Value {
     } } }))
 }
 
+/// One key frame, which is at `level` all the time.
+fn frames(level: Value) -> Value {
+    of(json!({ "Frames": [{
+        "start": 0, "fade": 0, "curve": "Linear", "size": 100,
+        "levels": { "dimmer": level },
+    }] }))
+}
+
 /// A cue in which units 1 and 2 play the effect with this engine number.
 fn cues(number: i64) -> Value {
     let mut values = Vec::new();
@@ -1852,4 +1860,118 @@ fn shapes_that_cannot_be_are_refused() {
     // Around, x can go back. 64 points are the most.
     say(&mut r, "effect 2 shape 50,0 -50,0");
     say(&mut r, &format!("effect 1 shape {}", points(64)));
+}
+
+#[test]
+fn key_frames_are_named_as_such_and_have_no_shape() {
+    let mut r = open("[]").unwrap();
+    r.set_effect("Keys", &frames(json!({ "Value": 1 })), 0)
+        .unwrap();
+    let before = r.show();
+    let has = "a key frames effect has no";
+    let all = "It has time, beats, master, order, run, seed, grouping, trail";
+    for (line, error) in [
+        ("effect 1 set shape sine", format!("{has} shape. {all}")),
+        ("effect 1 set scale 50", format!("{has} scale. {all}")),
+        ("effect 1 shape 0,0 100,100", format!("{has} shape")),
+        (
+            "effect 1 action 1 fade 1",
+            "effect 1 Keys is of the kind key frames. action is for the kind absolute".into(),
+        ),
+    ] {
+        assert_eq!(r.command(line, 0).unwrap_err(), error, "{line}");
+    }
+    assert_eq!(r.show(), before);
+    say(&mut r, "effect 1 set trail solo");
+    assert_eq!(effects(&r)[0]["effect"]["trail"], "Solo");
+}
+
+/// As [`frames`], in the second of two layers. The first is only for pan.
+fn layers(level: Value) -> Value {
+    let frame =
+        |levels| json!({ "start": 0, "fade": 0, "curve": "Linear", "size": 100, "levels": levels });
+    of(json!({ "Frames": { "overlap": 100, "layers": [
+        { "frames": [frame(json!({ "pan": { "Value": 1 } }))] },
+        { "frames": [frame(json!({ "dimmer": level }))] },
+    ] } }))
+}
+
+#[test]
+fn layers_go_on_the_selected_units_and_lose_those_that_leave() {
+    let mut r = open("[]").unwrap();
+    let level = json!({ "Units": { ONE: 65535, TWO: 65535 } });
+    r.set_effect("Keys", &layers(level.clone()), 0).unwrap();
+    say(&mut r, "f 1 thru 2");
+    assert_eq!(say(&mut r, "effect 1"), "effect 1 Keys on 2 units");
+    assert_eq!(dimmers(&mut r, 0), [100, 0]);
+    assert_eq!(dimmers(&mut r, 3 * S / 2), [100, 100]);
+    say(&mut r, "unpatch 2");
+    let levels = |r: &Runner| {
+        let kind = &effects(r)[0]["effect"]["kind"];
+        kind["Frames"]["layers"][1]["frames"][0]["levels"]["dimmer"].clone()
+    };
+    assert_eq!(levels(&r), json!({ "Units": { ONE: 65535 } }));
+    say(&mut r, "undo");
+    assert_eq!(levels(&r), level);
+}
+
+#[test]
+fn wrong_key_frames_are_refused_with_what_is_wrong() {
+    let mut r = open("[]").unwrap();
+    let mut effect = frames(json!({ "Value": 1 }));
+    effect["kind"]["Frames"][0]["curve"] = json!("Lin");
+    let error = r.set_effect("Keys", &effect, 0).unwrap_err();
+    assert!(error.contains("unknown variant `Lin`"), "{error}");
+}
+
+#[test]
+fn key_frames_go_on_the_selected_units() {
+    let mut r = open("[]").unwrap();
+    r.set_effect("Keys", &frames(json!({ "Value": 65535 })), 0)
+        .unwrap();
+    say(&mut r, "f 1 thru 2");
+    assert_eq!(say(&mut r, "effect 1"), "effect 1 Keys on 2 units");
+    // The second starts half a cycle after the first.
+    assert_eq!(dimmers(&mut r, 0), [100, 0]);
+    assert_eq!(dimmers(&mut r, 3 * S / 2), [100, 100]);
+}
+
+#[test]
+fn a_unit_that_leaves_the_patch_leaves_the_key_frames() {
+    let mut r = open("[]").unwrap();
+    let level = json!({ "Units": { ONE: 1, TWO: 2 } });
+    r.set_effect("Keys", &frames(level.clone()), 0).unwrap();
+    say(&mut r, "unpatch 2");
+    let levels = |r: &Runner| effects(r)[0]["effect"]["kind"]["Frames"][0]["levels"].clone();
+    assert_eq!(levels(&r)["dimmer"], json!({ "Units": { ONE: 1 } }));
+    say(&mut r, "undo");
+    assert_eq!(levels(&r)["dimmer"], level);
+}
+
+#[test]
+fn levels_of_key_frames_count_to_the_limit_for_single_units() {
+    let mut r = open("[]").unwrap();
+    for line in [
+        "f 1",
+        "dimmer 20",
+        "f 2",
+        "dimmer 60",
+        "preset Low",
+        "clear",
+    ] {
+        say(&mut r, line);
+    }
+    // The preset is a level for each of the 24 units in the patch. Without the
+    // key frames there is just room for it.
+    full(&mut r, 24);
+    r.set_effect("Keys", &layers(json!({ "Units": { ONE: 1 } })), 0)
+        .unwrap();
+    let before = r.show();
+    let preset = absolute(json!({ "Preset": "preset-1" }));
+    let error = r.set_effect("Low", &preset, 0).unwrap_err();
+    assert!(
+        error.starts_with("there are at most 500000 levels"),
+        "{error}"
+    );
+    assert_eq!(r.show(), before);
 }
