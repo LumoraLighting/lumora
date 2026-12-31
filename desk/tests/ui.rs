@@ -2629,3 +2629,76 @@ fn features_give_a_row_to_a_fixture_with_nothing_in_the_groups() {
     );
     assert_eq!(row["features"], json!({}));
 }
+
+#[test]
+fn features_say_down_where_a_cue_lets_a_level_go_and_its_effect_goes_on() {
+    let mut r = empty();
+    // List 1 has nothing to do with the dimmer.
+    run(
+        &mut r,
+        0,
+        &["f 1", "pan 20", "Store Cue 1", "clear", "list 2 Two"],
+    );
+    let lines = ["f 1", "dimmer 100", "wave dimmer 50"];
+    run(&mut r, 0, &lines);
+    run(&mut r, 0, &["Store Cue 1", "Store Cue 2", "clear", "f 1"]);
+    run(&mut r, 0, &["in 2 dimmer release", "g 1", "g 2"]);
+    run(&mut r, LATER, &["g 2"]);
+    let cue = r.feature_sheet_job(Some((2, "2".into())), 0).unwrap()().unwrap();
+    let dimmer = &cue["rows"][0]["features"]["dimmer"]["values"]["dimmer"];
+    assert_eq!(dimmer["status"], "down");
+    run(&mut r, LATER, &["list 1"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    let said = (&dimmer["status"], &dimmer["changed"]);
+    assert_eq!(said, (&json!("down"), &json!(true)));
+}
+
+#[test]
+fn features_keep_to_the_list_that_has_a_value_where_another_let_it_go() {
+    let mut r = two_lists("latest", [80, 80], [Some(30), None]);
+    after(&mut r, &["g 2", "g 1", "g 2"], 0);
+    let dimmer = now(&r, "dimmer", "dimmer", 5 * LATER);
+    // List 1 holds it, and what was there before is its own.
+    assert_eq!(dimmer["before"], 0);
+    after(&mut r, &["g 1"], 5 * LATER);
+    let dimmer = now(&r, "dimmer", "dimmer", 8 * LATER);
+    assert_eq!(
+        (&dimmer["before"], &dimmer["changed"]),
+        (&json!(52428), &json!(false))
+    );
+}
+
+#[test]
+fn features_say_down_where_a_cue_lets_an_effect_go_and_leaves_the_level() {
+    // A show from a file can let go of the values of an effect alone.
+    let cue = |number: &str, values: [Value; 2]| {
+        let changes: Vec<Value> = ["dimmer.amount", "dimmer.to"]
+            .iter()
+            .zip(values)
+            .map(|(a, v)| json!({"fixture": "iforte-ltx-01", "attribute": a, "value": v}))
+            .collect();
+        json!({"block": false, "changes": changes, "id": format!("cue-{number}"),
+            "number": number})
+    };
+    let cues = json!([
+        cue("1", [json!(65535), json!(65535)]),
+        cue("2", [Value::Null, Value::Null])
+    ]);
+    let mut r = Runner::load(PATCH, FIXTURES, PROFILE, &cues.to_string(), 0).unwrap();
+    run(&mut r, 0, &["g 1"]);
+    run(&mut r, LATER, &["g 1"]);
+    assert_eq!(cue_says(&r, "2", "dimmer", "dimmer"), ("down".into(), true));
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(
+        (&dimmer["status"], &dimmer["changed"]),
+        (&json!("down"), &json!(true))
+    );
+}
+
+#[test]
+fn features_name_the_group_with_the_lowest_number_of_two_of_a_size() {
+    let mut r = empty();
+    // Made in the other order.
+    run(&mut r, 0, &["f 1", "Store Group 10", "Store Group 2"]);
+    assert_eq!(features(&r, None)["rows"][0]["group"], "Group 2");
+}

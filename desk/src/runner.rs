@@ -9057,12 +9057,23 @@ impl Spot<'_> {
             Some(change)
         };
         let moved = |c: &Change| c.level.is_ne();
-        let value = of(base);
+        // One that nothing has any more was let go by a cue, though its
+        // effect or offset may go on.
+        let let_go = || {
+            let gone = |s: &&CueChange| {
+                s.before.contains_key(&self.key) && !s.then.contains_key(&self.key)
+            };
+            stages.iter().find(gone).map(|s| self.change(s))
+        };
+        let value = match base {
+            Some(_) => of(base),
+            None => let_go(),
+        };
         let level = [base, offset]
             .into_iter()
             .filter_map(|h| Some((h?.at, of(h)?)));
         let level = level.filter(|(_, c)| moved(c)).max_by_key(|(at, _)| *at);
-        let level = level.map(|(_, c)| c);
+        let level = level.map(|(_, c)| c).or(value.filter(moved));
         let effect = of(amount);
         let mut decides = level.or(effect.filter(|c| c.changed)).or(value);
         let mut way = level.map_or(effect.map(|c| c.size), |c| Some(c.level));
