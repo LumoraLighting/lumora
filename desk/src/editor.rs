@@ -137,7 +137,7 @@ fn attributes_of(effect: &library::Effect) -> BTreeSet<String> {
             library::Moves::Colour { .. } => vec!["cyan", "magenta", "yellow"],
         },
         library::Kind::Random(channels) => names(channels).collect(),
-        library::Kind::Frames(frames) => frames.iter().flat_map(|f| names(&f.levels)).collect(),
+        library::Kind::Frames(keys) => keys.frames().flat_map(|f| names(&f.levels)).collect(),
     };
     found.into_iter().map(str::to_string).collect()
 }
@@ -7766,7 +7766,7 @@ impl Editor {
         };
         match &effect.kind {
             library::Kind::Absolute(actions) => actions.iter().any(|a| has(&a.levels)),
-            library::Kind::Frames(frames) => frames.iter().any(|f| has(&f.levels)),
+            library::Kind::Frames(keys) => keys.frames().any(|f| has(&f.levels)),
             library::Kind::Step(steps) => steps
                 .steps
                 .iter()
