@@ -116,8 +116,7 @@ impl Library {
         library
     }
 
-    // Only the active show sees bundled books. Store operations use read()
-    // directly so a supplied file can never become a write destination.
+    // Reading and editing must agree about which book owns each name.
     fn for_show(folder: &Path) -> Self {
         let mut library = Self::read(folder);
         if let Some(books) = crate::folders::Folders::discover()
@@ -375,10 +374,16 @@ pub fn store_gel(
     change: impl FnOnce(Option<&Book>) -> Result<Book, String>,
 ) -> Result<PathBuf, String> {
     let books = plain_folder(folder, BOOKS)?;
-    let library = Library::read(folder);
+    let library = Library::for_show(folder);
     library.all_read(&books)?;
     let old = library.book(name);
     let file = library.files.get(&compared(name));
+    // Even a bundled book marked as own must never be written or shadowed.
+    if file.is_some_and(|path| path.parent() != Some(books.as_path())) {
+        return Err(format!(
+            "{name} is not one of your own books, so it is not written"
+        ));
+    }
     let new = change(old)?;
     let same = |bytes: &[u8]| Book::read(bytes).ok().as_ref() == old;
     let kind = (MAX_BOOKS, gels::MAX_BYTES);

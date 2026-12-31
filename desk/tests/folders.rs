@@ -305,3 +305,30 @@ fn program_lists_bundled_plugin() {
     });
     assert!(out.contains("fixture: off"), "{out}");
 }
+
+#[test]
+fn supplied_books_cannot_be_shadowed_by_save_or_import() {
+    for (case, beside) in [("protected-home", false), ("protected-show", true)] {
+        let commands = concat!(
+            "gel save Examples 1\n",
+            "gel import Examples 9 t.csv Nine\n",
+            "gel import Examples EX1 t.csv\n",
+            "gel import! Examples EX1 t.csv\n",
+            "gel check Examples EX1"
+        );
+        let out = run_bundle(case, commands, |tmp, _, _| {
+            if beside {
+                fs::create_dir_all(tmp.join("colour")).unwrap();
+            }
+            let mut curve = String::from("wavelength (nm),transmission (0-1)\n");
+            for nm in (380..=780).step_by(5) {
+                curve.push_str(&format!("{nm},0.5\n"));
+            }
+            fs::write(tmp.join("other/t.csv"), curve).unwrap();
+        });
+        assert_eq!(out.matches("not one of your own books").count(), 4, "{out}");
+        assert!(out.contains("EX1 Example red"), "{out}");
+        let again = run_bundle(case, "gel check Examples EX1", |_, _, _| {});
+        assert!(again.contains("EX1 Example red"), "{again}");
+    }
+}
