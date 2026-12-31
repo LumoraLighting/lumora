@@ -894,3 +894,18 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .fixture-name button[aria-pressed=true], #pages [aria-current] { background: var(--chosen); color: var(--on-next); }
 .fixture-sheet-grid th, .sheet .head { background: var(--heading); }
 .part:has(> .ask) > h2 { padding-right: 56px; }
+
+#output-status { white-space: nowrap; border: 1px solid var(--line) }
+#output-status.live { background: var(--go); color: var(--on-go) }
+#output-sheet { width: min(520px, 96vw); background: var(--panel); color: var(--text); border: 1px solid var(--line); padding: 0; margin: auto }
+#output-sheet::backdrop { background: var(--dark); opacity: .7 }
+#output-sheet header, #output-choice label { display: flex; justify-content: space-between; align-items: center; gap: var(--gap) }
+#output-sheet header { background: var(--heading); padding: var(--gap) var(--pad) }
+#output-choice { display: grid; gap: 8px; padding: 10px }
+#output-choice select { width: 70%; background: var(--well); color: var(--text) }
+#output-choice table { width: 100%; text-align: left; border-collapse: collapse }
+#output-choice :is(td, th) { padding: var(--gap); border: 1px solid var(--line) }
+#output-choice th, #output-mac { color: var(--muted) }
+#output-reason { white-space: pre-line; overflow-wrap: anywhere }
+#output-reason.problem { color: var(--held) }
+#output-confirm { color: var(--on-next); background: var(--next) }

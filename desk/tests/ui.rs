@@ -1311,3 +1311,63 @@ fn canvas_selected_is_yellow() {
         }
     }
 }
+
+/// Only the browser response is simulated. Never forward output commands
+/// to the test rig, even on a host with a real lighting network.
+#[test]
+#[ignore = "requires Playwright and Chromium"]
+fn output_sheet_dry_run() {
+    let (_program, port, _lines) = program_with_page();
+    let script = r#"
+const {chromium}=require('playwright');
+const assert=require('node:assert/strict');
+(async()=>{
+ const browser=await chromium.launch({executablePath:process.env.CHROME_PATH});
+ try {
+  const page=await browser.newPage({viewport:{width:1440,height:900}});
+  page.setDefaultTimeout(7500);
+  const commands=[];
+  let live=false, available=true, count=0;
+  const url=process.env.DESK_URL;
+  const data=await (await page.request.get(url+'state')).json();
+  assert.equal(data.sending,false);
+  await page.route('**/state?since=*',route=>{
+    data.sending=live;
+    data.timecode.cards=available?[{address:'127.0.0.1',name:'Loopback'}]:[];
+    data.networks=live?{list:[{address:'127.0.0.1',sends:true}]}:null;
+    return route.fulfill({json:{whole:data,count:++count}});
+  });
+  await page.route('**/command',route=>{
+    const line=route.request().postDataJSON().lines[0];
+    commands.push(line);
+    if(line==='yes') live=!live;
+    return route.fulfill({json:{reply:'Test output on 127.0.0.1'}});
+  });
+  await page.goto(url+'canvas');
+  const status=page.locator('#output-status'), first=page.locator('#output-first-card');
+  await status.click();
+  await first.selectOption('127.0.0.1');
+  await page.locator('#output-review').click();
+  assert.deepEqual(commands,['send 127.0.0.1']);
+  await page.getByText('Start sending',{exact:true}).click();
+  await page.getByText('Sending 127.0.0.1',{exact:true}).waitFor();
+  await status.press('Enter');
+  await page.locator('#output-review').press('Enter');
+  await page.getByRole('button',{name:'Stop sending',exact:true}).press('Enter');
+  await page.getByRole('button',{name:'Not sending',exact:true}).waitFor().catch(async e=>{console.log(commands, await page.locator('#output-sheet').innerText());throw e});
+  assert.deepEqual(commands,['send 127.0.0.1','yes','send off','yes']);
+  await status.press('Enter');
+  available=false;
+  await page.getByText(/No active IPv4 card/).waitFor();
+  assert(await page.locator('#output-review').isDisabled());
+  assert.equal((await (await page.request.get(url+'state')).json()).sending,false);
+ }finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#;
+    assert!(Command::new("node")
+        .env("DESK_URL", format!("http://127.0.0.1:{port}/"))
+        .args(["-e", script])
+        .status()
+        .unwrap()
+        .success());
+}

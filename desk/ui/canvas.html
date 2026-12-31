@@ -35,6 +35,7 @@
   <nav id="menus" aria-label="Menus"></nav>
   <p id="file"></p>
   <div class="end">
+    <button id="output-status" aria-haspopup="dialog" disabled>Checking output…</button>
     <button id="undo-canvas" hidden>Undo</button>
     <button id="following" hidden></button>
     <button id="clocking" hidden></button>
@@ -115,5 +116,17 @@
   <div id="zoom"></div>
 </div>
 <main id="view"><div id="world"></div></main>
+<dialog id="output-sheet" aria-labelledby="output-title">
+  <header><strong id="output-title">Light output</strong><button id="output-close">Close</button></header>
+  <form id="output-choice">
+    <label>First card <select id="output-first-card" required></select></label>
+    <label>Second card <select id="output-second-card"></select></label>
+    <table><thead><tr><th>Universes</th><th>Destination</th></tr></thead><tbody id="output-routes"></tbody></table>
+    <p id="output-reason" role="status"></p>
+    <p id="output-mac" hidden>On a Mac, check that Lumora is allowed in System Settings → Privacy &amp; Security → Local Network.</p>
+    <button id="output-review">Review output</button>
+    <button id="output-confirm" type="button" hidden>Start sending</button>
+  </form>
+</dialog>
 </body>
 </html>

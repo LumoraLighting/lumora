@@ -86,7 +86,11 @@ async function output() {
   try {
     const state = await (await fetch("/state")).json();
     if (typeof state.sending !== "boolean") throw Error();
-    label.textContent = state.sending ? "Sending" : "Not sending · No light is being sent";
+    const cards = state.networks?.list.filter(n => n.sends).map(n => n.address) ?? [];
+    const link = label.querySelector("a") || document.createElement("a");
+    link.href = "/canvas#output";
+    link.textContent = state.sending ? "Sending " + cards.join(", ") : "Not sending · No light is being sent";
+    if (!link.isConnected) label.replaceChildren(link);
     label.classList.toggle("live", state.sending);
   } catch { label.textContent = "Output unknown"; }
 }
