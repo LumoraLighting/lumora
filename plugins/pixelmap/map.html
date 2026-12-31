@@ -195,7 +195,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       width:1024,height:1024,seconds:86400,crop:[3840,2160,3840,2160],loop:false,paused:false};
     const larger=(key,value)=>{more[key]=JSON.stringify(movieSettings[key]??"").length>JSON.stringify(value).length?movieSettings[key]:value;};
     if(input==="file")larger("_session_video",command);
-    if(input==="multiple")sourceNames().slice(0,4).forEach((name,slot)=>larger("_session_movie_"+slot,{token:HEX,name,command}));
+    if(input==="multiple")sourceNames().forEach((name,slot)=>larger("_session_movie_"+slot,{token:HEX,name,command}));
     if(shows?.geometry?.required)more._session_geometry={token:HEX,publisher:HEX,seq:LAST,places:shows.geometry.ids.map(id=>[id,-100000.000001,-100000.000001,-100000.000001])};
     if(shows?.tracking?.required)more._session_tracking={token:HEX,port:65535,protocol:"natnet",version:"3.1",interface:"255.255.255.255",sender:"255.255.255.255",group:"255.255.255.255"};
     return more;

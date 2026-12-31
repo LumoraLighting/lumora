@@ -274,6 +274,55 @@ class DistributionTests(unittest.TestCase):
 
 
 class FileMappingTests(unittest.TestCase):
+    MAPPING = {"strips":[{"targets":[{"id":"s"}]}],"layers":[LAYERS[0]]}
+
+    def test_only_a_whole_reference_to_a_good_file_is_read(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LUMORA_PIXEL_MEDIA=folder):
+            def put(data):
+                digest = hashlib.sha256(data).hexdigest()
+                (Path(folder)/f"pixelmap-{digest}.json").write_bytes(data)
+                return {"pixel_file":digest}
+            good = put(json.dumps(self.MAPPING).encode())
+            self.assertEqual(p.resolve_mapping({"mapping":good})["mapping"],self.MAPPING)
+            more = {"mapping":dict(good,strips=[])}
+            self.assertEqual(p.resolve_mapping(more),more)
+            # Put there by hand: the right name is not enough.
+            bad = [json.dumps(dict(self.MAPPING,extra=1)).encode(),
+                   b'{"strips":[],"layers":[],"loss":NaN}', b"[" * 100000]
+            for data in bad:
+                self.assertIsNone(p.resolve_mapping({"mapping":put(data)})["mapping"],data[:40])
+            with patch.object(p,"read_mapping",side_effect=OSError("unreadable")):
+                self.assertIsNone(p.resolve_mapping({"mapping":good})["mapping"])
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":put(bad[0])}),[],0)
+            self.assertIn("LUMORA_PIXEL_MEDIA",status["error"])
+            with self.assertRaisesRegex(ValueError,"reference"):
+                p.media_file("../draft")
+            with patch.dict(os.environ, LUMORA_PIXEL_MEDIA=os.path.relpath(folder)):
+                with self.assertRaisesRegex(ValueError,"absolute"):
+                    p.media_file(good["pixel_file"])
+
+    def test_store_mapping_command_says_what_is_wrong(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def store(path):
+                return subprocess.run([sys.executable,str(ROOT/"plugins/pixelmap/pixelmap.py"),
+                                       "--store-mapping",str(path)],capture_output=True,text=True,
+                                      env={**os.environ,"LUMORA_PIXEL_MEDIA":folder},timeout=30)
+            source = Path(folder)/"draft.json"
+            missing = store(source)
+            self.assertEqual(missing.returncode,1)
+            self.assertEqual(missing.stderr.strip(),f"No mapping file at {source}")
+            for data in (dict(self.MAPPING,extra=1), dict(self.MAPPING,loss=float("nan"))):
+                source.write_text(json.dumps(data))
+                refused = store(source)
+                self.assertEqual(refused.returncode,1,refused.stdout)
+                self.assertNotIn("Traceback",refused.stderr)
+            source.write_text(json.dumps(self.MAPPING))
+            stored = store(source)
+            self.assertEqual(stored.returncode,0,stored.stderr)
+            self.assertEqual(list(json.loads(stored.stdout)),["pixel_file"])
+            self.assertEqual(len(list(Path(folder).glob("pixelmap-*.json"))),1)
+
     def test_main_sends_only_changes_and_says_when_the_map_is_agreed(self):
         # With an agreed map the step builds no JSON message, so main must
         # decide from the values whether there is something to send.
@@ -305,17 +354,52 @@ class FileMappingTests(unittest.TestCase):
         settings = {"mapping":{"strips":[],"layers":[]},"_file_source":"0"*64}
         self.assertEqual(p.resolve_mapping(settings),{"mapping":settings["mapping"]})
 
-    def test_benchmark_names_the_slow_part(self):
-        import contextlib, importlib.util, io
+    def benchmark(self):
+        import importlib.util
         spec = importlib.util.spec_from_file_location("pixelmap_benchmark",ROOT/"tools/pixelmap-benchmark.py")
         benchmark = importlib.util.module_from_spec(spec)
         with patch.object(sys,"path",list(sys.path)):
             spec.loader.exec_module(benchmark)
+        return benchmark
+
+    def test_benchmark_names_the_slow_part(self):
+        import contextlib, io
+        benchmark = self.benchmark()
+        def run(convert, encode):
+            # Three clock readings a frame; the two warm-up frames are very slow.
+            readings, at = [], 0.
+            for frame in range(22):
+                first = 900 if frame < 2 else convert+frame-2
+                second = 900 if frame < 2 else encode
+                readings += [at, at+first/1000, at+(first+second)/1000]
+                at += 10
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                 patch.object(benchmark.time,"perf_counter",side_effect=readings):
+                benchmark.scale(20,(64,))
+            return out.getvalue()
+        slow = run(40,1)
+        self.assertIn("64 dense RGBW, 1 codec block(s)",slow)
+        self.assertIn("convert median 49.50 ms p95 58.00 ms",slow)
+        self.assertIn("encode median 1.00 ms p95 1.00 ms",slow)
+        self.assertIn("total median 50.50 ms p95 59.00 ms",slow)
+        self.assertIn("convert takes the most time; median host time is over",slow)
+        self.assertIn("encode takes the most time; median host time is within",run(1,15))
+
+    def test_benchmark_measures_whole_frames_above_one_codec_block(self):
+        import contextlib, io
+        benchmark = self.benchmark()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            benchmark.scale(10,(64,))
-        for text in ("64 dense RGBW","convert median","encode median","p95","takes the most time"):
-            self.assertIn(text,out.getvalue())
+            benchmark.scale(10,(4097,))
+        self.assertIn("4097 dense RGBW, 2 codec block(s)",out.getvalue())
+        with patch.object(benchmark,"render",return_value=({},[])):
+            with self.assertRaisesRegex(RuntimeError,"partial RGBW frame"):
+                benchmark.scale(10,(64,))
+        with patch.object(sys,"argv",["pixelmap-benchmark.py","--scale","--frames","30"]), \
+             patch.object(benchmark,"scale") as scale:
+            benchmark.main()
+        scale.assert_called_once_with(30)
 
     def test_status_tells_the_page_what_the_file_holds(self):
         rig = [{"number":1,"id":"s","kind":"LED","attributes":["red_led","green_led","blue_led"]}]

@@ -113,7 +113,7 @@ async function inputsAndSettings({page,add,sent,holds,token}){
   const later={
     browser:[mapping,source("browser"),{_session_frame:{token,publisher:token,seq:9,raster:{width:16,height:16,rgba:"A".repeat(1368)}}}],
     tcp:[mapping,source("tcp"),{_session_media_receiver:{token,port:9463}}],
-    file:[mapping,source("file"),{_session_video:command("/"+"p".repeat(99))}],
+    file:[mapping,source("file"),{_session_video:command("/"+"p".repeat(127))}],
     multiple:[{...mapping,layers:names.map(name=>({kind:"stream",source:name}))},source("multiple"),
       Object.fromEntries(names.map((name,i)=>["_session_movie_"+i,{token,name,command:command("/"+"p".repeat(99))}]))],
     placements:[mapping,{source:{required:false},geometry:{required:true,token,ids:["pixel-one","pixel-two"]}},
@@ -132,8 +132,40 @@ async function inputsAndSettings({page,add,sent,holds,token}){
       if(connects)await page.locator("#stopWorkers").click();
     }
   }
+  // Nothing but the arm is still to be sent.
+  for(const [size,connects] of [[8192-bytes({_session_workers:workers})-20,false],[8192-bytes({_session_workers:workers})-100,true]]){
+    await add(16);
+    await feed(padded({mapping},size),{source:{required:false}});
+    await page.locator("#startWorkers").click();
+    assert.equal((await sent(page)).length,connects?1:0,"arm "+size);
+    if(connects)await page.locator("#stopWorkers").click();
+  }
+  // A command that is already there is counted as it is if it is the longer one,
+  // and a short one does not take the room of the longest path.
+  const long=command("/"+"p".repeat(999)),short=command("/a");
+  const multi={...mapping,stream_input:"multiple",layers:[{kind:"stream",source:"front"}]};
+  for(const [input,applied,current] of [["file",mapping,{_session_video:long}],
+      ["multiple",multi,{_session_movie_0:{token,name:"front",command:long}}],
+      ["file",mapping,{_session_video:short}]]){
+    const settings={mapping:applied,...current};
+    // With the long one there is 20 bytes too little for the arm, and with the
+    // short one there is room for it, but not for a long path.
+    const size=8192-bytes({_session_workers:workers})-(current._session_video===short?200:20);
+    await add(16);
+    await feed(padded(settings,size),source(input));
+    await page.locator("#startWorkers").click();
+    assert.equal((await sent(page)).length,0,"current command, "+input+" "+size);
+    assert.match(await page.locator("#message").textContent(),/a 128-character path for each source.*--store-mapping/);
+  }
+  // A mapping that is already in a file is not told to go there.
+  await add(16);
+  await feed(padded({mapping:{pixel_file:"d".repeat(64)}},8000),{source:{required:false}});
+  await page.locator("#startWorkers").click();
+  const message=await page.locator("#message").textContent();
+  assert.match(message,/would\. Use fewer workers\.$/);assert.doesNotMatch(message,/128-character/);
   // Play: 8192 bytes go, one more is refused and releases the output.
   await page.getByText("Local video source",{exact:true}).click();
+  await feed({mapping},source("file"));
   await page.locator("#moviePath").fill("/synthetic/\u00e4.webm");
   const play=async(size)=>{
     await feed(padded({mapping,_session_arm:token},size),source("file"));
@@ -167,9 +199,55 @@ async function inputsAndSettings({page,add,sent,holds,token}){
   await page.getByRole("button",{name:"Resume"}).click();
   assert.deepEqual(await page.evaluate(()=>window.sets),[]);
   assert.equal(await page.locator("#moviePause").textContent(),"Resume");
+  assert.doesNotMatch(await page.locator("#message").textContent(),/Output released/);
   await feed({mapping,_session_video:paused},source("file"));
   await page.getByRole("button",{name:"Resume"}).click();
   assert.equal((await page.evaluate(()=>window.sets))[0]._session_video.paused,false,"Resume again resumes");
+  // Stop goes however full the settings are.
+  await feed(padded({mapping},8300),source("file"));
+  await page.locator("#movieStop").click();
+  assert.equal((await page.evaluate(()=>window.sets))[0]._session_video,null);
+  // A new file takes the button back to Pause.
+  const started=(await play(2000))[0]._session_video;
+  await feed({mapping,_session_video:started},source("file"));
+  await page.getByRole("button",{name:"Pause"}).click();
+  assert.equal(await page.locator("#moviePause").textContent(),"Resume");
+  await play(2000);
+  assert.equal(await page.locator("#moviePause").textContent(),"Pause","a new file is not paused");
+}
+// What the page does with a reference in its editor.
+async function fileInEditor(page,token){
+  const reference={pixel_file:"d".repeat(64)},inline={renderer:"cpu",strips:[],layers:[]};
+  const feed=(settings,file)=>page.evaluate(([settings,file,token])=>window.feed({settings,shows:{pixels:1,preview:[],arm:token,file,
+    rig:[{id:"u",number:1,kind:"k",whole:true,cells:[1,2]}],distributed:{required:false},source:{required:false}}}),[settings,file,token]);
+  const value=id=>page.locator("#"+id).inputValue(),disabled=()=>Promise.all(["renderer","movieLoss","streamInput"].map(id=>page.locator("#"+id).isDisabled()));
+  await feed({mapping:reference},{pixel_file:"e".repeat(64),renderer:"distributed",stream_input:"tcp",loss:"layer",axes:[3,2,1],offset:[4,5,6]});
+  assert.deepEqual([await value("renderer"),await value("streamInput"),await value("movieLoss"),await value("trackerAxes")],
+    ["cpu","browser","all","1,2,3"],"what another file holds is not shown");
+  assert.deepEqual(await disabled(),[true,true,true]);
+  assert.match(await page.locator("#workerDraftStatus").textContent(),/–16 paired workers/);
+  // Every tool that edits the draft says that a file is not edited here.
+  const edits={trackerTransform:"click",bindMarker:"click",unbindMarker:"click",movieLoss:"change",streamInput:"change",
+    renderer:"change",addStream:"click",append:"click",byDensity:"click",addShader:"click",zoneAdd:"click",addText:"click",calibration:"file"};
+  const before=await value("mapping");
+  for(const [id,how] of Object.entries(edits)){
+    await page.evaluate(()=>{document.getElementById("message").textContent="";document.getElementById("textLayer").value="A";});
+    if(how==="file")await page.locator("#"+id).setInputFiles({name:"c.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({types:{k:{spectra:{}}}}))});
+    else await page.evaluate(([id,how])=>document.getElementById(id)["on"+how](),[id,how]);
+    await eventually(async()=>/kept in a file/.test(await page.locator("#message").textContent()),id+" on a reference");
+    assert.equal(await value("mapping"),before,id);
+  }
+  // A draft that is being written is not put back by news about the file.
+  await page.locator("#mapping").fill(JSON.stringify(inline));
+  assert.deepEqual(await disabled(),[false,false,false]);
+  await feed({mapping:reference},null);
+  assert.deepEqual(await disabled(),[false,false,false]);
+  await page.locator("#mapping").fill(JSON.stringify(reference));
+  assert.deepEqual(await disabled(),[true,true,true]);
+  await page.locator("#mapping").fill(JSON.stringify({...inline,types:{padding:"x".repeat(7600)}}));
+  await page.evaluate(()=>document.getElementById("addShader").onclick());
+  assert.match(await page.locator("#message").textContent(),/exceeds .* bytes.*pixelmap\.py --store-mapping/);
+  await page.close();
 }
 // The pages alone, with a made-up desk, then what they send against the real one.
 async function workersAndSettings(browser,{send,state,base,errors,mapping}){
@@ -220,6 +298,7 @@ async function workersAndSettings(browser,{send,state,base,errors,mapping}){
   await page.locator("#stopWorkers").click();
   await inputsAndSettings({page,add,sent,holds,token});
   await page.close();
+  await fileInEditor(await open("map.html"),token);
   const nodes=await open("nodes.html");
   await nodes.evaluate(reference=>window.feed({settings:{mapping:reference},tempo:120}),reference);
   assert.match(await nodes.locator("#error").textContent(),/kept in a file/);

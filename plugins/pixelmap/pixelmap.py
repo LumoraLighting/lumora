@@ -467,6 +467,8 @@ def decode_mapping(data):
 
 
 def store_mapping(source):
+    if not source.is_file():
+        raise ValueError(f"No mapping file at {source}")
     data = read_mapping(source)
     decode_mapping(data)
     digest = hashlib.sha256(data).hexdigest()
@@ -1790,7 +1792,7 @@ def main():
             if now >= next_show:
                 engine.say({"Show": status})
                 next_show = now + .25
-            time.sleep(max(0., .025 - (time.monotonic() - start - now)))
+            time.sleep(.025)
     except KeyboardInterrupt:
         pass
     finally:
