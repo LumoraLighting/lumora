@@ -1,0 +1,63 @@
+name: Mac app
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  # Exercise this workflow before it can be dispatched on the default branch.
+  pull_request:
+    paths:
+      - '.github/workflows/mac-app.yml'
+      - 'tools/mac/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build, mount and try the installed app without sending light
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          version=$(plutil -extract CFBundleShortVersionString raw tools/mac/Info.plist)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          bash tools/mac/smoke.sh --build
+          mkdir package
+          cp target/mac/Lumora-*.dmg target/mac/Lumora-*.dmg.sha256 LICENCES.md target/mac/cache/ffmpeg-*.tar.xz package/
+          (cd package && shasum -a 256 -c ./*.sha256)
+          printf 'Draft release v%s would contain:\n' "$version"
+          ls -1 package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Lumora-Mac
+          path: package/
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Lumora-Mac
+          path: package
+      - name: Leave publication to the maintainer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "Lumora $GITHUB_REF_NAME" \
+            --notes "Mac with Apple silicon. See INSTALL.md for opening Lumora the first time." \
+            package/*.dmg package/*.sha256 package/LICENCES.md package/ffmpeg-*.tar.xz
