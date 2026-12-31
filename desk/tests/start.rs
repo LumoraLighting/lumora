@@ -109,3 +109,87 @@ fn one_page_without_stdin_and_orderly_shutdown() {
     }
     fs::remove_dir_all(home).unwrap();
 }
+
+/// Run with Playwright available to node and CHROME_PATH set if needed.
+#[test]
+#[ignore = "requires Playwright and Chromium"]
+fn browser_start_page() {
+    let check = r#"
+const {chromium}=require('playwright');
+const fs=require('node:fs'), path=require('node:path');
+const {spawn}=require('node:child_process');
+const {once}=require('node:events');
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+(async()=>{
+ const root=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'Lumora shows '));
+ const home=path.join(root,'.lumora'), folder=path.join(root,'Lumora');
+ const browser=await chromium.launch({executablePath:process.env.CHROME_PATH});
+ let desk;
+ async function start(){
+   desk=spawn(process.env.DESK,['--app'],{env:{...process.env,HOME:root,LUMORA_HOME:home},stdio:['ignore','ignore','inherit']});
+   const file=path.join(home,'file');
+   for(let i=0;i<200 && !fs.existsSync(file);i++)await wait(50);
+   const url='http://127.0.0.1:'+fs.readFileSync(file,'utf8')+'/';
+   const page=await browser.newPage({viewport:{width:1440,height:900}});
+   page.setDefaultTimeout(6000);
+   page.on('pageerror',err=>console.error(err.message));
+   await page.goto(url);
+   await page.getByText(/Not sending/).first().waitFor();
+   return page;
+ }
+ async function end(page){
+   await page.close();
+   const done=once(desk,'exit');desk.kill('SIGTERM');await done;desk=null;
+ }
+ async function canvas(page){
+   await page.waitForURL('**/canvas').catch(async e=>{throw Error((await page.locator('#error').textContent())||e.message)});
+ }
+ try{
+   let page=await start();
+   await page.locator('#name').fill('Evening show');
+   await page.keyboard.press('Enter');
+   await canvas(page);
+   await end(page);
+   page=await start();
+   const recent=page.getByRole('button',{name:'Evening show'});
+   await recent.waitFor();
+   await recent.press('Enter');
+   await canvas(page);
+   await page.goto(new URL('/',page.url()).href);
+   await page.locator('#shows button').first().waitFor();
+   await page.evaluate(()=>{
+     const dataTransfer=new DataTransfer();
+     dataTransfer.items.add(new File(['[]'],'Tour.json'));
+     window.dispatchEvent(new DragEvent('drop',{dataTransfer}));
+   });
+   await page.getByText('Copy and open').waitFor();
+   if(fs.existsSync(path.join(folder,'Tour.json')))throw Error('copied before confirmation');
+   await page.getByText('Copy and open').click();
+   await canvas(page);
+   const file=path.join(folder,'Tour.json');
+   fs.mkdirSync(file+'.earlier');
+   fs.writeFileSync(file+'.earlier/123.json','[]');
+   fs.writeFileSync(file,'broken');
+   await end(page);
+   page=await start();
+   await page.getByRole('button',{name:'Tour',exact:true}).click();
+   await page.getByText(/Cannot open this show/).waitFor();
+   if(process.env.START_SCREENSHOT)await page.screenshot({path:process.env.START_SCREENSHOT});
+   await page.getByText('Open previous save as a copy').press('Enter');
+   await canvas(page);
+   if(fs.readFileSync(file,'utf8')!=='broken'|| !fs.existsSync(path.join(folder,'Tour recovered.json')))throw Error('recovery failed');
+   await end(page);
+ } finally {
+   if(desk)desk.kill('SIGTERM');
+   await browser.close();
+   fs.rmSync(root,{recursive:true,force:true});
+ }
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#;
+    assert!(Command::new("node")
+        .env("DESK", env!("CARGO_BIN_EXE_lumora-play"))
+        .args(["-e", check])
+        .status()
+        .unwrap()
+        .success());
+}
