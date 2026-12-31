@@ -224,7 +224,7 @@ function usedBy(target, key) {
   if (!(target instanceof HTMLElement)) return false;
   // A button that was clicked keeps the focus, but Space is not meant for it.
   if (key === "Space") return tabbed && target.matches("button, summary, a[href], [role=button]");
-  return tableArrow(target, key) || (target.dataset.keys?.split(" ").includes(key) ?? false);
+  return target.dataset.keys?.split(" ").includes(key) ?? false;
 }
 function programPhysical(event) {
   if (event.metaKey || event.isComposing) return false;

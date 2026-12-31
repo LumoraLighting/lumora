@@ -126,9 +126,12 @@ function featureTable(body) {
   function render() {
     if (!data || drag) return;
     const all = data.rows || [];
-    // A cell without a dimmer of its own has that of its fixture.
+    // A cell is on if its own dimmer and that of its fixture are up, where it has them.
     const dimmers = new Map(all.map(r => [r.number, r.features.dimmer?.values.dimmer?.value]));
-    const lit = r => (dimmers.get(r.number) ?? dimmers.get(r.number.split(".")[0]) ?? 0) > 0;
+    const lit = r => {
+      const whole = dimmers.get(r.number.split(".")[0]);
+      return (dimmers.get(r.number) ?? whole ?? 0) > 0 && whole !== 0;
+    };
     // The selection of the desk, which is ahead of the sheet after a press.
     const chosen = new Set(state.selection.map(String));
     const selected = r => chosen.has(r.number) || chosen.has(r.number.split(".")[0]);
