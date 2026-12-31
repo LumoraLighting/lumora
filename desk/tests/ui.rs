@@ -1752,3 +1752,187 @@ fn features_show_a_cue_that_only_moves_the_blades_and_whole_groups() {
     let members = [&page["rows"][0]["id"], &page["rows"][1]["id"]];
     assert_eq!(group["members"], json!(members));
 }
+
+/// Preset 1 has the dimmer at 80 %, preset 2 at 20 %, and cue 1 uses preset 1.
+fn two_dimmers() -> Runner {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &[
+            "f 1",
+            "dimmer 80",
+            "Store Preset 1",
+            "clear",
+            "f 1",
+            "dimmer 20",
+            "Store Preset 2",
+            "clear",
+            "f 1",
+            "Preset 1",
+            "Store Cue 1",
+            "clear",
+        ],
+    );
+    r
+}
+
+#[test]
+fn features_say_by_hand_whatever_the_number_of_the_programmer() {
+    let mut r = two_dimmers();
+    run(
+        &mut r,
+        0,
+        &["programmer priority 1 3", "g 1", "f 1", "Preset 2"],
+    );
+    let dimmer = now(&r, "dimmer", "dimmer", LATER);
+    assert_eq!(dimmer["value"], 13107);
+    assert_eq!(dimmer["status"], "hand");
+    assert_eq!(dimmer["source"]["number"], "2");
+    // A list with a higher priority goes over what is set by hand.
+    run(&mut r, LATER, &["priority 6 1", "f 1", "Preset 2"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["value"], 52428);
+    assert_eq!(dimmer["status"], "up");
+    assert_eq!(dimmer["source"]["number"], "1");
+}
+
+#[test]
+fn features_name_the_list_that_wins_highest_and_add_mixing() {
+    let mut r = two_dimmers();
+    run(
+        &mut r,
+        0,
+        &[
+            "list 2 Two",
+            "f 1",
+            "dimmer 30",
+            "Store Cue 1",
+            "clear",
+            "f 1",
+            "dimmer 20",
+            "Store Cue 2",
+            "clear",
+            "mix highest 2",
+            "priority 6 2",
+            "g 1",
+            "g 2",
+        ],
+    );
+    run(&mut r, LATER, &["g 2", "list 1"]);
+    // List 2 is over list 1, but what it has is lower and changes nothing.
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER);
+    assert_eq!(dimmer["value"], 52428);
+    assert_eq!(dimmer["status"], "up");
+    assert_eq!(dimmer["source"]["number"], "1");
+    // Added up, the lamp is at neither, and the list on top says which way.
+    run(&mut r, 2 * LATER, &["mix add 2"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 3 * LATER);
+    assert_eq!(dimmer["value"], 65535);
+    assert_eq!(dimmer["status"], "down");
+    assert_eq!(dimmer["before"], 19661);
+    assert!(dimmer["source"].is_null());
+}
+
+#[test]
+fn features_have_a_status_during_a_fade_and_a_release() {
+    let mut r = two_dimmers();
+    run(
+        &mut r,
+        0,
+        &[
+            "list 2 Two",
+            "f 1",
+            "dimmer 90",
+            "Store Cue 1",
+            "clear",
+            "time 1 10",
+            "release 10",
+            "g 1",
+        ],
+    );
+    run(&mut r, LATER, &["g 2"]);
+    let dimmer = now(&r, "dimmer", "dimmer", LATER + 5_000_000);
+    assert_eq!(dimmer["status"], "up");
+    assert!(dimmer["source"].is_null());
+    // While a list that was released lets go, it still holds the lamp.
+    run(&mut r, 2 * LATER, &["r 1", "r 2"]);
+    let dimmer = now(&r, "dimmer", "dimmer", 2 * LATER + 5_000_000);
+    assert!(dimmer["value"].as_u64().unwrap() > 0, "{dimmer}");
+    assert_eq!(dimmer["status"], "down");
+    // And nothing does when it is done.
+    let dimmer = now(&r, "dimmer", "dimmer", 3 * LATER);
+    assert!(dimmer["status"].is_null(), "{dimmer}");
+}
+
+#[test]
+fn features_count_effects() {
+    let mut r = empty();
+    run(
+        &mut r,
+        0,
+        &["f 1", "dimmer 100", "Store Cue 1", "clear", "g 1"],
+    );
+    run(&mut r, LATER, &["f 1", "wave dimmer 0"]);
+    for at in [2 * LATER, 2 * LATER + 250_000, 2 * LATER + 500_000] {
+        assert_eq!(now(&r, "dimmer", "dimmer", at)["status"], "hand");
+    }
+    run(&mut r, 3 * LATER, &["Store Cue 2", "clear"]);
+    let starts = features(&r, Some("2"));
+    let dimmer = &starts["rows"][0]["features"]["dimmer"];
+    assert_eq!(dimmer["changed"], true);
+    assert_eq!(dimmer["values"]["dimmer"]["status"], "up");
+    run(&mut r, 4 * LATER, &["g 1"]);
+    let live = now(&r, "dimmer", "dimmer", 5 * LATER);
+    assert_eq!(live["changed"], true);
+    assert_eq!(live["status"], "up");
+    // A cue that stops it.
+    run(
+        &mut r,
+        5 * LATER,
+        &["f 1", "stop dimmer", "dimmer 100", "Store Cue 3", "clear"],
+    );
+    let stops = features(&r, Some("3"));
+    let dimmer = &stops["rows"][0]["features"]["dimmer"];
+    assert_eq!(dimmer["changed"], true);
+    assert_eq!(dimmer["values"]["dimmer"]["status"], "down");
+}
+
+#[test]
+fn features_mix_the_screen_colour_and_count_cells_with_their_unit() {
+    let mut r = empty();
+    run(&mut r, 0, &["f 1", "cto 100"]);
+    let page = features(&r, None);
+    assert_eq!(
+        page["rows"][0]["features"]["colour"]["colour"],
+        json!([255, 184, 107])
+    );
+    let white = r#"{"manufacturer":"Test","model":"White","mode":"w","channels":1,
+        "attributes":[{"name":"white","coarse":1,"fine":null,"default":0}]}"#;
+    let mut white = Runner::load(
+        r#"[{"fixture":"a","universe":1,"address":1,"channels":1}]"#,
+        r#"{"a":1}"#,
+        white,
+        "[]",
+        0,
+    )
+    .unwrap();
+    let colour = |r: &Runner| features(r, None)["rows"][0]["features"]["colour"]["colour"].clone();
+    assert_eq!(colour(&white), json!([0, 0, 0]));
+    run(&mut white, 0, &["f 1", "white 100"]);
+    assert_eq!(colour(&white), json!([255, 255, 255]));
+    let bar = include_str!("../../profiles/generic-bar-12-rgb.json");
+    let mut bar = Runner::load(
+        r#"[{"fixture":"bar","universe":1,"address":1,"channels":36}]"#,
+        r#"{"bar":1}"#,
+        bar,
+        "[]",
+        0,
+    )
+    .unwrap();
+    run(&mut bar, 0, &["f 1", "group Bar"]);
+    for row in features(&bar, None)["rows"].as_array().unwrap() {
+        assert_eq!(row["group"], "Bar", "{}", row["number"]);
+        assert_eq!(row["selected"], true, "{}", row["number"]);
+    }
+}

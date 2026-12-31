@@ -42,14 +42,14 @@ use crate::cues::CueList;
 use crate::fade::FadeSettings;
 use crate::library::Library;
 use crate::masters::{Levels, Masters};
-use crate::playback::{Mix, Shape};
+use crate::playback::{Holder, Mix, Shape};
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 44;
+pub const VERSION: u32 = 45;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -671,6 +671,8 @@ pub enum Ask {
     Unit(String),
     /// [`Answer::Why`], for a unit by its id.
     Why(String),
+    /// [`Answer::Holders`]
+    Holders,
     /// [`Answer::Rig`]
     Rig,
     /// [`Answer::Cues`], of the main list
@@ -973,6 +975,8 @@ pub enum Answer {
     },
     /// Each attribute of the unit, in order.
     Why(Vec<Why>),
+    /// What decides all that is held, see [`crate::playback::Playback::holders`].
+    Holders(Vec<Holder>),
     Programmer(Vec<(String, String, u16)>),
     /// The units in order.
     Rig(Vec<RigUnit>),

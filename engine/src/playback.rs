@@ -635,6 +635,17 @@ pub struct Claim {
     pub released: bool,
 }
 
+/// What decides an attribute, or a value of an effect or offset on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holder {
+    pub unit: String,
+    pub attribute: String,
+    /// None is the programmer.
+    pub list: Option<u64>,
+    /// What comes of it, without effects and masters.
+    pub value: u16,
+}
+
 /// The values of a frame.
 #[derive(Debug, Clone)]
 pub struct Drawn {
@@ -2139,6 +2150,19 @@ impl Playback {
         vt: i64,
         near: impl Fn(&str) -> Option<&'a [Layer]>,
     ) -> Pile {
+        self.pile_by(name, layers, vt, near, |_, _| {})
+    }
+
+    /// [`Playback::pile_in`]. `took` hears of each list that takes part, and
+    /// whether it changes what is seen. Not for offsets, which are added up.
+    fn pile_by<'a>(
+        &self,
+        name: &str,
+        layers: &[Layer],
+        vt: i64,
+        near: impl Fn(&str) -> Option<&'a [Layer]>,
+        mut took: impl FnMut(u64, bool),
+    ) -> Pile {
         if is_offset(name) {
             return self.offsets(name, layers, vt, near);
         }
@@ -2168,6 +2192,7 @@ impl Playback {
                     value: between(under, mix.of(under, v, there, level), cover),
                     held: true,
                 };
+                took(layer.list, out.value != under || there == 0);
                 there = between(there, FULL, cover);
                 continue;
             }
@@ -2210,6 +2235,11 @@ impl Playback {
                 value,
                 held: true,
             };
+            // One that is faded down, or whose effect is hidden, does not show.
+            took(
+                layer.list,
+                value != under || (level == FULL && shows == FULL),
+            );
         }
         out
     }
@@ -2258,6 +2288,56 @@ impl Playback {
                 pile.held.then_some((&*h.key, pile.value))
             })
         })
+    }
+
+    /// What decides each attribute, and each value of an effect or offset on
+    /// one, that the programmer or a list holds, by the same rules as a frame.
+    /// A list that only adds to, or stays under, what is there does not decide
+    /// it if it changes nothing. Changes nothing, and is not for a frame.
+    pub fn holders(&self, now_us: i64) -> Result<Vec<Holder>, Error> {
+        let vt = self.virtual_time(now_us)?;
+        let mut all = BTreeMap::new();
+        for unit in self.tracks.units() {
+            for h in unit {
+                let near = |a: &str| find(unit, a);
+                let (mut changed, mut last) = (None, None);
+                let pile = match is_offset(&h.key.1) {
+                    true => {
+                        last = h.layers.iter().rfind(|l| !l.track.gone(vt)).map(|l| l.list);
+                        self.offsets(&h.key.1, &h.layers, vt, near)
+                    }
+                    false => self.pile_by(&h.key.1, &h.layers, vt, near, |list, changes| {
+                        last = Some(list);
+                        if changes {
+                            changed = Some(list);
+                        }
+                    }),
+                };
+                if pile.held {
+                    all.insert(&*h.key, (changed.or(last), pile.value));
+                }
+            }
+        }
+        for (key, own) in &self.programmer {
+            if !own.passed {
+                all.insert(key, (None, own.value));
+            }
+        }
+        // One that fades out, with nothing under it.
+        for (key, glide) in &self.glides {
+            if glide.own && !glide.is_over(now_us) && !all.contains_key(key) {
+                if let Some((value, _)) = self.glide(key, now_us) {
+                    all.insert(key, (None, value));
+                }
+            }
+        }
+        let holder = |((unit, attribute), (list, value)): (&Key, (Option<u64>, u16))| Holder {
+            unit: unit.clone(),
+            attribute: attribute.clone(),
+            list,
+            value,
+        };
+        Ok(all.into_iter().map(holder).collect())
     }
 
     /// What lists hold of a fixture: each attribute, also of effects, with its
