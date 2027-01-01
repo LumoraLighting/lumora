@@ -149,22 +149,57 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const initial = () => ({strips:[],layers:[{kind:"gradient",axis:"x",a:[1,0,0,0],b:[0,0,1,0]}]});
   let shows = null, saved = null, dirty = false, started = false, catalog = "", geometry=[], path=null, pathTarget=null, pending=null, currentConfig=null, receivedMapping=null;
   const editor = $("mapping");
-  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;
-    $("renderer").value=saved?.renderer??"cpu";
-    $("movieLoss").value=saved?.loss??"all";
-    $("streamInput").value=saved?.stream_input??"browser";
-    $("trackerAxes").value=(saved?.tracking_transform?.axes??[1,2,3]).join(",");
-    $("trackerOffset").value=(saved?.tracking_transform?.offset??[0,0,0]).join(",");
+  const inFile = mapping => typeof mapping?.pixel_file==="string";
+  // What the plugin read from the file of this reference, once it has.
+  const fileInfo = mapping => inFile(mapping)&&shows?.file?.pixel_file===mapping.pixel_file?shows.file:null;
+  function draft(){
+    const mapping=JSON.parse(editor.value);
+    if(inFile(mapping))throw Error("This mapping is kept in a file. Change the file and import it again with pixelmap.py --store-mapping.");
+    return mapping;
   }
+  function controls(mapping){
+    const info=fileInfo(mapping),shown=info??mapping;
+    $("renderer").value=shown?.renderer??"cpu";
+    $("movieLoss").value=shown?.loss??"all";
+    $("streamInput").value=shown?.stream_input??"browser";
+    for(const id of ["renderer","movieLoss","streamInput"])$(id).disabled=inFile(mapping);
+  }
+  function trackerFields(mapping){
+    const transform=fileInfo(mapping)??mapping?.tracking_transform;
+    $("trackerAxes").value=(transform?.axes??[1,2,3]).join(",");
+    $("trackerOffset").value=(transform?.offset??[0,0,0]).join(",");
+  }
+  function reset() {editor.value=JSON.stringify(saved??initial(),null,2);dirty=false;path=null;pathTarget=null;controls(saved);trackerFields(saved);}
   function newToken(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");}
   function validated(){return !!shows&&pending===null&&(shows.configuration??null)===currentConfig&&!dirty;}
   function tell(text) {$("message").textContent=text;}
   function budget(mapping){
     const base=mapping.strips?.some(s=>s.follow)?3000:mapping.layers?.some(l=>l.kind==="stream")?6000:7600;
     const limit=mapping.renderer==="distributed"?Math.max(1000,base-2200):base;
-    if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" byte budget");
+    if(new TextEncoder().encode(JSON.stringify(mapping)).length>limit)throw Error("Mapping exceeds "+limit+" bytes. Save JSON with pixelmap.py --store-mapping and paste the printed reference here.");
   }
   let workerDraft=[],workerPending=null;
+  // As the desk counts the settings of a plugin after these changes (MAX_SETTINGS).
+  const SETTINGS_BYTES=8192,HEX="0".repeat(32),LAST=Number.MAX_SAFE_INTEGER,PATH_ROOM=128;
+  function settingsBytes(changes){
+    const next={...movieSettings,...changes};
+    for(const key of Object.keys(next))if(next[key]===null)delete next[key];
+    return new TextEncoder().encode(JSON.stringify(next)).length;
+  }
+  // What a running session of the applied mapping still sends, at its largest.
+  function stillToSend(){
+    const source=shows?.source,input=source?.required?source.input:null,more={_session_arm:HEX};
+    if(input==="browser")more._session_frame={token:HEX,publisher:HEX,seq:LAST,raster:{width:16,height:16,rgba:"A".repeat(1368)}};
+    if(input==="tcp")more._session_media_receiver={token:HEX,port:65535};
+    const command={token:HEX,id:HEX,input:"network",address:"",sender:-1,camera:-1,path:"x".repeat(PATH_ROOM),
+      width:1024,height:1024,seconds:86400,crop:[3840,2160,3840,2160],loop:false,paused:false};
+    const larger=(key,value)=>{more[key]=JSON.stringify(movieSettings[key]??"").length>JSON.stringify(value).length?movieSettings[key]:value;};
+    if(input==="file")larger("_session_video",command);
+    if(input==="multiple")sourceNames().forEach((name,slot)=>larger("_session_movie_"+slot,{token:HEX,name,command}));
+    if(shows?.geometry?.required)more._session_geometry={token:HEX,publisher:HEX,seq:LAST,places:shows.geometry.ids.map(id=>[id,-100000.000001,-100000.000001,-100000.000001])};
+    if(shows?.tracking?.required)more._session_tracking={token:HEX,port:65535,protocol:"natnet",version:"3.1",interface:"255.255.255.255",sender:"255.255.255.255",group:"255.255.255.255"};
+    return more;
+  }
   function refreshDistribution(){
     const dist=shows?.distributed,active=Boolean(dist?.workers?.length);
     if(workerPending!==null&&(dist?.token!==workerPending||active))workerPending=null;
@@ -172,7 +207,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("distributedControls").hidden=$("renderer").value!=="distributed"&&!dist?.required;
     $("count").max=$("renderer").value==="distributed"?"4096":"1024";
     for(const id of ["workerAddress","workerPort","workerFingerprint","workerToken","addWorker","clearWorkers"])$(id).disabled=active||connecting;
-    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add "+Math.max(2,Math.ceil((shows?.pixels??0)/1024))+"–8 paired workers (session only).";
+    $("workerDraftStatus").textContent=workerDraft.length?workerDraft.map(w=>w.address+":"+w.port).join(" · "):"Add "+Math.max(2,Math.ceil((shows?.pixels??0)/1024))+"–16 paired workers (session only).";
     $("startWorkers").disabled=!validated()||!dist?.required||!dist.token||active||connecting||workerDraft.length<Math.max(2,Math.ceil(shows.pixels/1024))||workerDraft.length>shows.pixels;
     $("stopWorkers").disabled=!active&&!connecting;
     $("distributedStatus").textContent=connecting?"Connecting…":dist?.error??(dist?.ready?
@@ -185,7 +220,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const octets=address.split(".");
       if(octets.length!==4||!octets.every(x=>/^(0|[1-9][0-9]{0,2})$/.test(x)&&Number(x)<=255)||address==="0.0.0.0"||Number(octets[0])>=224&&Number(octets[0])<=239||address==="255.255.255.255")throw Error("Choose an explicit unicast IPv4 address");
       if(!Number.isInteger(port)||port<1024||port>65535||!(/^[0-9a-f]{64}$/.test(fingerprint))||!(/^[0-9a-f]{64}$/.test(token)))throw Error("Enter a valid port, SHA256 certificate pin and pairing token");
-      if(workerDraft.length>=8||workerDraft.some(w=>w.address===address&&w.port===port))throw Error("Maximum eight unique workers");
+      if(workerDraft.length>=16||workerDraft.some(w=>w.address===address&&w.port===port))throw Error("Maximum sixteen unique workers");
       workerDraft.push({address,port,fingerprint,token});$("workerToken").value="";refreshDistribution();
     }catch(error){tell(error.message);}
   };
@@ -193,8 +228,15 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("startWorkers").onclick=()=>{
     const dist=shows?.distributed;
     if($("startWorkers").disabled)return;
+    const request=count=>({_session_workers:{token:dist.token,workers:workerDraft.slice(0,count).map(w=>({...w}))}});
+    let fits=workerDraft.length;
+    const more=stillToSend();
+    while(fits&&settingsBytes({...more,...request(fits)})>SETTINGS_BYTES)fits--;
+    if(fits<workerDraft.length){
+      tell("Not connected: "+workerDraft.length+" workers do not fit the 8192 bytes of settings with this mapping and what its inputs still send"+(["file","multiple"].includes(shows.source?.input)?" (a "+PATH_ROOM+"-character path for each source)":"")+"; "+fits+" would. "+(inFile(saved)?"Use fewer workers.":"Keep the mapping in its own file (pixelmap.py --store-mapping) or use fewer workers."));return;
+    }
     workerPending=dist.token;
-    lumora.set({_session_workers:{token:dist.token,workers:workerDraft.map(w=>({...w}))},_session_arm:null});
+    lumora.set({...request(fits),_session_arm:null});
     refreshDistribution();
   };
   $("stopWorkers").onclick=()=>{workerPending=null;lumora.set({_session_workers:null,_session_arm:null});refreshDistribution();};
@@ -246,7 +288,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("trackerTransform").onclick=()=>{
     try{
       const values=id=>$(id).value.split(",").map(v=>v.trim()).map(v=>v===""?NaN:Number(v));
-      const mapping=JSON.parse(editor.value),axes=values("trackerAxes"),offset=values("trackerOffset");
+      const mapping=draft(),axes=values("trackerAxes"),offset=values("trackerOffset");
       if(axes.length!==3||!axes.every(v=>Number.isInteger(v)&&Math.abs(v)>=1&&Math.abs(v)<=3)||new Set(axes.map(Math.abs)).size!==3||
         offset.length!==3||!offset.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))throw Error("Use signed axes 1, 2, 3 once each, and three metre offsets");
       mapping.tracking_transform={...mapping.tracking_transform,axes,offset};budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
@@ -255,7 +297,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   function bindTracker(remove){
     try{
-      const mapping=JSON.parse(editor.value),id=$("fixture").value,marker=$("markerId").value.trim();
+      const mapping=draft(),id=$("fixture").value,marker=$("markerId").value.trim();
       if(!id||!mapping.strips?.some(s=>s.follow&&s.targets?.some(t=>t.id===id&&t.first===undefined&&t.count===undefined)))throw Error("Add the selected fixture to a followed strip first");
       if(!remove&&!/^[A-Za-z0-9_.:-]{1,48}$/.test(marker))throw Error("Enter a valid external marker ID");
       const tracking={...mapping.tracking};
@@ -306,11 +348,13 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   const video=$("sourceVideo"),sampleCanvas=document.createElement("canvas");
   let videoUrl=null,videoRun=null,timer=null;
   let movie=null,movieSettings={};
+  function sourceNames(){
+    return fileInfo(receivedMapping)?.sources??[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
+      .filter(l=>l?.kind==="stream").map(l=>l.source))];
+  }
   function movieSlot(){
     // Stop remains available while this tab has unsaved edits.
-    const names=[...new Set((Array.isArray(receivedMapping?.layers)?receivedMapping.layers:[])
-      .filter(l=>l?.kind==="stream").map(l=>l.source))];
-    const slot=names.indexOf($("movieName").value);
+    const slot=sourceNames().indexOf($("movieName").value);
     return slot>=0&&slot<4?"_session_movie_"+slot:null;
   }
   function readMovie(){
@@ -319,14 +363,27 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     if(item&&item.name===name&&item.token===token)return item.command;
     return legacy&&legacy.token===token&&Object.hasOwn(legacy.files??{},name)?legacy.files[name]:null;
   }
+  function setMovie(changes){
+    // Stop always goes. What the desk would refuse is not sent, and a new file
+    // or jump releases the output, so the old picture does not stay armed.
+    const bytes=movie?settingsBytes(changes):0;
+    if(bytes>SETTINGS_BYTES){
+      const release="_session_arm" in changes;
+      if(release)lumora.set({_session_arm:null});
+      tell("Not sent: the settings would be "+bytes+" bytes, and the desk takes 8192. Use a shorter path or fewer workers."+(release?" Output released.":""));
+      return false;
+    }
+    lumora.set(changes);return true;
+  }
   function sendMovie(disarm){
     const changes=disarm?{_session_arm:null}:{};
     if(shows?.source?.input==="multiple"){
       const slot=movieSlot();
-      if(!slot){tell("Choose a source name in the applied mapping.");return;}
+      if(!slot){tell("Choose a source name in the applied mapping.");return false;}
       const item={token:shows.source.token,name:$("movieName").value,command:movie};
-      lumora.set({...changes,[slot]:item});
-    }else lumora.set({...changes,_session_video:movie});
+      return setMovie({...changes,[slot]:item});
+    }
+    return setMovie({...changes,_session_video:movie});
   }
   function syncMovie(){
     const next=readMovie();
@@ -341,7 +398,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   $("movieLoss").onchange=()=>{
     try{
-      const m=JSON.parse(editor.value);m.loss=$("movieLoss").value;
+      const m=draft();m.loss=$("movieLoss").value;
       editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
     }catch(error){tell(error.message);}
   };
@@ -374,6 +431,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
         tell("Choose shared output width and height from 1 to "+max+".");return;
       }
     }
+    const previous=movie;
     movie={token:shows.source.token,id:newToken(),input,address,
       ndi_name:input==="ndi"?$("ndiNames").value:undefined,
       listing:input==="shared"?shows.source.listing:undefined,sender:$("shared").selectedIndex,camera:$("cameras").selectedIndex,
@@ -381,14 +439,15 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       width:+$("movieWidth").value,height:+$("movieHeight").value,
       seconds:+$("movieSeek").value,crop:crop?crop.split(",").map(Number):null,
       loop:$("movieLoop").checked,paused:false};
-    $("moviePause").textContent="Pause";
-    sendMovie(true);
+    if(sendMovie(true))$("moviePause").textContent="Pause";
+    else movie=previous;
   };
   $("moviePause").onclick=()=>{
     if(!movie||movie.token!==shows?.source?.token)return;
+    const previous=movie;
     movie={...movie,paused:!movie.paused};
-    $("moviePause").textContent=movie.paused?"Resume":"Pause";
-    sendMovie(false);
+    if(sendMovie(false))$("moviePause").textContent=movie.paused?"Resume":"Pause";
+    else movie=previous;
   };
   $("movieStop").onclick=()=>{movie=null;sendMovie(shows?.source?.input!=="multiple");};
   function refreshSource(){
@@ -430,7 +489,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     $("sourceStatus").textContent=source?.error??(["file","multiple"].includes(source?.input)?(source.ready?"File "+source.size.join(" × "):"Waiting for video"):source?.required?(source.ready?(native?"Native frame "+source.size.join(" × "):videoRun&&source.publisher===videoRun.publisher?"Sampling local video · preview/live controlled separately":"A source is active"):(native?(source.port===null?"Native receiver stopped":"Waiting for native frames"):"Waiting for explicit video sampling")):"No applied video layer");
   }
   $("streamInput").onchange=()=>{
-    try{const mapping=JSON.parse(editor.value);mapping.stream_input=$("streamInput").value;budget(mapping);
+    try{const mapping=draft();mapping.stream_input=$("streamInput").value;budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);editor.dispatchEvent(new Event("input"));draw();
       tell("Stream input changed in draft. Add a video layer if needed, then Apply.");
     }catch(error){tell(error.message);}
@@ -471,7 +530,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   }
   $("addStream").onclick=()=>{
     try{
-      const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+      const mapping=draft();if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
       mapping.layers.push({kind:"stream",blend:"over",...(mapping.stream_input==="multiple"?{source:$("movieName").value}:{})});budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();tell("Video layer added. Apply mapping before sampling.");
     }catch(e){tell(e.message);}
@@ -512,12 +571,12 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   addEventListener("pagehide",()=>{stopVideo(false);stopGeometry(false);if(videoUrl)URL.revokeObjectURL(videoUrl);});
 
   $("renderer").onchange=()=>{
-    try{const mapping=JSON.parse(editor.value);mapping.renderer=$("renderer").value;budget(mapping);
+    try{const mapping=draft();mapping.renderer=$("renderer").value;budget(mapping);
       editor.value=JSON.stringify(mapping,null,2);editor.dispatchEvent(new Event("input"));draw();
       tell("Renderer changed in draft. Apply to validate and release current output.");
     }catch(error){tell(error.message);}
   };
-  editor.addEventListener("input",()=>{try{const mapping=JSON.parse(editor.value);$("renderer").value=mapping.renderer??"cpu";$("streamInput").value=mapping.stream_input??"browser";}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();refreshDistribution();});
+  editor.addEventListener("input",()=>{try{controls(JSON.parse(editor.value));}catch{}dirty=true; $("arm").disabled=true;if(videoRun)stopVideo();if(geometryRun)stopGeometry();refreshSource();refreshGeometry();refreshTracker();refreshDistribution();});
   $("reload").onclick=()=>{pending=null;saved=receivedMapping;reset();draw();};
   $("apply").onclick=()=>{
     if(path){tell("Finish or cancel the draft path first.");return;}
@@ -540,7 +599,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   $("append").onclick=()=>{
     try {
-      const mapping=JSON.parse(editor.value), f=shows?.rig.find(f=>f.id===$("fixture").value);
+      const mapping=draft(), f=shows?.rig.find(f=>f.id===$("fixture").value);
       if(!f)throw Error("Choose a patched RGB fixture first");
       const first=Number($("first").value), count=Number($("count").value), columns=Number($("columns").value);
       if(!Number.isInteger(first)||!Number.isInteger(count)||!Number.isInteger(columns)||first<0||count<1||count>(mapping.renderer==="distributed"?4096:1024)||columns<1||columns>count)throw Error("Invalid cell range or column count");
@@ -554,7 +613,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     } catch(e){tell(e.message);}
   };
   function appendDraft(strip){
-    const mapping=JSON.parse(editor.value);
+    const mapping=draft();
     if(!Array.isArray(mapping.strips))throw Error("Mapping needs a strips array");
     mapping.strips.push(strip);
     budget(mapping);
@@ -599,7 +658,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   $("sendStop").onclick=()=>lumora.set({_session_psn_out:null});
   $("addShader").onclick=()=>{
     try{
-      const m=JSON.parse(editor.value);m.renderer="gpu";
+      const m=draft();m.renderer="gpu";
       m.layers.push({kind:"shader",expression:"vec4f(place.x, place.y, 0.5 + 0.5 * sin(time * tempo / 60.0), values.w)",values:[0,0,0,0]});
       budget(m);editor.value=JSON.stringify(m,null,2);editor.dispatchEvent(new Event("input"));
       tell("Review the WGSL colour expression before Apply. No loops or resource access.");
@@ -610,7 +669,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   };
   $("zoneAdd").onclick=()=>{
     try{
-      const m=JSON.parse(editor.value),layer=+$("zoneLayer").value;
+      const m=draft(),layer=+$("zoneLayer").value;
       const zone={layer,target:$("zoneTarget").value,shape:$("zoneShape").value,
         size:$("zoneSize").value.split(",").map(Number),edge:+$("zoneEdge").value};
       const motion=m.tracking_transform??={};
@@ -638,7 +697,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
       const data=JSON.parse(await file.text()),entries=Object.entries(data?.types??{});
       if(entries.length!==1||entries[0][0]!==target.kind||!entries[0][1]?.spectra)throw Error("Calibration is not for the selected fixture type");
       const spectra=entries[0][1].spectra;
-      const mapping=JSON.parse(editor.value);
+      const mapping=draft();
       mapping.types={...mapping.types,[target.kind]:{...mapping.types?.[target.kind],spectra}};
       budget(mapping);editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
       tell(spectra.reached?.every(v=>v===true)?"Spectra calibration loaded. Apply to validate.":"Calibration loaded; one or more RGB primaries are outside the measured gamut. Apply to validate.");
@@ -695,7 +754,7 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
   function appendRaster(canvas){
     const {width:w,height:h}=canvas,ctx=canvas.getContext("2d");
     const rgba=btoa(String.fromCharCode(...ctx.getImageData(0,0,w,h).data));
-    const mapping=JSON.parse(editor.value);if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
+    const mapping=draft();if(!Array.isArray(mapping.layers))throw Error("Mapping needs a layers array");
     mapping.layers.push({kind:"raster",raster:{width:w,height:h,rgba},blend:"over"});
     budget(mapping);
     editor.value=JSON.stringify(mapping,null,2);dirty=true;draw();
@@ -783,6 +842,8 @@ function axesFor(view){return {xy:[0,1,2],xz:[0,2,1],yz:[1,2,0]}[view]??[0,1,2];
     }
     shows=next;
     movieSettings=settings;
+    // The plugin answers after the reference arrived.
+    if(!dirty&&inFile(saved)){controls(saved);trackerFields(saved);}
     if(shows?.source?.input==="multiple")syncMovie();
     const serialized=JSON.stringify(shows?.rig??[]);
     if(serialized!==catalog){

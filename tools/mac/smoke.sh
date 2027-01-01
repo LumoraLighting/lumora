@@ -3,6 +3,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if [[ ${1:-} == --build ]]; then
+    # Install only build-time tools in a private environment, outside the app.
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+        python3 -m venv target/mac-build-tools
+        export PATH="$PWD/target/mac-build-tools/bin:$PATH"
+        python3 -m pip --disable-pip-version-check install --only-binary=:all: --require-hashes -r /dev/stdin <<'TOOLS'
+meson==1.13.1 --hash=sha256:a00d772ab99f1388b360f9641563927261b27856f61d0f34e3efee791967acf7
+ninja==1.13.2 --hash=sha256:fd82e26c0706ad4ab88e5fdd26f3fab0a987a90f810160f6c322e752c6af298b
+cmake==3.31.10 --hash=sha256:ad697643a00d9ba85179590a383c4f7401169b55ebf4b8b2938daf28c6bdeb6d
+TOOLS
+    fi
     cargo fetch --locked --target aarch64-apple-darwin
     bash tools/mac/app.sh
     bash tools/mac/dmg.sh

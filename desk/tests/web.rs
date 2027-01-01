@@ -994,6 +994,22 @@ fn sheets_asked_all_the_time_do_not_hold_up_a_command() {
     let p = program_with("sheets", &["--cues", file.to_str().unwrap()]);
     let port = p.local;
     let sheet = move || answer(port, "", "/sheet/groups/1/4", None);
+    assert_eq!(
+        answer(port, "", "/sheet/features/1/500", None)["cue"],
+        "500"
+    );
+    let (status, data) = p.get(&p.look, "/sheet/features");
+    assert_eq!(status, 200);
+    assert!(data.contains("\"features\""));
+    // A user on the network has a selection of their own.
+    p.here(&["f 1"]);
+    let selected = |text: &str| {
+        let page: Value = serde_json::from_str(text).unwrap();
+        page["rows"][0]["selected"].clone()
+    };
+    let (_, here) = request(port, "", "/sheet/features", None);
+    assert_eq!(selected(&here), true);
+    assert_eq!(selected(&p.get(&p.look, "/sheet/features").1), false);
     let started = Instant::now();
     assert_eq!(sheet()["total"], 1000);
     let one_sheet = started.elapsed();
@@ -1002,47 +1018,62 @@ fn sheets_asked_all_the_time_do_not_hold_up_a_command() {
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("\"total\":1000"), "{text}");
 
-    let stop = AtomicBool::new(false);
-    let sheets = AtomicUsize::new(0);
-    let mut times = Vec::new();
-    /// Stops the others also when an assertion fails.
-    struct Stop<'a>(&'a AtomicBool);
-    impl Drop for Stop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+    // The group sheet and the feature sheets one after the other, as they are
+    // made one at a time: the slow group sheet would let few others through.
+    let groups = [("/sheet/groups/1/4", "\"total\":1000")];
+    let features = [
+        ("/sheet/features/1/500", "\"cue\":\"500\""),
+        ("/sheet/features", "\"features\""),
+        ("/sheet/features", "\"features\""),
+    ];
+    for asked in [&groups[..], &features[..]] {
+        let stop = AtomicBool::new(false);
+        // Each sheet that was answered, so that none is only refused.
+        let sheets: Vec<_> = asked.iter().map(|_| AtomicUsize::new(0)).collect();
+        let mut times = Vec::new();
+        /// Stops the others also when an assertion fails.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
-    }
-    std::thread::scope(|scope| {
-        let _stop = Stop(&stop);
-        // The last page, which takes longest. Two ask, so that one is always waiting.
-        for _ in 0..2 {
-            scope.spawn(|| {
-                while !stop.load(Ordering::SeqCst) {
-                    let (_, got) = request(port, "", "/sheet/groups/1/4", None);
-                    if got.contains("\"total\":1000") {
-                        sheets.fetch_add(1, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            // Two or more ask, so that one is always waiting.
+            for (&(path, part), sheets) in asked.iter().chain(asked).zip(sheets.iter().cycle()) {
+                let stop = &stop;
+                scope.spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let (_, got) = request(port, "", path, None);
+                        if got.contains(part) {
+                            sheets.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
-                }
-            });
-        }
-        p.here(&["f 1"]);
-        let started = Instant::now();
-        while times.len() < 40 || sheets.load(Ordering::SeqCst) < 5 {
-            assert!(started.elapsed() < Duration::from_secs(60), "no sheets");
-            // It changes the programmer, so the next sheet needs a new copy.
-            p.here(&[&format!("dimmer {}", times.len() % 90 + 1)]);
-            // At different places in the making of a sheet.
-            std::thread::sleep(Duration::from_millis(7 + times.len() as u64 % 40));
-            // GO. It is quick by itself, so this is mostly the waiting.
-            let asked = Instant::now();
-            p.here(&["g"]);
-            times.push(asked.elapsed());
-        }
-    });
-    times.sort();
-    let (median, most) = (times[times.len() / 2], times[times.len() - 1]);
-    let late = times[times.len() * 3 / 4];
-    println!("one sheet {one_sheet:?}, GO: median {median:?}, 3/4 within {late:?}, most {most:?}");
-    // Not all of them, as a busy machine can hold up any one.
-    assert!(late < Duration::from_millis(50), "{times:?}");
+                });
+            }
+            p.here(&["f 1"]);
+            let started = Instant::now();
+            let few = || sheets.iter().any(|n| n.load(Ordering::SeqCst) < 5);
+            while times.len() < 40 || few() {
+                assert!(started.elapsed() < Duration::from_secs(60), "no sheets");
+                // It changes the programmer, so the next sheet needs a new copy.
+                p.here(&[&format!("dimmer {}", times.len() % 90 + 1)]);
+                // At different places in the making of a sheet.
+                std::thread::sleep(Duration::from_millis(7 + times.len() as u64 % 40));
+                // GO. It is quick by itself, so this is mostly the waiting.
+                let asked = Instant::now();
+                p.here(&["g"]);
+                times.push(asked.elapsed());
+            }
+        });
+        times.sort();
+        let (median, most) = (times[times.len() / 2], times[times.len() - 1]);
+        let late = times[times.len() * 3 / 4];
+        println!(
+            "one sheet {one_sheet:?}, GO: median {median:?}, 3/4 within {late:?}, most {most:?}"
+        );
+        // Not all of them, as a busy machine can hold up any one.
+        assert!(late < Duration::from_millis(50), "{asked:?}: {times:?}");
+    }
 }

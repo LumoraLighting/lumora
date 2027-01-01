@@ -3,7 +3,7 @@ Open source lighting control for theatre and concerts. GPL-3.0-only.
 
 ## Mac preview
 
-[Install Lumora and make your first show](INSTALL.md) on an Apple silicon Mac with macOS 14 or later. The preview is for dry runs. Live output from the page is still under review.
+[Install Lumora and make your first show](INSTALL.md) on an Apple silicon Mac with macOS 14 or later. The desk starts with output off. Review the network card and destinations before choosing **Start sending**.
 
 ## First milestone
 Patch 24 Robe iForte LTX units using a verified fixture mode, select them and inspect output in Depence on an isolated network. Start with the offline reference test.

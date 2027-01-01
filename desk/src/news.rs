@@ -158,6 +158,18 @@ impl News {
         {
             return;
         }
+        // A separate desk can be sending, including after Quit → Keep sending.
+        // Check the lease only when a request would otherwise be due.
+        let lock = self.file.with_file_name("output.lock");
+        match fs::OpenOptions::new().write(true).open(lock) {
+            Ok(file) => {
+                if file.try_lock().is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
         self.settings.checked = Some(now.as_secs());
         if self.save().is_err() {
             return;

@@ -49,6 +49,10 @@ fn only_new_stable_releases_once_a_day_after_consent() {
         check.choose(true).unwrap();
         check.tick(true);
         assert!(!check.checking());
+        let sender = lumora_engine::server::claim_output(&home).unwrap();
+        check.tick(false);
+        assert!(!check.checking());
+        drop(sender);
         listener.set_nonblocking(true).unwrap();
         assert!(listener.accept().is_err());
         let start = Instant::now();

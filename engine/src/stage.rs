@@ -449,6 +449,7 @@ impl Stage {
             Ask::Targets => Answer::Targets(by_unit(self.playback.effect_targets())),
             Ask::Unit(id) => self.unit(id, now_us)?,
             Ask::Why(id) => Answer::Why(self.why(id, now_us)?),
+            Ask::Holders => Answer::Holders(self.playback.holders(now_us).map_err(text)?),
             Ask::Programmer => {
                 let mut held = self.values.clone();
                 for (unit, attribute, under, _) in &self.previews {

@@ -1,8 +1,8 @@
 # Install Lumora on a Mac
 
-**Preview status.** The current test build is for dry runs. The page can
-preview an output change, but starting real output is still under review.
-Keep the lighting network disconnected while trying this build.
+**Start with a dry run.** A new desk starts with output off. Keep the
+lighting network disconnected while learning the controls. The app can
+send real lighting data once you confirm the destination.
 
 ## Check your Mac
 
@@ -57,8 +57,7 @@ Settings and imported types live separately. In Finder, choose
 
 ## Check output before a performance
 
-For a release with sending enabled, allow local network access when macOS
-asks. On Macs with a **Local Network** list, find it under **System Settings
+Allow local network access when macOS asks. On Macs with a **Local Network** list, find it under **System Settings
 → Privacy & Security** and turn on Lumora. macOS may ask again after an update.
 
 Choose **Not sending** on the top line. Select the card connected to the
@@ -66,13 +65,19 @@ lighting network. Check each group of lamps by its universe number and
 destination. Choose **Review output**, check the addresses, then **Start
 sending** only when the stage is ready. Confirm the top line says **Sending**
 with the correct address. To stop, choose **Sending → Review stop → Stop
-sending** and check for **Not sending**. The preview cannot complete these
-steps. Never rely on closing a tab to stop output.
+sending** and check for **Not sending**.
+
+If you quit while sending, choose **Stop output** to end the stream.
+**Keep sending** leaves the engine running without the desk. A new desk
+will start dry and cannot take over that output. If you chose this by
+mistake, ask the operator to stop the previous engine with
+`lumora-play --stop-engine`. Closing a browser tab never stops output.
 
 ## Update or remove
 
-When offered, choose **Yes** to let Lumora check for new versions. Leaving
-the question unanswered keeps checks off. Lumora only announces releases.
+When offered, choose **Yes** to let Lumora check for new versions. Lumora checks
+at most once a day. Choose **Turn off** on the start page to stop checks.
+Leaving the first question unanswered keeps checks off. Lumora only announces releases.
 Back up your shows, quit, install the new disk image as above and replace
 the old app. Open a copy of a show and check it before a performance.
 The update feature keeps a file ending in `.before-` and the new version
@@ -93,7 +98,9 @@ details. Never send passwords, keys, or the entire settings folder.
 On an Apple silicon Mac running macOS 26.6.2, a locally built image was
 mounted, copied out and ejected. The copy started with an empty home, ran
 a dry cue and a plugin, read video and reopened the saved show. The browser
-test covered keyboard use, dropped files and recovery. Public download,
+tests covered keyboard use, dropped files, recovery, and starting and
+stopping output with the mouse and keyboard on the Mac's loopback
+address (127.0.0.1). Public download,
 first-open warnings on a different Mac, macOS 14, manual menu use, local
 network permissions, real lights, Apple notarization and an actual upgrade
 from a published version still need a check against the merged release.
