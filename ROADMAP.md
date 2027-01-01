@@ -313,7 +313,18 @@ Before step 15, so that the pages for sound are made in the new look from the st
    - Then house and tour: DMX in, parts of other shows, versions for venues, finding where lamps hang, followspots and RDM. Boxes for DMX over USB are left out (maintainer, 2026-12-30).
 
 19. **An app for the Mac** (#608). Done when someone who has never used a terminal can download Lumora, open it, make a show and turn sending on.
-   - An app for Apple silicon with Python and ffmpeg inside, a start page, sending turned on from the page, and a file to download that GitHub builds and tries.
+   - LUM-368 Find supplied resources and keep operator additions outside the app.
+   - LUM-369 Run a single local desk without terminal input and keep bounded logs.
+   - LUM-370 Create, reopen, import and recover shows from the start page.
+   - LUM-371 Confirm network cards and switch output without interrupting cues.
+   - LUM-372 Show output status and review destinations from the page.
+   - LUM-373 Run plugins with isolated Python and the bundled video tools.
+   - LUM-374 Verify pinned Python and FFmpeg sources and collect licence notices.
+   - LUM-375 Package the menu bar and desk in an ad hoc signed Apple silicon app.
+   - LUM-376 Build a versioned disk image with instructions and a checksum.
+   - LUM-377 Test the copied app on GitHub and leave tagged releases in draft.
+   - LUM-378 Offer optional release notices and preserve older shows before saving.
+   - LUM-379 Document installation, first use, updates, removal and support.
    - Later: Windows, Macs with Intel, and signing with an Apple Developer account.
 
 ### G. Sound, video and pixels
