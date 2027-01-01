@@ -1572,6 +1572,80 @@ fn canvas_selected_is_yellow() {
     }
 }
 
+/// A live loopback receiver only. Verify every route before requesting output.
+#[test]
+#[ignore = "requires Playwright and Chromium"]
+fn output_sheet_dry_run() {
+    let (_program, port, _lines) = program_with_page();
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = receiver.local_addr().unwrap().to_string();
+    let request = json!({"lines":[format!("output all sacn {to}")]}).to_string();
+    let reply = post(port, &request);
+    assert!(reply.contains(&to), "{reply}");
+    let state = state(port);
+    let rows = state["outputs"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row[2], json!([format!("sACN to {to}")]));
+    }
+    let script = r#"
+const {chromium}=require('playwright');
+const assert=require('node:assert/strict');
+(async()=>{
+ const browser=await chromium.launch({executablePath:process.env.CHROME_PATH});
+ try {
+  const page=await browser.newPage({viewport:{width:1440,height:900}});
+  page.setDefaultTimeout(7500);
+  const url=process.env.DESK_URL;
+  const sending=async()=> (await (await page.request.get(url+'state')).json()).sending;
+  assert.equal(await sending(),false);
+  await page.goto(url+'canvas');
+  const status=page.locator('#output-status'), first=page.locator('#output-first-card');
+  const review=page.locator('#output-review'), confirm=page.locator('#output-confirm');
+  for(const keyboard of [false,true]){
+    const activate=async button=>{
+      await button.waitFor();
+      if(keyboard)await button.press('Enter'); else await button.click();
+    };
+    await activate(status);
+    if(!keyboard)await first.selectOption('127.0.0.1');
+    assert.equal(await first.inputValue(),'127.0.0.1');
+    await activate(review);
+    await confirm.waitFor();
+    assert.equal(await sending(),false);
+    await activate(confirm);
+    await page.getByText('Sending 127.0.0.1',{exact:true}).waitFor();
+    assert.equal(await sending(),true);
+    await activate(status);
+    await activate(review);
+    await activate(confirm);
+    await page.getByRole('button',{name:'Not sending',exact:true}).waitFor();
+    assert.equal(await sending(),false);
+  }
+  await status.press('Enter');
+  // Simulate an option that outlived its card without disabling any real device.
+  await first.evaluate(select=>{
+    select.add(new Option('Gone','192.0.2.83',true,true));
+    select.dispatchEvent(new Event('change'));
+  });
+  await page.getByText(/no longer available/).waitFor();
+  assert(await review.isDisabled());
+ }finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#;
+    assert!(Command::new("node")
+        .env("DESK_URL", format!("http://127.0.0.1:{port}/"))
+        .args(["-e", script])
+        .status()
+        .unwrap()
+        .success());
+    receiver
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let (_, source) = receiver.recv_from(&mut [0; 1024]).unwrap();
+    assert!(source.ip().is_loopback());
+}
+
 const LATER: i64 = 100_000_000;
 
 /// What the live sheet says of one value of the first fixture, when all fades

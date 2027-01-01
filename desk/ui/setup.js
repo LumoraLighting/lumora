@@ -291,3 +291,113 @@ function sendTo(add) {
 submit("output-to", () => sendTo([]));
 click("output-add", () => sendTo(["add"]));
 click("output-off", () => ask(`output ${outputWhich()} off`));
+
+// Output changes always have a separate preview and confirmation. Revoke
+// the preview if the desk changes or the selected card disappears.
+(() => {
+  const button = $("output-status"), sheet = $("output-sheet");
+  const first = $("output-first-card"), second = $("output-second-card");
+  const review = $("output-review"), confirm = $("output-confirm");
+  const note = $("output-reason");
+  let signature, revision = 0, pending = false, blocked = false;
+  function message(text, problem = false) {
+    note.textContent = text;
+    note.classList.toggle("problem", problem);
+    $("output-mac").hidden = !problem || !navigator.platform.includes("Mac");
+  }
+  function reset() {
+    revision++;
+    confirm.hidden = true;
+    review.hidden = false;
+    const cards = state.timecode?.cards ?? [];
+    const choices = [first.value, second.value].filter(Boolean);
+    let problem = "";
+    if (!state.sending) {
+      if (!cards.length) problem = "No active IPv4 card. Connect a network card and try again.";
+      else if (choices.some(ip => !cards.some(c => c.address === ip))) problem = "The selected card is no longer available. Choose another card.";
+      else if (!state.outputs?.some(row => row[2].length)) problem = "No output destinations. Patch lamps and choose where their universes go.";
+      else if (!first.value) problem = "Choose the first network card.";
+      else if (first.value === second.value) problem = "Choose two different cards.";
+    }
+    message(problem, !!problem);
+    blocked = !!problem;
+    review.disabled = blocked || pending;
+  }
+  function populate() {
+    const cards = state.timecode?.cards ?? [];
+    for (const select of [first, second]) {
+      const current = select.value || (select === first && !select.options.length ? state.suggestedCard : "") || "";
+      select.replaceChildren(new Option(select === first ? "Choose a card" : "None", ""));
+      for (const card of cards) select.add(new Option(card.name + " · " + card.address, card.address));
+      if (current && !cards.some(c => c.address === current)) select.add(new Option(current + " · unavailable", current));
+      select.value = current;
+      select.disabled = state.sending;
+    }
+    const rows = $("output-routes");
+    rows.replaceChildren();
+    for (const [from, to, routes] of state.outputs ?? []) {
+      const row = rows.insertRow();
+      row.insertCell().textContent = from === to ? from : from + "–" + to;
+      row.insertCell().textContent = routes.join(", ") || "Not sent";
+    }
+    review.textContent = state.sending ? "Review stop" : "Review output";
+    confirm.textContent = state.sending ? "Stop sending" : "Start sending";
+    reset();
+  }
+  function open() {
+    populate();
+    sheet.showModal();
+    (state.sending ? review : first).focus();
+  }
+  function refresh() {
+    if (!state) return;
+    button.disabled = false;
+    const ips = state.networks?.list.filter(n => n.sends).map(n => n.address) ?? [];
+    const label = state.sending ? ("Sending " + ips.join(", ")).trim() : "Not sending";
+    if (button.textContent !== label) button.textContent = label;
+    button.classList.toggle("live", state.sending);
+    if (location.hash === "#output" && !sheet.open) {
+      history.replaceState(null, "", location.pathname);
+      open();
+    }
+    const next = JSON.stringify([state.opened, state.sending, state.timecode?.cards, state.outputs, ips]);
+    if (next !== signature && sheet.open) populate();
+    signature = next;
+  }
+  async function change(line) {
+    if (pending) return;
+    pending = review.disabled = confirm.disabled = true;
+    const before = revision;
+    try {
+      const response = await fetch("/command", {method:"POST", body:JSON.stringify({lines:[line]})});
+      if (!response.ok) throw Error("The desk refused this output request.");
+      const result = await response.json();
+      if (line === "yes" && !result.error) return sheet.close();
+      if (before !== revision) return;
+      if (result.error) throw Error(result.error);
+      message(result.reply);
+      review.hidden = true;
+      confirm.hidden = false;
+      confirm.focus();
+    } catch (e) {
+      if (before === revision) {
+        reset();
+        message(e.message, true);
+      }
+    } finally {
+      pending = confirm.disabled = false;
+      review.disabled = blocked;
+    }
+  }
+  button.onclick = open;
+  $("output-close").onclick = () => sheet.close();
+  sheet.onclose = () => revision++;
+  sheet.onkeydown = event => event.stopPropagation();
+  first.onchange = second.onchange = reset;
+  $("output-choice").onsubmit = event => {
+    event.preventDefault();
+    if (!review.disabled && !review.hidden) change(state.sending ? "send off" : ["send",first.value,second.value].filter(Boolean).join(" "));
+  };
+  confirm.onclick = () => change("yes");
+  setInterval(refresh, 300);
+})();
