@@ -140,6 +140,7 @@ function sheetSelect(label, choices) {
 // polling separately from the other views, since source inspection costs more.
 function sheetPoll(path, context, render, period = 750) {
   let key = "", busy = false, since = -Infinity, answer = null, shown = "";
+  let version = "", lastUnit;
   const draw = () => {
     const next = JSON.stringify([path(), context()]);
     if (next !== key) { key = next; answer = null; shown = ""; since = -Infinity; render(null); }
@@ -151,12 +152,17 @@ function sheetPoll(path, context, render, period = 750) {
         if (answer && data.error === "Lumora is busy") return;
         if (key === request && JSON.stringify([path(), context()]) === request) {
           answer = data;
+          version = JSON.stringify(data);
           draw();
         }
       }).catch(() => {}).finally(() => { busy = false; });
     }
-    const display = JSON.stringify([answer, showing]);
-    if (answer && shown !== display) { shown = display; render(answer); }
+    // State ticks between fetches need no traversal of hundreds of rows.
+    if (answer && (shown !== version || lastUnit !== showing)) {
+      shown = version;
+      lastUnit = showing;
+      render(answer);
+    }
   };
   return draw;
 }

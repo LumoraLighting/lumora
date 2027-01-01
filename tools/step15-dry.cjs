@@ -2,7 +2,7 @@
 // Optional --browser tests the actual sandboxed canvas with silent WAV data.
 const assert=require("node:assert/strict");
 const fs=require("node:fs"), os=require("node:os"), path=require("node:path"), net=require("node:net");
-const {spawn}=require("node:child_process");
+const {spawn,spawnSync}=require("node:child_process");
 const dgram=require("node:dgram");
 const root=path.resolve(__dirname,"..");
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -60,6 +60,254 @@ function wav(){
 // Authored synthetic solid-red 16x16, 5 fps, 12 seconds, silent VP8/WebM.
 // Generated with ffmpeg lavfi color, contains no third-party media.
 const syntheticVideo=()=>Buffer.from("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","base64");
+// A mapping kept in a file works on the page as an inline one does.
+async function mappingInAFile(pixel,{send,status,state,storeMapping,mapping}){
+  const apply=async(data,ready)=>{
+    const reference=storeMapping(data);
+    await pixel.locator("#mapping").fill(JSON.stringify(reference));
+    await pixel.getByRole("button",{name:"Validate & apply mapping"}).click();
+    await eventually(async()=>{const s=await status();return s?.file?.pixel_file===reference.pixel_file&&!s.error&&await ready(s);},"mapping from a file: "+JSON.stringify(data.stream_input??data.renderer));
+  };
+  const stream={...mapping,layers:[{kind:"stream"}]};
+  await apply({...stream,stream_input:"tcp",tracking_transform:{axes:[1,-3,2],offset:[1,2,3]}},async()=>await pixel.locator("#nativeMedia").isVisible()&&
+    !await pixel.locator("#browserMedia").isVisible()&&await pixel.getByRole("button",{name:"Start native receiver"}).isEnabled());
+  assert.equal(await pixel.locator("#streamInput").inputValue(),"tcp");
+  assert.equal(await pixel.locator("#trackerAxes").inputValue(),"1,-3,2");
+  assert.equal(await pixel.locator("#trackerOffset").inputValue(),"1,2,3");
+  assert(await pixel.locator("#streamInput").isDisabled(),"the reference cannot be edited by the dropdown");
+  await apply({...stream,stream_input:"file"},async()=>await pixel.locator("#fileMedia").isVisible()&&
+    !await pixel.locator("#browserMedia").isVisible()&&await pixel.getByRole("button",{name:"Play / Jump"}).isEnabled());
+  await apply({...mapping,stream_input:"multiple",loss:"layer",layers:[{kind:"stream",source:"front"},{kind:"stream",source:"back"}]},
+    async()=>await pixel.locator("#names").isVisible()&&await pixel.getByRole("button",{name:"Play / Jump"}).isEnabled()&&
+      await pixel.locator("#movieLoss").inputValue()==="layer");
+  await pixel.locator("#movieName").fill("back");
+  await pixel.locator("#moviePath").fill("/nonexistent/synthetic.webm");
+  await pixel.getByRole("button",{name:"Play / Jump"}).click();
+  await eventually(async()=>(await state()).parts.pixelmap.settings?._session_movie_1?.name==="back","second source of a file mapping plays in its own slot");
+  await apply({...mapping,renderer:"distributed"},async()=>await pixel.locator("#renderer").inputValue()==="distributed"&&
+    await pixel.locator("#distributedControls").isVisible());
+  await pixel.getByRole("button",{name:"Add strip/grid"}).click();
+  assert.match(await pixel.locator("#message").textContent(),/kept in a file/);
+  await send({mapping,_session_movie_1:null,_session_arm:null});
+  await eventually(async()=>{const s=await status();return !s?.error&&!s.file&&!s.source.required&&!s.distributed.required;},"inline mapping again");
+}
+const bytes=value=>Buffer.byteLength(JSON.stringify(value));
+// Connect leaves room for what each input still sends, and Play and Pause send
+// exactly what the desk takes.
+async function inputsAndSettings({page,add,sent,holds,token}){
+  const hex="f".repeat(32),mapping={renderer:"distributed",stream_input:"file",layers:[{kind:"stream"}]};
+  const feed=(settings,shows)=>page.evaluate(([settings,shows,token])=>{
+    window.sets.length=0;
+    window.feed({settings,shows:{rig:[],pixels:4096,preview:[],arm:token,distributed:{required:true,token,workers:[]},...shows}});
+  },[settings,shows,token]);
+  const padded=(settings,size)=>({...settings,filler:"x".repeat(size-bytes({...settings,filler:""}))});
+  await add(16);
+  await feed({mapping},{source:{required:false}});
+  await page.locator("#startWorkers").click();
+  const workers=(await sent(page))[0]._session_workers;
+  await page.locator("#stopWorkers").click();
+  // For each input, the largest thing the session sends after Connect.
+  const source=(input)=>({source:{required:true,input,token}});
+  const command=path=>({token:hex,id:hex,input:"file",address:"",sender:-1,camera:-1,path,width:64,height:64,seconds:0,crop:null,loop:false,paused:false});
+  const names=["front","back","left","right"];
+  const later={
+    browser:[mapping,source("browser"),{_session_frame:{token,publisher:token,seq:9,raster:{width:16,height:16,rgba:"A".repeat(1368)}}}],
+    tcp:[mapping,source("tcp"),{_session_media_receiver:{token,port:9463}}],
+    file:[mapping,source("file"),{_session_video:command("/"+"p".repeat(127))}],
+    multiple:[{...mapping,layers:names.map(name=>({kind:"stream",source:name}))},source("multiple"),
+      Object.fromEntries(names.map((name,i)=>["_session_movie_"+i,{token,name,command:command("/"+"p".repeat(99))}]))],
+    placements:[mapping,{source:{required:false},geometry:{required:true,token,ids:["pixel-one","pixel-two"]}},
+      {_session_geometry:{token,publisher:token,seq:9,places:[["pixel-one",4.5,2,6],["pixel-two",-4.5,2,6]]}}],
+    tracker:[mapping,{source:{required:false},tracking:{required:true,token,ids:["201"],port:null}},
+      {_session_tracking:{token,port:56565,protocol:"psn",interface:"192.168.100.10",sender:"192.168.100.20",group:"236.10.10.10"}}],
+  };
+  for(const [name,[applied,shows,message]] of Object.entries(later)){
+    const room=8192-bytes(message)-bytes({_session_workers:workers});
+    for(const [size,connects] of [[room+10,false],[room-800,true]]){
+      // The size is of the settings before the workers and the message are added.
+      await add(16);
+      await feed(padded({mapping:applied},size),shows);
+      await page.locator("#startWorkers").click();
+      assert.equal((await sent(page)).length,connects?1:0,name+" "+size+": "+await page.locator("#message").textContent());
+      if(connects)await page.locator("#stopWorkers").click();
+    }
+  }
+  // Nothing but the arm is still to be sent.
+  for(const [size,connects] of [[8192-bytes({_session_workers:workers})-20,false],[8192-bytes({_session_workers:workers})-100,true]]){
+    await add(16);
+    await feed(padded({mapping},size),{source:{required:false}});
+    await page.locator("#startWorkers").click();
+    assert.equal((await sent(page)).length,connects?1:0,"arm "+size);
+    if(connects)await page.locator("#stopWorkers").click();
+  }
+  // A command that is already there is counted as it is if it is the longer one,
+  // and a short one does not take the room of the longest path.
+  const long=command("/"+"p".repeat(999)),short=command("/a");
+  const multi={...mapping,stream_input:"multiple",layers:[{kind:"stream",source:"front"}]};
+  for(const [input,applied,current] of [["file",mapping,{_session_video:long}],
+      ["multiple",multi,{_session_movie_0:{token,name:"front",command:long}}],
+      ["file",mapping,{_session_video:short}]]){
+    const settings={mapping:applied,...current};
+    // With the long one there is 20 bytes too little for the arm, and with the
+    // short one there is room for it, but not for a long path.
+    const size=8192-bytes({_session_workers:workers})-(current._session_video===short?200:20);
+    await add(16);
+    await feed(padded(settings,size),source(input));
+    await page.locator("#startWorkers").click();
+    assert.equal((await sent(page)).length,0,"current command, "+input+" "+size);
+    assert.match(await page.locator("#message").textContent(),/a 128-character path for each source.*--store-mapping/);
+  }
+  // A mapping that is already in a file is not told to go there.
+  await add(16);
+  await feed(padded({mapping:{pixel_file:"d".repeat(64)}},8000),{source:{required:false}});
+  await page.locator("#startWorkers").click();
+  const message=await page.locator("#message").textContent();
+  assert.match(message,/would\. Use fewer workers\.$/);assert.doesNotMatch(message,/128-character/);
+  // Play: 8192 bytes go, one more is refused and releases the output.
+  await page.getByText("Local video source",{exact:true}).click();
+  await feed({mapping},source("file"));
+  await page.locator("#moviePath").fill("/synthetic/\u00e4.webm");
+  const play=async(size)=>{
+    await feed(padded({mapping,_session_arm:token},size),source("file"));
+    await page.getByRole("button",{name:"Play / Jump"}).click();
+    return page.evaluate(()=>window.sets);
+  };
+  const first=(await play(2000))[0];
+  const growth=bytes({...padded({mapping,_session_arm:token},2000),...first,_session_arm:undefined})-2000;
+  const fitting=await play(8192-growth);
+  assert.equal(bytes({...padded({mapping,_session_arm:token},8192-growth),...fitting[0],_session_arm:undefined}),8192);
+  assert(fitting[0]._session_video,"a command that fits is sent");
+  // The desk itself draws the line in the same place.
+  const full={...padded({mapping,_session_arm:token},8192-growth),...fitting[0]};delete full._session_arm;
+  assert.equal(await holds(full),true);
+  assert.equal(await holds({...full,filler:full.filler+"x"}),false);
+  assert.deepEqual(await play(8192-growth+1),[{_session_arm:null}]);
+  assert.match(await page.locator("#message").textContent(),/would be 8193 bytes.*Output released/);
+  // The buttons still belong to the source that is playing, not the refused one.
+  const old=(await play(2000))[0]._session_video.id;
+  assert.deepEqual(await play(8192),[{_session_arm:null}]);
+  await feed({mapping},source("file"));
+  await page.getByRole("button",{name:"Pause"}).click();
+  assert.equal((await page.evaluate(()=>window.sets))[0]._session_video.id,old);
+  // Resume is a byte longer than Pause: what does not fit changes nothing.
+  const playing=(await play(2000))[0]._session_video;
+  await feed(padded({mapping,_session_video:playing},8192),source("file"));
+  await page.getByRole("button",{name:"Pause"}).click();
+  const paused=(await page.evaluate(()=>window.sets))[0]._session_video;
+  assert.equal(paused.paused,true,"Pause makes the settings shorter and goes");
+  await feed(padded({mapping,_session_video:paused},8192),source("file"));
+  await page.getByRole("button",{name:"Resume"}).click();
+  assert.deepEqual(await page.evaluate(()=>window.sets),[]);
+  assert.equal(await page.locator("#moviePause").textContent(),"Resume");
+  assert.doesNotMatch(await page.locator("#message").textContent(),/Output released/);
+  await feed({mapping,_session_video:paused},source("file"));
+  await page.getByRole("button",{name:"Resume"}).click();
+  assert.equal((await page.evaluate(()=>window.sets))[0]._session_video.paused,false,"Resume again resumes");
+  // Stop goes however full the settings are.
+  await feed(padded({mapping},8300),source("file"));
+  await page.locator("#movieStop").click();
+  assert.equal((await page.evaluate(()=>window.sets))[0]._session_video,null);
+  // A new file takes the button back to Pause.
+  const started=(await play(2000))[0]._session_video;
+  await feed({mapping,_session_video:started},source("file"));
+  await page.getByRole("button",{name:"Pause"}).click();
+  assert.equal(await page.locator("#moviePause").textContent(),"Resume");
+  await play(2000);
+  assert.equal(await page.locator("#moviePause").textContent(),"Pause","a new file is not paused");
+}
+// What the page does with a reference in its editor.
+async function fileInEditor(page,token){
+  const reference={pixel_file:"d".repeat(64)},inline={renderer:"cpu",strips:[],layers:[]};
+  const feed=(settings,file)=>page.evaluate(([settings,file,token])=>window.feed({settings,shows:{pixels:1,preview:[],arm:token,file,
+    rig:[{id:"u",number:1,kind:"k",whole:true,cells:[1,2]}],distributed:{required:false},source:{required:false}}}),[settings,file,token]);
+  const value=id=>page.locator("#"+id).inputValue(),disabled=()=>Promise.all(["renderer","movieLoss","streamInput"].map(id=>page.locator("#"+id).isDisabled()));
+  await feed({mapping:reference},{pixel_file:"e".repeat(64),renderer:"distributed",stream_input:"tcp",loss:"layer",axes:[3,2,1],offset:[4,5,6]});
+  assert.deepEqual([await value("renderer"),await value("streamInput"),await value("movieLoss"),await value("trackerAxes")],
+    ["cpu","browser","all","1,2,3"],"what another file holds is not shown");
+  assert.deepEqual(await disabled(),[true,true,true]);
+  assert.match(await page.locator("#workerDraftStatus").textContent(),/–16 paired workers/);
+  // Every tool that edits the draft says that a file is not edited here.
+  const edits={trackerTransform:"click",bindMarker:"click",unbindMarker:"click",movieLoss:"change",streamInput:"change",
+    renderer:"change",addStream:"click",append:"click",byDensity:"click",addShader:"click",zoneAdd:"click",addText:"click",calibration:"file"};
+  const before=await value("mapping");
+  for(const [id,how] of Object.entries(edits)){
+    await page.evaluate(()=>{document.getElementById("message").textContent="";document.getElementById("textLayer").value="A";});
+    if(how==="file")await page.locator("#"+id).setInputFiles({name:"c.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({types:{k:{spectra:{}}}}))});
+    else await page.evaluate(([id,how])=>document.getElementById(id)["on"+how](),[id,how]);
+    await eventually(async()=>/kept in a file/.test(await page.locator("#message").textContent()),id+" on a reference");
+    assert.equal(await value("mapping"),before,id);
+  }
+  // A draft that is being written is not put back by news about the file.
+  await page.locator("#mapping").fill(JSON.stringify(inline));
+  assert.deepEqual(await disabled(),[false,false,false]);
+  await feed({mapping:reference},null);
+  assert.deepEqual(await disabled(),[false,false,false]);
+  await page.locator("#mapping").fill(JSON.stringify(reference));
+  assert.deepEqual(await disabled(),[true,true,true]);
+  await page.locator("#mapping").fill(JSON.stringify({...inline,types:{padding:"x".repeat(7600)}}));
+  await page.evaluate(()=>document.getElementById("addShader").onclick());
+  assert.match(await page.locator("#message").textContent(),/exceeds .* bytes.*pixelmap\.py --store-mapping/);
+  await page.close();
+}
+// The pages alone, with a made-up desk, then what they send against the real one.
+async function workersAndSettings(browser,{send,state,base,errors,mapping}){
+  // Whether the desk takes these as all the settings of the plugin.
+  const holds=async(settings)=>{
+    await send(Object.fromEntries(Object.keys((await state()).parts.pixelmap.settings??{}).map(key=>[key,null])));
+    const r=await fetch(base+"/part",{method:"POST",headers:{"Content-Type":"application/json","Origin":base},body:JSON.stringify({plugin:"pixelmap",set:settings})});
+    const answer=await r.json(),taken=r.ok&&!answer.error;
+    await send({...Object.fromEntries(Object.keys(settings).map(key=>[key,null])),mapping});
+    return taken;
+  };
+  const open=async(name)=>{
+    const page=await browser.newPage();page.on("pageerror",e=>errors.push(name+": "+e));
+    await page.setContent("<script>window.sets=[];window.lumora={on:f=>window.feed=f,set:v=>window.sets.push(v)}</script>"+
+      fs.readFileSync(path.join(root,"plugins/pixelmap",name),"utf8"));
+    return page;
+  };
+  const token="a".repeat(32),sent=async(page)=>page.evaluate(()=>window.sets.filter(s=>s._session_workers));
+  const page=await open("map.html");
+  const show=async(settings)=>page.evaluate(([settings,token])=>window.feed({settings,shows:{rig:[],pixels:4096,preview:[],arm:token,
+    distributed:{required:true,token,workers:[]},source:{required:true,input:"browser",token}}}),[settings,token]);
+  const add=async(count)=>{
+    await page.locator("#clearWorkers").click();
+    for(let i=1;i<=count;i++){
+      await page.locator("#workerAddress").fill("192.168.100."+(100+i));
+      await page.locator("#workerFingerprint").fill("b".repeat(64));
+      await page.locator("#workerToken").fill("c".repeat(64));
+      await page.locator("#addWorker").click();
+    }
+  };
+  const listed=async()=>(await page.locator("#workerDraftStatus").textContent()).split(" · ").length;
+  // The desk takes these workers and a browser video frame of the largest size.
+  const accepted=async(data,workers)=>{
+    const frame={token,publisher:token,seq:Number.MAX_SAFE_INTEGER,raster:{width:16,height:16,rgba:Buffer.alloc(1024,255).toString("base64")}};
+    await send({mapping:data,_session_workers:workers,_session_frame:frame,_session_arm:token});
+    await send({mapping,_session_workers:null,_session_frame:null,_session_arm:null});
+  };
+  const reference={pixel_file:"d".repeat(64)};
+  await show({mapping:reference});
+  await page.getByText("Distributed render workers",{exact:true}).click();
+  await add(17);
+  assert.equal(await listed(),16);
+  assert.match(await page.locator("#message").textContent(),/Maximum sixteen/);
+  await page.locator("#startWorkers").click();
+  const connected=await sent(page);
+  assert.equal(connected.length,1);assert.equal(connected[0]._session_workers.workers.length,16);
+  await accepted(reference,connected[0]._session_workers);
+  await page.locator("#stopWorkers").click();
+  await inputsAndSettings({page,add,sent,holds,token});
+  await page.close();
+  await fileInEditor(await open("map.html"),token);
+  const nodes=await open("nodes.html");
+  await nodes.evaluate(reference=>window.feed({settings:{mapping:reference},tempo:120}),reference);
+  assert.match(await nodes.locator("#error").textContent(),/kept in a file/);
+  await nodes.locator("#add").click();
+  await nodes.locator("#apply").click();
+  assert.match(await nodes.locator("#error").textContent(),/kept in a file/);
+  assert.equal(await nodes.evaluate(()=>window.sets.length),0);
+  await nodes.close();
+}
 async function main(){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"lumora-step15-")),port=await freePort(),base="http://127.0.0.1:"+port;
   const rig=path.join(home,"rig"),file=path.join(home,"show.json");
@@ -73,9 +321,17 @@ async function main(){
     {type:"plugin:pixelmap/map",x:0,y:0,w:740,h:620},
     {type:"plugin:reference-media/transport",x:750,y:0,w:790,h:620}
   ]}]});
+  // Where mappings too large for a setting are kept.
+  const media=path.join(home,"media");fs.mkdirSync(media);
+  const storeMapping=(data)=>{
+    write(path.join(home,"draft.json"),data);
+    const run=spawnSync("python3",[path.join(root,"plugins/pixelmap/pixelmap.py"),"--store-mapping",path.join(home,"draft.json")],
+      {env:{...process.env,LUMORA_PIXEL_MEDIA:media},encoding:"utf8"});
+    assert.equal(run.status,0,run.stderr);return JSON.parse(run.stdout);
+  };
   const bin=process.env.LUMORA_PLAY||path.join(root,"target","debug",process.platform==="win32"?"lumora-play.exe":"lumora-play");
   const desk=spawn(bin,["--rig",rig,"--profile",path.join(root,"profiles/generic-rgbw.json"),"--cues",file,"--ui",String(port),"--fade","0"],
-    {cwd:root,env:{...process.env,LUMORA_HOME:home},stdio:["pipe","inherit","inherit"]});
+    {cwd:root,env:{...process.env,LUMORA_HOME:home,LUMORA_PIXEL_MEDIA:media},stdio:["pipe","inherit","inherit"]});
   const done=new Promise((resolve,reject)=>{desk.on("exit",resolve);desk.on("error",reject);});
   let browser;
   try{
@@ -341,6 +597,9 @@ async function main(){
       await pixel.getByRole("button",{name:"Arm mapped output (dry)"}).click();
       await eventually(async()=>{const s=await state();const p=s.parts?.pixelmap?.shows;if(p?.armed&&s.units[0].levels.white===13107)return true;throw Error(JSON.stringify({armed:p?.armed,configuration:p?.configuration,white:s.units[0].levels.white,error:p?.error}));},"browser calibrated output");
       await pixel.getByRole("button",{name:"Release output"}).click();
+
+      await mappingInAFile(pixel,{send,status,state,storeMapping,mapping});
+      await workersAndSettings(browser,{send,state,base,errors,mapping});
 
       await media.locator('#files').setInputFiles([
         {name:"Silence A.wav",mimeType:"audio/wav",buffer:wav()},

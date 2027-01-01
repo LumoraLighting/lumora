@@ -49,6 +49,29 @@ impl Folders {
         }
     }
 
+    /// Only an installed app may supply executables. Never search the
+    /// directory from which the desk was started for a runtime.
+    pub fn python(&self, args: &[String]) -> std::process::Command {
+        let runtime = self.resources.join("runtime");
+        let python = runtime.join("python/bin/python3");
+        let mut command = if self.bundled && python.is_file() {
+            std::process::Command::new(python)
+        } else {
+            std::process::Command::new("python3")
+        };
+        command.args(["-I", "-B"]);
+        // Isolated mode removes the script directory as well. Allow sibling
+        // modules after the standard library, without interpolating the path.
+        if args.first().is_some_and(|s| !s.starts_with('-')) {
+            command.args(["-c", "import os,runpy,sys; sys.argv.pop(0); sys.path.append(os.path.dirname(os.path.abspath(sys.argv[0]))); runpy.run_path(sys.argv[0],run_name='__main__')"]);
+        }
+        command.args(args).env_remove("LUMORA_VIDEO_BIN");
+        if self.bundled {
+            command.env("LUMORA_VIDEO_BIN", runtime.join("bin"));
+        }
+        command
+    }
+
     pub fn plugins(&self) -> Vec<PathBuf> {
         vec![self.resources.join("plugins"), Host::own(&self.home)]
     }
@@ -77,34 +100,8 @@ impl Folders {
         Some(self.home.join("show.json"))
     }
 
-    /// Make the built-in gel books available to the existing single-folder
-    /// colour reader. Never replace a book the operator already has.
-    pub fn install_books(&self) -> Result<(), String> {
-        if !self.bundled {
-            return Ok(());
-        }
-        let books = self.home.join("colour/books");
-        for file in files(&self.resources.join("gels"))? {
-            let Some(name) = file.file_name() else {
-                continue;
-            };
-            let dest = books.join(name);
-            if dest.try_exists().map_err(|e| e.to_string())? {
-                continue;
-            }
-            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            crate::gels::Book::read(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-            fs::create_dir_all(&books).map_err(|e| format!("{}: {e}", books.display()))?;
-            use std::io::Write;
-            match fs::File::create_new(&dest) {
-                Ok(mut out) => out
-                    .write_all(&bytes)
-                    .map_err(|e| format!("{}: {e}", dest.display()))?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(format!("{}: {e}", dest.display())),
-            }
-        }
-        Ok(())
+    pub(crate) fn supplied_books(&self) -> Option<PathBuf> {
+        self.bundled.then(|| self.resources.join("gels"))
     }
 }
 

@@ -5,6 +5,7 @@ No network DMX output; only the desk/engine's local plugin connections.
 from pathlib import Path
 import json
 import os
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -106,7 +107,7 @@ def main():
                 setter.batch_id=2
                 started=time.monotonic()
                 setter.set_atomic(full)
-                print(f"Committed {len(wanted)} values in {(time.monotonic()-started)*1000:.1f} ms (debug dry engine)",flush=True)
+                print(f"Committed {len(wanted)} values in {(time.monotonic()-started)*1000:.1f} ms (dry engine)",flush=True)
                 assert snapshot()==wanted,"complete frame differs from expected encoded values"
                 setter.set_atomic(release)
                 assert snapshot()==before,"complete batch release did not restore underlying look"
@@ -114,6 +115,30 @@ def main():
                 assert setter.indexed and not observer.indexed
                 setter.send_pixels(full,wanted,{})
                 assert snapshot()==wanted
+                # Measure the host path through an actual ACK. Worker replies
+                # are synthetic so this does not measure network latency.
+                pixels = tuple(p.Pixel(f,k,(0.,0.,0.),tuple(f"{c}.{k}" for c in names),
+                                       True,1.,4.) for f in ids for k in range(1,cells+1))
+                plan = p.Plan(pixels,(),renderer="distributed")
+                class Replies:
+                    def compose(self,positions,linear,seconds,source):
+                        return [source]*len(positions)
+                cache, replies = p.RenderDeltaCache(), Replies()
+                held = wanted
+                times = []
+                for i in range(32):
+                    started = time.perf_counter()
+                    current,_ = p.render(plan,i/30,((i+1)/40,)*4,coordinator=replies,cache=cache)
+                    setter.send_pixels(None,current,held)
+                    if i >= 2:
+                        times.append(1000*(time.perf_counter()-started))
+                    held = current
+                if snapshot() != held or len(held) != len(wanted):
+                    raise AssertionError("dense LPX1 frame differs from rendered values")
+                print(f"4096 RGBW conversion through ACK: median {statistics.median(times):.2f} ms "
+                      f"p95 {sorted(times)[28]:.2f} ms (30 frames; not a frame rate: "
+                      "the plugin also waits 25 ms after each frame)",flush=True)
+                setter.send_pixels(None,wanted,held)
                 newer = dict(wanted)
                 newer[next(iter(wanted))] = 100
                 setter.send_pixels(p.packet(newer,wanted),newer,wanted)

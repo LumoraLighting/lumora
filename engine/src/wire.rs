@@ -42,14 +42,14 @@ use crate::cues::CueList;
 use crate::fade::FadeSettings;
 use crate::library::Library;
 use crate::masters::{Levels, Masters};
-use crate::playback::{Mix, Shape};
+use crate::playback::{Holder, Mix, Shape};
 use crate::profile::{Profile, Values};
 use crate::rig::{Types, Units};
 use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 46;
+pub const VERSION: u32 = 48;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -603,6 +603,10 @@ pub enum Request {
         /// its show is another one.
         anyway: bool,
     },
+    /// Change output on the running dry-started engine. Desk only.
+    Output(Option<Send>),
+    /// Leave page-enabled output running when the desk disconnects.
+    KeepOutput,
     /// Stop sending on one of two network cards, to try the other, or start
     /// again. It is not kept: an engine that starts, also after a crash, sends
     /// on both, and so does one whose desk has gone. Only the desk may say it.
@@ -671,6 +675,8 @@ pub enum Ask {
     Unit(String),
     /// [`Answer::Why`], for a unit by its id.
     Why(String),
+    /// [`Answer::Holders`]
+    Holders,
     /// [`Answer::Rig`]
     Rig,
     /// [`Answer::Cues`], of the main list
@@ -973,6 +979,8 @@ pub enum Answer {
     },
     /// Each attribute of the unit, in order.
     Why(Vec<Why>),
+    /// What decides all that is held, see [`crate::playback::Playback::holders`].
+    Holders(Vec<Holder>),
     Programmer(Vec<(String, String, u16)>),
     /// The units in order.
     Rig(Vec<RigUnit>),

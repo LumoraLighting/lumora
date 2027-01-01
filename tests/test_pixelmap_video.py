@@ -1,5 +1,6 @@
 """No installed decoder, camera, service or output device required."""
 import json
+import os
 import tempfile
 import threading
 import time
@@ -40,6 +41,26 @@ class Decoder:
 
 
 class InstallationTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Mac runtime names")
+    def test_runtime_search_order(self):
+        with tempfile.TemporaryDirectory(prefix="Lumora video ") as folder:
+            system, app, custom = (Path(folder) / name for name in ("system", "app", "custom"))
+            for base in (system, app, custom):
+                base.mkdir()
+                for name in ("ffmpeg", "ffprobe"):
+                    tool = base / name
+                    tool.write_text("#!/bin/sh\nexit 0\n")
+                    tool.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(system), "LUMORA_VIDEO_BIN": str(app)}, clear=True):
+                def pair(base):
+                    return str(base / "ffmpeg"), str(base / "ffprobe")
+
+                self.assertEqual(video.programs(), pair(app))
+                with patch.dict(os.environ, {"LUMORA_FFMPEG": str(custom / "ffmpeg")}):
+                    self.assertEqual(video.programs(), pair(custom))
+                (app / "ffprobe").unlink()
+                self.assertEqual(video.programs(), pair(system))
+
     def test_missing_ffmpeg(self):
         with patch.object(video.shutil, "which", return_value=None):
             with self.assertRaisesRegex(ValueError, "Install ffmpeg.*LUMORA_FFMPEG"):
