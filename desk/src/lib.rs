@@ -22,6 +22,7 @@ mod delegation;
 pub mod earlier;
 pub mod editor;
 pub mod families;
+pub mod folders;
 pub mod follow;
 pub mod gdtf;
 pub mod gels;

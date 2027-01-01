@@ -116,6 +116,26 @@ impl Library {
         library
     }
 
+    // Reading and editing must agree about which book owns each name.
+    fn for_show(folder: &Path) -> Self {
+        let mut library = Self::read(folder);
+        if let Some(books) = crate::folders::Folders::discover()
+            .ok()
+            .and_then(|folders| folders.supplied_books())
+        {
+            // add_book keeps the first book by logical name and reports duplicates.
+            let mut left = MAX_TOTAL_BYTES;
+            library.load(
+                &books,
+                MAX_BOOKS,
+                gels::MAX_BYTES,
+                &mut left,
+                Library::add_book,
+            );
+        }
+        library
+    }
+
     /// Read the library of `show`, if it is in another folder than the one that
     /// was read last. Without a show the library is empty. Tells whether this
     /// changed which folder the library is of.
@@ -124,7 +144,7 @@ impl Library {
         if folder == self.folder {
             return false;
         }
-        *self = folder.map(|f| Library::read(&f)).unwrap_or_default();
+        *self = folder.map(|f| Library::for_show(&f)).unwrap_or_default();
         true
     }
 
@@ -132,7 +152,7 @@ impl Library {
     /// to it.
     pub fn reread(&mut self) {
         if let Some(folder) = &self.folder {
-            *self = Library::read(folder);
+            *self = Library::for_show(folder);
         }
     }
 
@@ -354,10 +374,16 @@ pub fn store_gel(
     change: impl FnOnce(Option<&Book>) -> Result<Book, String>,
 ) -> Result<PathBuf, String> {
     let books = plain_folder(folder, BOOKS)?;
-    let library = Library::read(folder);
+    let library = Library::for_show(folder);
     library.all_read(&books)?;
     let old = library.book(name);
     let file = library.files.get(&compared(name));
+    // Even a bundled book marked as own must never be written or shadowed.
+    if file.is_some_and(|path| path.parent() != Some(books.as_path())) {
+        return Err(format!(
+            "{name} is not one of your own books, so it is not written"
+        ));
+    }
     let new = change(old)?;
     let same = |bytes: &[u8]| Book::read(bytes).ok().as_ref() == old;
     let kind = (MAX_BOOKS, gels::MAX_BYTES);
