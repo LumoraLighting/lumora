@@ -86,6 +86,7 @@ async function output() {
   try {
     const state = await (await fetch("/state")).json();
     if (typeof state.sending !== "boolean") throw Error();
+    updateNotice(state.updates);
     const cards = state.networks?.list.filter(n => n.sends).map(n => n.address) ?? [];
     const link = label.querySelector("a") || document.createElement("a");
     link.href = "/canvas#output";
@@ -97,3 +98,42 @@ async function output() {
 output();
 setInterval(output, 3000);
 request({action: "list"});
+
+let previousNotice;
+function updateNotice(settings) {
+  if (!settings || previousNotice === JSON.stringify(settings)) return;
+  previousNotice = JSON.stringify(settings);
+  const section = document.getElementById("release-notice") || document.createElement("section");
+  section.id = "release-notice";
+  section.replaceChildren();
+  const text = document.createElement("p");
+  text.textContent = settings.consent === null
+    ? "May Lumora check GitHub once a day for new versions? No checks unless you say yes. Nothing is installed automatically. "
+    : settings.consent ? "Daily update checks are on. " : "Update checks are off. ";
+  section.append(text);
+  if (settings.latest) {
+    const link = document.createElement("a");
+    link.textContent = "Lumora " + settings.latest + " is available";
+    link.href = "https://github.com/LumoraLighting/lumora/releases/tag/" + encodeURIComponent(settings.latest);
+    link.rel = "noreferrer";
+    link.target = "_blank";
+    text.append(link, " ");
+  }
+  for (const allow of [false, true]) {
+    if (allow === settings.consent) continue;
+    const button = document.createElement("button");
+    button.textContent = settings.consent === null ? (allow ? "Yes" : "No") : (allow ? "Allow daily checks" : "Turn off");
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const response = await fetch("/command", {method:"POST", body:JSON.stringify({lines:[allow ? "updates yes" : "updates no"]})});
+        const result = await response.json();
+        if (result.error) throw Error(result.error);
+        await output();
+      } catch (e) { fail(e.message); }
+      finally { button.disabled = false; }
+    };
+    text.append(button, " ");
+  }
+  if (!section.isConnected) document.querySelector("main").append(section);
+}

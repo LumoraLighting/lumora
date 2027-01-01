@@ -41,6 +41,7 @@ pub mod mix;
 pub mod msc;
 pub mod mtc;
 pub mod mvr;
+pub mod news;
 pub mod objects;
 pub mod osc;
 pub mod outside;
