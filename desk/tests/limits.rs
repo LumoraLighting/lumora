@@ -185,7 +185,9 @@ const LINES: &[(&str, &[&str])] = &[
     ("offset [ATTRIBUTE] off", &["offset off"]),
     ("clear", &["clear"]),
     ("home [ATTRIBUTE]", &["home", "home dimmer", "home cyan"]),
+    ("home only ATTRIBUTES", &["home only dimmer cyan"]),
     ("sneak [SECONDS]", &["sneak", "sneak 1"]),
+    ("sneak only ATTRIBUTES", &["sneak only dimmer cyan"]),
     (
         "highlight [on|off]",
         &["highlight", "highlight on", "highlight off"],

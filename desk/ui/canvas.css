@@ -929,3 +929,24 @@ kbd { font: inherit; font-size: var(--size-small); border: 1px solid var(--line)
 .fixture-name button[aria-pressed=true], #pages [aria-current] { background: var(--chosen); color: var(--on-next); }
 .fixture-sheet-grid th, .sheet .head { background: var(--heading); }
 .part:has(> .ask) > h2 { padding-right: 56px; }
+
+/* Values is a horizontal part. Narrow panels can scroll to More. */
+.values-part { height: 100%; }
+.value-strip { display: flex; height: 100%; gap: var(--gap); overflow-x: auto; scrollbar-width: thin; }
+.strip-block { flex: 1 0 auto; display: grid; grid-template-columns: repeat(var(--count), auto); grid-template-rows: auto minmax(0, 1fr); gap: 1px; }
+.strip-heading { grid-column: 1/-1; display: flex; gap: var(--gap); align-items: center; }
+/* As wide with a name as without one, so that no value moves from under the
+   pointer when a name comes or goes. A long name takes two lines. */
+.strip-heading span { flex: 1; width: 0; min-width: 14em; max-height: 2.2em; overflow: hidden; overflow-wrap: anywhere; line-height: 1.1; color: var(--muted); }
+.strip-heading button { padding: 0 var(--gap); }
+.strip-value { min-width: 8em; display: flex; flex-direction: column; justify-content: space-between; background: var(--heading); padding: 1px var(--gap); border-bottom: 2px solid var(--line); cursor: ew-resize; touch-action: none; user-select: none; }
+.strip-value[data-status=hand] { color: var(--held); border-color: currentColor; }
+.strip-value[data-status=up] { color: var(--up); border-color: currentColor; }
+.strip-value[data-status=down] { color: var(--down); border-color: currentColor; }
+.strip-value[data-status=unchanged] { color: var(--unchanged); border-color: currentColor; }
+.strip-value:focus-visible { outline-offset: -2px; }
+.strip-value strong { color: var(--text); white-space: nowrap; line-height: 1.2; }
+.strip-value small { display: inline-block; min-width: 1ch; color: inherit; }
+.strip-value b { white-space: nowrap; line-height: 1.2; }
+.value-rail { flex: none; position: relative; height: var(--track); background: var(--ground); }
+.value-rail i { position: absolute; height: 100%; background: currentColor; }

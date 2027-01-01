@@ -200,8 +200,18 @@ pub const ACTIONS: &[Action] = &[
     ),
     a(
         Values,
+        "home only ATTRIBUTES",
+        "Set these values of the selected units to their defaults",
+    ),
+    a(
+        Values,
         "sneak [SECONDS]",
         "Let go of what is set by hand on the selected units, with a fade",
+    ),
+    a(
+        Values,
+        "sneak only ATTRIBUTES",
+        "Let go of these values that are set by hand on the selected units",
     ),
     a(Values, "gel BOOK NUMBER", "Set the colour of a gel filter"),
     a(

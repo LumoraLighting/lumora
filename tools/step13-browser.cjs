@@ -8,6 +8,7 @@ const path = require("node:path");
 const net = require("node:net");
 const { chromium } = require("playwright");
 const fixtureTable = require("./step16-fixtures.cjs");
+const valueStrip = require("./step16-values.cjs");
 
 async function freePort() {
   const server = net.createServer();
@@ -144,6 +145,7 @@ async function main() {
     assert.equal((await get()).sending, false);
     console.log("Step 13 browser smoke test passed.");
     await fixtureTable(browser, root, await freePort());
+    await valueStrip(browser, root, await freePort());
     console.log("Fixture table browser test passed.");
   } finally {
     if (browser) await browser.close();

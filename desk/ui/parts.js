@@ -4184,6 +4184,11 @@ const parts = {
     },
   },
 
+  values: {
+    name: "Values", about: "Adjust selected fixtures by feature", group: LIGHT, size: [1370, 122],
+    make: valueStrip,
+  },
+
   faders: {
     name: "Faders", about: "Values for what is selected", group: LIGHT, size: [420, 300],
     make(body) {
