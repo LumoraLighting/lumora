@@ -150,6 +150,12 @@ const LINES: &[(&str, &[&str])] = &[
         "backup take [anyway]",
         &["backup take", "backup take anyway"],
     ),
+    (
+        "send CARD [CARD]",
+        &["send 127.0.0.1", "send 127.0.0.1 127.0.0.1"],
+    ),
+    ("send off", &["send off"]),
+    ("yes", &["yes"]),
     ("main take [anyway]", &["main take", "main take anyway"]),
     (
         "network 1|2 on|off",
@@ -1915,5 +1921,20 @@ fn palettes_and_group_recipes_respect_authored_scope() {
             "Max",
             &["clear", "Group 1 Reference At 50", "list 2", "Store Cue 8"]
         )
+        .is_err());
+}
+
+#[test]
+fn output_requires_unrestricted_change_rights() {
+    let mut r = load();
+    for right in [Right::Look, Right::Play] {
+        assert!(r.allow_output(right).is_err());
+    }
+    assert!(r.allow_output(Right::Change).is_ok());
+    let mut desk = Desk::limited("output");
+    assert!(desk
+        .r
+        .as_user("Kim", "127.0.0.1", false, |r| r.allow_output(Right::Change))
+        .unwrap()
         .is_err());
 }

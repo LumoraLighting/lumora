@@ -49,7 +49,7 @@ use crate::route::Routes;
 use crate::shown::Shown;
 use crate::stage::Live;
 
-pub const VERSION: u32 = 47;
+pub const VERSION: u32 = 48;
 /// Plugins from this version on still mean what they say.
 pub const PLUGINS_FROM: u32 = 2;
 
@@ -603,6 +603,10 @@ pub enum Request {
         /// its show is another one.
         anyway: bool,
     },
+    /// Change output on the running dry-started engine. Desk only.
+    Output(Option<Send>),
+    /// Leave page-enabled output running when the desk disconnects.
+    KeepOutput,
     /// Stop sending on one of two network cards, to try the other, or start
     /// again. It is not kept: an engine that starts, also after a crash, sends
     /// on both, and so does one whose desk has gone. Only the desk may say it.

@@ -1247,6 +1247,56 @@ impl Runner {
         }
     }
 
+    pub fn sending_card(&self) -> Option<std::net::Ipv4Addr> {
+        let Link::There(client) = &self.link else {
+            return None;
+        };
+        client.welcome.send.as_ref().map(|s| s.interface)
+    }
+
+    pub fn keep_output(&self) -> Result<(), String> {
+        let Link::There(client) = &self.link else {
+            return Err(LOST.into());
+        };
+        client.request(&Request::KeepOutput)?;
+        Ok(())
+    }
+
+    pub fn change_output(&mut self, change: crate::sending::Change) -> Result<String, String> {
+        use crate::sending::Change;
+        use lumora_engine::wire::{Second, Send};
+        let Link::There(client) = &mut self.link else {
+            return Err(LOST.into());
+        };
+        let target = match change {
+            Change::Off => None,
+            Change::On(interface, second) => Some(Send {
+                interface,
+                to: None,
+                priority: 100,
+                second: second.map(|interface| Second {
+                    interface,
+                    to: None,
+                }),
+            }),
+        };
+        client.request(&Request::Output(target.clone()))?;
+        client.welcome.send = target.clone();
+        self.watch = Watch::new();
+        let Some(send) = target else {
+            return Ok("Not sending".into());
+        };
+        let saved = crate::folders::home().and_then(|home| {
+            crate::autosave::write_private(&home.join("last-card"), &send.interface.to_string())
+                .map_err(|e| e.to_string())
+        });
+        let mut text = format!("Sending {send}");
+        if let Err(e) = saved {
+            text.push_str(&format!(". Cannot remember the card: {e}"));
+        }
+        Ok(text)
+    }
+
     /// Turn a network off or on, see [`Request::Network`]. Only call this for
     /// the person at the computer.
     pub fn switch_network(&mut self, network: u8, on: bool) -> Result<String, String> {
@@ -5480,6 +5530,20 @@ impl Runner {
                 };
                 return Ok(Reply::Network { network, on });
             }
+            ("cards", "") => return Ok(Reply::Text(crate::sending::cards())),
+            ("send", words) => {
+                self.unlimited("output on all network cards")?;
+                crate::sending::Change::parse(words)?;
+                return Ok(Reply::Text(
+                    "Ask for output directly on the control page".into(),
+                ));
+            }
+            ("yes", "") => {
+                self.unlimited("output on all network cards")?;
+                return Ok(Reply::Text(
+                    "Confirm output directly on the control page".into(),
+                ));
+            }
             ("networks", "") => return Ok(Reply::Text(self.networks_text())),
             ("apps", "") => return Ok(Reply::Apps(apps::Order::List)),
             ("app", words) => return apps::order(words).ok_or(APP)?.map(Reply::Apps),
@@ -6528,6 +6592,14 @@ impl Runner {
         };
         let send = client.welcome.send.as_ref()?;
         Some((send.to?, send.second.and_then(|s| s.to)))
+    }
+
+    /// Changing physical output affects the entire rig.
+    pub fn allow_output(&mut self, right: Right) -> Result<(), String> {
+        if right != Right::Change {
+            return Err("Changing output needs the right to change the show".into());
+        }
+        self.unlimited("output on all network cards")
     }
 
     /// Where the universes go, one line for those that go together.
