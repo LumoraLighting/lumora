@@ -49,6 +49,78 @@ use lumora_engine::rig::{Rig, Units};
 use lumora_engine::wire::{Config, Offer, Patched, Readiness, Second, Send, Standby};
 use serde_json::{json, Value};
 
+use lumora_desk::start;
+use std::sync::atomic::AtomicBool;
+
+// Dynamic values include commands, plugin replies and credentials. Only
+// persist the fixed part of a diagnostic, never its untrusted arguments.
+macro_rules! println {
+    ($fmt:literal $(,$arg:expr)* $(,)?) => {
+        if start::app() {
+            let prefix = $fmt.split('{').next().unwrap_or_default().trim();
+            start::log(if prefix.is_empty() { "Desk message (details private)" } else { prefix });
+        } else {
+            std::println!($fmt $(,$arg)*)
+        }
+    };
+}
+
+static END: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn signals() -> Result<(), String> {
+    extern "C" fn end(_: i32) {
+        END.store(true, Ordering::Relaxed);
+    }
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    for sig in [2, 15] {
+        // SAFETY: SIGINT and SIGTERM use the C ABI. The handler only
+        // stores a lock-free flag. The desk thread does all cleanup.
+        if unsafe { signal(sig, end) } == usize::MAX {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    Ok(())
+}
+
+enum Page {
+    Terminal(u16),
+    App(start::Instance, TcpListener),
+}
+
+fn app() -> Result<(), String> {
+    let dir = home()?;
+    let failed = |e| format!("Cannot start Lumora in {}: {e}", dir.display());
+    match start::launch(&dir).map_err(failed)? {
+        start::Launch::Already(port) => {
+            let url = format!("http://127.0.0.1:{port}/");
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            if !Command::new(opener)
+                .arg(&url)
+                .status()
+                .map_err(failed)?
+                .success()
+            {
+                return Err(format!("Open {url} in your browser"));
+            }
+            Ok(())
+        }
+        start::Launch::First(instance, listener) => {
+            start::logging(&dir).map_err(failed)?;
+            #[cfg(unix)]
+            signals()?;
+            let args = parse(std::iter::empty())?;
+            run(args, Some(Page::App(instance, listener)))
+        }
+    }
+}
+
 const USAGE: &str = "usage: lumora-play [--rig DIR] [--profile FILE] [--cues FILE] [--fade SECONDS] [--rate HZ] [--ui PORT [--network ADDRESS [--network ADDRESS]]]
                    [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]] [--priority N]] [--offer ADDRESS:PORT [--offer ADDRESS:PORT]]
        lumora-play --backup ADDRESS:PORT [--backup ADDRESS:PORT] --key KEY [--rate HZ] [--send --interface ADDRESS [--second ADDRESS] [--unicast ADDRESS[:PORT][,ADDRESS[:PORT]]]]
@@ -67,6 +139,7 @@ Without --unicast, the show says where each universe goes, see output. In a new 
 A receiver can have another address on the second network: --unicast FIRST,SECOND, or in the show output 1 sacn FIRST,SECOND. Without one, the same address is used on both.
 --priority is the sACN priority of everything that is sent, 0 to 200, default 100.
 --fade is the time for release and cues without their own, default 3. --rate is 1 to 44, default 40.
+--app starts a dry run without a terminal, on 127.0.0.1 from port 7070.
 --ui serves a control page to browsers on this computer only, for example --ui 7070.
 --network also serves it on this address of this computer, for users on the network, each with their key, see user. Nothing of it is encrypted.
 --offer, --backup and --network can each be given twice, with one address for each of two networks. A backup is connected on both, uses what comes first, and takes the main computer for gone only when it hears it on neither.
@@ -210,7 +283,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     if rig.is_some() != profile.is_some() {
         return Err("--rig and --profile belong together".into());
     }
-    if rig.is_none() && cues.is_none() {
+    if rig.is_none() && cues.is_none() && !start::app() {
         return Err("give a show with --cues, or --rig and --profile".into());
     }
     Ok(Args {
@@ -1302,15 +1375,15 @@ fn loud(waiting: Option<&str>, alarm: Option<&str>, problem: Option<&str>) -> Op
 /// Serve the control page, also to the users on a `network` if there is an
 /// address of it. Its calls are answered by the main loop.
 fn serve(
+    listener: TcpListener,
     port: u16,
     network: Option<(Vec<IpAddr>, Users)>,
     events: mpsc::Sender<Event>,
     types: Profiles,
     plugins: PathBuf,
 ) -> Result<Option<SocketAddr>, String> {
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
     let failed = |e| format!("--ui {port}: {e}");
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(failed)?;
-    let address = listener.local_addr().map_err(failed)?;
     let network = match network {
         Some((ips, users)) => {
             let mut listeners = Vec::new();
@@ -1419,7 +1492,7 @@ fn taken(taken: follow::Taken) -> Result<(), String> {
     )
 }
 
-fn run(args: Args) -> Result<(), String> {
+fn run(args: Args, page: Option<Page>) -> Result<(), String> {
     // The rig's own cues are an example, so `save` does not go there.
     let show = args.cues;
     let cues = match &show {
@@ -1428,6 +1501,7 @@ fn run(args: Args) -> Result<(), String> {
             "[]".to_string()
         }
         Some(file) => read(file.clone())?,
+        None if start::app() => "[]".into(),
         None => read(args.rig.clone().unwrap_or_default().join("cues.json"))?,
     };
     let units = match (&args.rig, &args.profile) {
@@ -1481,7 +1555,7 @@ fn run(args: Args) -> Result<(), String> {
         .into_iter()
         .chain(args.second_network)
         .collect();
-    desk(base, runner, show, kept, args.ui, networks, None)
+    desk(base, runner, show, kept, page, networks, None)
 }
 
 /// The calendar of the show that is open, and what is remembered of it in
@@ -1641,7 +1715,7 @@ fn desk(
     mut runner: Runner,
     mut show: Option<PathBuf>,
     kept: bool,
-    ui: Option<u16>,
+    ui: Option<Page>,
     networks: Vec<IpAddr>,
     taken: Option<Timestamp>,
 ) -> Result<(), String> {
@@ -1679,11 +1753,31 @@ fn desk(
     // What they start with, before anything changes.
     changes.offer_saved(&runner);
     let mut shared = None;
-    if let Some(port) = ui {
+    let _instance = if let Some(page) = ui {
+        // Preserve --ui 0 for each network listener. The OS must choose
+        // separate ports even when the addresses are the same.
+        let (instance, listener, requested) = match page {
+            Page::Terminal(port) => (
+                None,
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                    .map_err(|e| format!("--ui {port}: {e}"))?,
+                port,
+            ),
+            Page::App(instance, listener) => (Some(instance), listener, 0),
+        };
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let types = folders.profiles(base.profile.as_deref());
         let network = (!networks.is_empty()).then(|| (networks, Users::open(&home_folder).0));
-        shared = serve(port, network, tx.clone(), types, own)?;
-    }
+        shared = serve(listener, requested, network, tx.clone(), types, own)?;
+        if let Some(app) = &instance {
+            app.publish(port)
+                .map_err(|e| format!("Cannot publish Lumora port: {e}"))?;
+            start::log(&format!("Control page ready on http://127.0.0.1:{port}/"));
+        }
+        instance
+    } else {
+        None
+    };
     let wake = tx.clone();
     let mut osc = osc::Listener::new(move || {
         let _ = wake.send(Event::Osc);
@@ -1720,15 +1814,17 @@ fn desk(
     let mut refused: Option<(Instant, String)> = None;
     // So that the loop goes on also when nothing else can send to it.
     let _open = tx.clone();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.send(Event::Line(line)).is_err() {
-                break;
+    if !start::app() {
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if tx.send(Event::Line(line)).is_err() {
+                    break;
+                }
             }
-        }
-        let _ = tx.send(Event::EndOfInput);
-    });
+            let _ = tx.send(Event::EndOfInput);
+        });
+    }
 
     let mut next = Instant::now();
     let mut problem: Option<String> = None;
@@ -1740,6 +1836,7 @@ fn desk(
     let mut calendar = Calendar::open(&home_folder, taken);
     // The clock of the timelines.
     let started = Instant::now();
+    let mut keep_sending = false;
     let mut colour_show = None;
     let mut anchor = folders.colour_anchor(show.as_deref());
     loop {
@@ -1882,13 +1979,22 @@ fn desk(
             true => until.min(Instant::now() + Duration::from_millis(10)),
             false => until,
         };
-        let event = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let event = if END.load(Ordering::Relaxed) {
+            keep_sending = runner.look(0).is_ok_and(|look| look.sending);
+            if keep_sending {
+                start::log("Light is being sent. The engine will keep sending without the desk.");
+            }
+            Ok(Event::EndOfInput)
+        } else {
+            rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        };
         // A command can map an input anew.
         let may_map = matches!(event, Ok(Event::Web(..) | Event::Line(_)));
         match event {
             Ok(Event::Osc | Event::Midi | Event::Artnet) => {}
             Ok(Event::Web(mut call, reply)) => {
                 // The turn of the network is held until all of this is done.
+                let mut quit = false;
                 let (mut user, mut _turn) = (None, None);
                 if let Call::User {
                     name,
@@ -2050,51 +2156,72 @@ fn desk(
                     }
                     Call::Command { lines, gesture } => {
                         runner.set_from("page");
+                        let local = start::app() && user.is_none() && lines.len() == 1;
                         // All or nothing, also when others have locks.
                         let locked = runner.locked_out(&lines);
                         // Of a program that was let in now.
                         let mut key = None;
-                        let mut run = |line: &String| match runner.command_in(gesture, line, 0)? {
-                            Reply::Quit => Err("quit in the terminal".to_string()),
-                            Reply::Take { .. } => Err(NOT_A_BACKUP.to_string()),
-                            Reply::MainTake { .. } => Err(NOT_HERE.to_string()),
-                            Reply::Network { network, on } => runner.switch_network(network, on),
-                            Reply::Text(t) => Ok(t),
-                            Reply::Save(file) => {
-                                save_show(&mut runner, &mut show, &mut changes, file)
+                        let mut run = |line: &String| {
+                            let choice = local && matches!(line.trim(), "quit keep" | "quit stop");
+                            let command = if choice { "q!" } else { line };
+                            match runner.command_in(gesture, command, 0)? {
+                                Reply::Quit if local => {
+                                    let live = runner.look(0)?.sending;
+                                    if live && !choice {
+                                        return Err("Light is being sent. Use quit keep to go on sending without the desk, or quit stop to end output.".into());
+                                    }
+                                    keep_sending = live && line.trim() == "quit keep";
+                                    quit = true;
+                                    Ok("Closing Lumora".into())
+                                }
+                                Reply::Quit => Err("quit in the terminal".to_string()),
+                                Reply::Take { .. } => Err(NOT_A_BACKUP.to_string()),
+                                Reply::MainTake { .. } => Err(NOT_HERE.to_string()),
+                                Reply::Network { network, on } => {
+                                    runner.switch_network(network, on)
+                                }
+                                Reply::Text(t) => Ok(t),
+                                Reply::Save(file) => {
+                                    save_show(&mut runner, &mut show, &mut changes, file)
+                                }
+                                Reply::Open(file) => {
+                                    open_show(&base, &mut runner, &mut show, &mut changes, file)
+                                }
+                                Reply::New { file, lamps } => new_show(
+                                    &base,
+                                    &mut runner,
+                                    &mut show,
+                                    &mut changes,
+                                    file,
+                                    lamps,
+                                ),
+                                Reply::Versions => list_versions(show.as_ref()),
+                                Reply::Version { version, file } => open_version(
+                                    &base,
+                                    &mut runner,
+                                    &mut show,
+                                    &mut changes,
+                                    version,
+                                    file,
+                                ),
+                                Reply::Plugins(order) => {
+                                    let done = host.order(&runner, order);
+                                    // For the lines after this one.
+                                    runner.set_mixes(host.mixes());
+                                    done
+                                }
+                                Reply::Apps(order) => {
+                                    let (text, new) = order_apps(&mut apps, &mut runner, order)?;
+                                    key = new;
+                                    Ok(text)
+                                }
+                                Reply::Users(order) => {
+                                    let (text, new) = order_users(&users, &mut runner, order)?;
+                                    key = new;
+                                    Ok(text)
+                                }
+                                Reply::Osc(order) => order_osc(&mut osc, &mut runner, order),
                             }
-                            Reply::Open(file) => {
-                                open_show(&base, &mut runner, &mut show, &mut changes, file)
-                            }
-                            Reply::New { file, lamps } => {
-                                new_show(&base, &mut runner, &mut show, &mut changes, file, lamps)
-                            }
-                            Reply::Versions => list_versions(show.as_ref()),
-                            Reply::Version { version, file } => open_version(
-                                &base,
-                                &mut runner,
-                                &mut show,
-                                &mut changes,
-                                version,
-                                file,
-                            ),
-                            Reply::Plugins(order) => {
-                                let done = host.order(&runner, order);
-                                // For the lines after this one.
-                                runner.set_mixes(host.mixes());
-                                done
-                            }
-                            Reply::Apps(order) => {
-                                let (text, new) = order_apps(&mut apps, &mut runner, order)?;
-                                key = new;
-                                Ok(text)
-                            }
-                            Reply::Users(order) => {
-                                let (text, new) = order_users(&users, &mut runner, order)?;
-                                key = new;
-                                Ok(text)
-                            }
-                            Reply::Osc(order) => order_osc(&mut osc, &mut runner, order),
                         };
                         let replies: Result<Vec<String>, String> =
                             locked.and_then(|()| lines.iter().map(&mut run).collect());
@@ -2157,6 +2284,11 @@ fn desk(
                     Some((network, Ok(job))) => sheets.make(network, job, reply),
                     Some((_, Err(e))) => drop(reply.send(Err(e))),
                     None => drop(reply.send(result)),
+                }
+                if quit {
+                    changes.remember(&runner, show.as_deref());
+                    changes.forget(show.as_deref());
+                    break;
                 }
             }
             Ok(Event::NewType(name, profile, reply)) => {
@@ -2357,7 +2489,8 @@ fn desk(
     // Nothing more comes in.
     drop(osc);
     drop(midi);
-    let stopped = runner.stop();
+    let stopped = if keep_sending { Ok(()) } else { runner.stop() };
+    start::log("Desk stopped");
     if let Ok(file) = engine_file() {
         // Not that of a sending engine that this desk did not have.
         if !file.exists() {
@@ -2375,6 +2508,7 @@ const START: &str = "Enter or g: go | b: back | c CUE: start a cue | p: pause or
 fn main() -> ExitCode {
     let only: Vec<String> = std::env::args().skip(1).collect();
     match only.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--app"] => return report(app()),
         ["--engine"] => return guard::main(),
         ["--engine", guard::WORKER] => return lumora_engine::server::main(),
         ["--stop-engine"] => return stop_engine(engine_file(), "engine"),
@@ -2401,7 +2535,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    report(run(args))
+    let page = args.ui.map(Page::Terminal);
+    report(run(args, page))
 }
 
 /// End the engine that `file` tells of.
