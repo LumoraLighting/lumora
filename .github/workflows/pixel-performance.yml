@@ -14,6 +14,7 @@ on:
       - 'engine/src/stage.rs'
       - 'engine/examples/pixel_batch_bench.rs'
       - 'plugins/pixelmap/**'
+      - 'tools/pixelmap-benchmark.py'
       - 'tools/pixelmap-wire-benchmark.py'
       - 'tools/pixelmap-delta-benchmark.py'
       - 'tools/pixelwire-benchmark.py'
@@ -50,6 +51,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
         run: |
           python3 tools/pixelmap-wire-benchmark.py --frames 30
+          cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 8
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 30 32
           cargo run --locked --release -p lumora-engine --example pixel_batch_bench -- 12 128
       - name: Candidate experimental offline codec and render delta measurements
@@ -64,6 +66,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lumora-pixel-perf-candidate
         run: |
+          python3 -O tools/pixelmap-benchmark.py --scale --frames 30
           python3 tools/gen-pixelwire-vectors.py --check
           cargo test --locked --release -p lumora-engine --lib pixelwire
           cargo test --locked --release -p lumora-engine --lib pixel_session

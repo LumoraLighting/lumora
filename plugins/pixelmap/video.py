@@ -9,6 +9,11 @@ import time
 
 
 def programs():
+    bundled = os.environ.get("LUMORA_VIDEO_BIN")
+    if bundled and "LUMORA_FFMPEG" not in os.environ:
+        pair = [Path(bundled) / name for name in ("ffmpeg", "ffprobe")]
+        if all(p.is_file() and os.access(p, os.X_OK) for p in pair):
+            return tuple(map(str, pair))
     binary = shutil.which(os.environ.get("LUMORA_FFMPEG", "ffmpeg"))
     if binary:
         probe = Path(binary).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")

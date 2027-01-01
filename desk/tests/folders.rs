@@ -16,6 +16,19 @@ fn root(name: &str) -> PathBuf {
     path
 }
 
+fn install_program(exe: &Path) {
+    if exe.exists() {
+        return;
+    }
+    let built = env!("CARGO_BIN_EXE_lumora-play");
+    // A concurrent fork can inherit an open writer during copy on Linux,
+    // leaving the binary temporarily unexecutable. Both paths are in target.
+    #[cfg(target_os = "linux")]
+    fs::hard_link(built, exe).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    fs::copy(built, exe).unwrap();
+}
+
 #[test]
 fn legacy_imports_and_explicit_profiles_still_work() {
     let tmp = root("legacy");
@@ -60,7 +73,7 @@ fn imported_type_survives_restart_with_read_only_resources() {
     ] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::copy(env!("CARGO_BIN_EXE_lumora-play"), &exe).unwrap();
+    install_program(&exe);
     fs::write(resources.join("profiles/house.json"), DIM).unwrap();
     fs::write(
         resources.join("gels/examples.json"),
@@ -128,7 +141,7 @@ fn imported_type_survives_restart_with_read_only_resources() {
             reply.contains("house-2") && reply.contains("Generic"),
             "{reply}"
         );
-        assert!(home.join("colour/books/examples.json").is_file());
+        assert!(!home.join("colour/books/examples.json").is_file());
     }
     assert_eq!(
         fs::read_to_string(resources.join("profiles/house.json")).unwrap(),
@@ -197,4 +210,125 @@ fn missing_supplied_profiles_are_reported() {
         .iter()
         .any(|line| line.contains("profiles") && line.contains("not found")));
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn run_bundle(case: &str, commands: &str, setup: impl FnOnce(&Path, &Path, &Path)) -> String {
+    let tmp = root(case);
+    let home = tmp.join("home");
+    let resources = tmp.join("Contents/Resources");
+    let exe = tmp
+        .join("Contents/MacOS")
+        .join(format!("lumora-play{}", std::env::consts::EXE_SUFFIX));
+    let other = tmp.join("other");
+    for dir in [
+        exe.parent().unwrap(),
+        &resources.join("profiles"),
+        &resources.join("gels"),
+        &other,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    install_program(&exe);
+    fs::write(resources.join("profiles/generic-rgb.json"), RGB).unwrap();
+    fs::write(
+        resources.join("gels/examples.json"),
+        include_str!("../../gels/examples.json"),
+    )
+    .unwrap();
+    setup(&tmp, &home, &resources);
+    let mut child = Command::new(exe)
+        .current_dir(other)
+        .env("LUMORA_HOME", home)
+        .arg("--cues")
+        .arg(tmp.join("show.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "patch 31 generic-rgb 10.1\nf 31\n{commands}\nq!"
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn show_library_keeps_supplied_books() {
+    let out = run_bundle("beside", "gel check Examples EX1", |tmp, _, _| {
+        fs::create_dir_all(tmp.join("colour")).unwrap()
+    });
+    assert!(out.contains("EX1 Example red"), "{out}");
+}
+
+#[test]
+fn user_book_wins_by_name() {
+    let out = run_bundle("mine", "gel check Examples MINE", |_, home, _| {
+        fs::create_dir_all(home.join("colour/books")).unwrap();
+        fs::write(
+            home.join("colour/books/mine.json"),
+            include_str!("../../gels/examples.json").replace("EX1", "MINE"),
+        )
+        .unwrap();
+    });
+    assert!(
+        out.contains("MINE Example red") && out.contains("gel book Examples already"),
+        "{out}"
+    );
+}
+
+#[test]
+fn app_update_replaces_supplied_book() {
+    run_bundle("update", "gel check Examples EX1", |_, _, _| {});
+    let out = run_bundle("update", "gel check Examples NEW1", |_, _, res| {
+        fs::write(
+            res.join("gels/examples.json"),
+            include_str!("../../gels/examples.json").replace("EX1", "NEW1"),
+        )
+        .unwrap();
+    });
+    assert!(out.contains("NEW1 Example red"), "{out}");
+}
+
+#[test]
+fn program_lists_bundled_plugin() {
+    let out = run_bundle("plugin", "plugins", |_, _, res| {
+        let dir = res.join("plugins/fixture");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{"about":"Bundled fixture.","run":["python3","p.py"],"may":["values"]}"#,
+        )
+        .unwrap();
+    });
+    assert!(out.contains("fixture: off"), "{out}");
+}
+
+#[test]
+fn supplied_books_cannot_be_shadowed_by_save_or_import() {
+    for (case, beside) in [("protected-home", false), ("protected-show", true)] {
+        let commands = concat!(
+            "gel save Examples 1\n",
+            "gel import Examples 9 t.csv Nine\n",
+            "gel import Examples EX1 t.csv\n",
+            "gel import! Examples EX1 t.csv\n",
+            "gel check Examples EX1"
+        );
+        let out = run_bundle(case, commands, |tmp, _, _| {
+            if beside {
+                fs::create_dir_all(tmp.join("colour")).unwrap();
+            }
+            let mut curve = String::from("wavelength (nm),transmission (0-1)\n");
+            for nm in (380..=780).step_by(5) {
+                curve.push_str(&format!("{nm},0.5\n"));
+            }
+            fs::write(tmp.join("other/t.csv"), curve).unwrap();
+        });
+        assert_eq!(out.matches("not one of your own books").count(), 4, "{out}");
+        assert!(out.contains("EX1 Example red"), "{out}");
+        let again = run_bundle(case, "gel check Examples EX1", |_, _, _| {});
+        assert!(again.contains("EX1 Example red"), "{again}");
+    }
 }
