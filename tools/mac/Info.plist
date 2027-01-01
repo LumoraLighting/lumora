@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Lumora</string>
+  <key>CFBundleDisplayName</key><string>Lumora</string>
+  <key>CFBundleExecutable</key><string>Lumora</string>
+  <key>CFBundleIdentifier</key><string>org.lumoralighting.Lumora</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>Lumora.icns</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Lumora uses the local network to control lights and connect to other desks when you enable them.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Lumora listens for beats or timecode when you choose an audio input.</string>
+  <key>NSCameraUsageDescription</key><string>Lumora uses camera images for pixel mapping when you select a camera.</string>
+</dict>
+</plist>
