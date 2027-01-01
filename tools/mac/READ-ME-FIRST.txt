@@ -1,0 +1,11 @@
+Lumora for Macs with Apple silicon
+macOS 14 or later
+
+Drag Lumora to Applications. Eject this disk and open Lumora from Applications.
+The desk opens in your browser. The menu bar icon opens it again or quits it.
+Nothing is sent to lights when Lumora starts.
+
+@FIRST_OPEN@
+
+To remove Lumora, quit it from the menu bar and move it from Applications
+to the Trash. Your shows in ~/Lumora and settings in ~/.lumora stay in place.
