@@ -42,7 +42,9 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 28] = [
+const FILES: [(&str, &str, &str); 30] = [
+    ("/start.js", SCRIPT, include_str!("../ui/start.js")),
+    ("/start.css", STYLE, include_str!("../ui/start.css")),
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -975,6 +977,9 @@ fn respond(
         }
     }
     Ok(match request[..] {
+        ["GET", "/", _] if users.is_none() && crate::start::app() => {
+            ok(HTML, include_str!("../ui/start.html"))
+        }
         ["GET", "/state", _] => result(handle(Ask::State(None))),
         ["GET", path, _] if path.starts_with("/state?since=") => {
             match path["/state?since=".len()..].parse() {
@@ -1101,6 +1106,7 @@ fn respond(
         },
         ["POST", path, _]
             if [
+                "/start",
                 "/command",
                 "/action",
                 "/pages",
@@ -1132,6 +1138,20 @@ fn respond(
                 return Ok(refuse("413 Content Too Large"));
             }
             let body = read_body(stream, data.split_off(end + 4), length, deadline)?;
+            if path == "/start" {
+                if users.is_some() || !crate::start::app() {
+                    return Ok(refuse("403 Forbidden"));
+                }
+                let Ok(request) = serde_json::from_slice(&body) else {
+                    return Ok(refuse("400 Bad Request"));
+                };
+                return Ok(result(crate::start::page(request, |line| {
+                    handle(Ask::Call(Call::Command {
+                        lines: vec![line],
+                        gesture: None,
+                    }))
+                })));
+            }
             let call = match path {
                 "/command" => parse_command(&body),
                 "/action" => match parse_command(&body) {

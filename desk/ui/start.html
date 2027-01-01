@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shows · Lumora</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/theme.css">
+<link rel="stylesheet" href="/start.css">
+<script src="/start.js" defer></script>
+</head>
+<body>
+<header><strong>Lumora</strong><span>Shows</span><a href="/canvas">Desk</a><output id="output">Checking output…</output></header>
+<main>
+<h1>Open a show</h1>
+<section>
+<form id="create"><label for="name">Name</label><input id="name" required placeholder="Show name" autocomplete="off" autofocus><button class="primary">New show</button><button type="button" id="open">Open…</button><input id="file" type="file" hidden accept=".json,application/json"></form>
+<form id="location"><label for="folder">Folder</label><input id="folder" required spellcheck="false"><button>Change folder</button></form>
+</section>
+<section>
+<h2>Recent shows</h2>
+<table><thead><tr><th>Show</th><th>Last saved</th><th>Folder</th><th>Recovery</th></tr></thead><tbody id="shows"></tbody></table>
+<p id="empty" hidden>No recent shows. Create a show or open a file from another folder.</p>
+</section>
+<button id="drop">Drop a show here or choose a file to copy into this folder</button>
+<p id="error" role="alert"></p><button id="recover" hidden>Open previous save as a copy</button>
+</main>
+<dialog><form method="dialog"><h2>Copy show</h2><p id="question"></p><footer><button value="cancel" autofocus>Cancel</button><button class="primary" value="copy">Copy and open</button></footer></form></dialog>
+</body>
+</html>
