@@ -30,7 +30,13 @@ jobs:
           fi
           bash tools/mac/smoke.sh --build
           mkdir package
-          cp target/mac/Lumora-*.dmg target/mac/Lumora-*.dmg.sha256 LICENCES.md target/mac/cache/ffmpeg-*.tar.xz package/
+          cp target/mac/Lumora-*.dmg target/mac/Lumora-*.dmg.sha256 LICENCES.md package/
+          for part in ffmpeg dav1d srt; do
+            url=$(plutil -extract "$part.url" raw tools/mac/parts.json)
+            name=${url##*/}
+            if [[ "$part" == srt ]]; then name="srt-$name"; fi
+            cp "target/mac/cache/${url##*/}" "package/$name"
+          done
           (cd package && shasum -a 256 -c ./*.sha256)
           printf 'Draft release v%s would contain:\n' "$version"
           ls -1 package
@@ -60,4 +66,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "Lumora $GITHUB_REF_NAME" \
             --notes "Mac with Apple silicon. See INSTALL.md for opening Lumora the first time." \
-            package/*.dmg package/*.sha256 package/LICENCES.md package/ffmpeg-*.tar.xz
+            package/*

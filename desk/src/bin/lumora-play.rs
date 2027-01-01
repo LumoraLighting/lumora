@@ -795,6 +795,8 @@ fn begin(
         }
         Some(client) => client,
         None => {
+            // Serialize startup with a desk enabling output on a running engine.
+            let _lock = lumora_engine::server::claim_output(&home()?)?;
             // Of an engine that is gone.
             follow::forget_taken(&file);
             launch(Config {
@@ -904,7 +906,7 @@ fn tell_offer(offer: Option<&Offer>, second: Option<SocketAddr>, off: &[SocketAd
 fn launch(config: Config) -> Result<Client, String> {
     let program = std::env::current_exe().map_err(|e| format!("the engine did not start: {e}"))?;
     let mut program = Command::new(program);
-    program.arg("--engine");
+    program.arg("--engine").env("LUMORA_HOME", home()?);
     Client::launch(program, &config)
 }
 
@@ -1731,9 +1733,6 @@ fn desk(
     let goes_on = taken.is_some();
     // Those that come with Lumora, and the user's own.
     let folders = Folders::discover()?;
-    if let Err(e) = folders.install_books() {
-        println!("Colour library: {e}");
-    }
     let home = folders.home.clone();
     let home_folder = home.clone();
     let own = Host::own(&home);
@@ -1849,6 +1848,10 @@ fn desk(
     // The clock of the timelines.
     let started = Instant::now();
     let mut releases = start::app().then(|| news::News::open(&home_folder));
+    let mut suggestion = std::fs::read_to_string(home_folder.join("last-card"))
+        .ok()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let mut confirmation = lumora_desk::sending::Confirmation::default();
     let mut keep_sending = false;
     let mut colour_show = None;
     let mut anchor = folders.colour_anchor(show.as_deref());
@@ -2034,6 +2037,32 @@ fn desk(
                             .and_then(|r| r.choose(lines[0] == "updates yes"))
                             .map(|_| json!({"reply":"Update preference saved"}))
                     }
+                    Call::Command { lines, .. }
+                        if lines.len() == 1
+                            && matches!(
+                                lines[0].split_whitespace().next(),
+                                Some("send" | "yes")
+                            ) =>
+                    {
+                        let change = || -> Result<String, String> {
+                            let who = if let Some((name, right, from)) = user {
+                                runner
+                                    .as_user(&name, &from, false, |r| r.allow_output(right))??;
+                                format!("{name:?} from {from}")
+                            } else {
+                                "local".into()
+                            };
+                            let line = lines[0].trim();
+                            let result = confirmation.command(&mut runner, who, line)?;
+                            if line == "yes" {
+                                if let Some(card) = runner.sending_card() {
+                                    suggestion = Some(card);
+                                }
+                            }
+                            Ok(result)
+                        };
+                        change().map(|reply| json!({"reply":reply}))
+                    }
                     Call::Command { lines, gesture } if user.is_some() => {
                         let (name, right, from) =
                             user.unwrap_or((String::new(), Right::Look, String::new()));
@@ -2087,6 +2116,7 @@ fn desk(
                                     view["updates"] = r.view();
                                 }
                                 runner.add_timecode_choices(&mut view);
+                                view["suggestedCard"] = json!(suggestion);
                                 last = view.clone();
                                 Ok(view)
                             }
@@ -2155,6 +2185,20 @@ fn desk(
                             .and_then(|sheet| sheet),
                         None => runner.fixture_sheet_page(selected, sources, page, 0),
                     },
+                    Call::Features(target) => {
+                        let network = user.is_some();
+                        let job = |r: &mut Runner| r.feature_sheet_job(target, 0);
+                        later = Some((
+                            network,
+                            match user {
+                                Some((name, _, from)) => {
+                                    runner.as_user(&name, &from, false, job).and_then(|job| job)
+                                }
+                                None => job(&mut runner),
+                            },
+                        ));
+                        Ok(Value::Null)
+                    }
                     Call::GroupSheet(list) => {
                         later = group_sheet(&mut runner, user, list, 0);
                         Ok(Value::Null)
@@ -2330,7 +2374,13 @@ fn desk(
             }
             Ok(Event::Line(line)) => {
                 runner.set_from("terminal");
-                let done = runner.command(&line, 0);
+                let done = if matches!(line.split_whitespace().next(), Some("send" | "yes")) {
+                    confirmation
+                        .command(&mut runner, "terminal".into(), line.trim())
+                        .map(Reply::Text)
+                } else {
+                    runner.command(&line, 0)
+                };
                 for news in runner.recording_news() {
                     println!("{news}");
                 }
@@ -2510,7 +2560,11 @@ fn desk(
     // Nothing more comes in.
     drop(osc);
     drop(midi);
-    let stopped = if keep_sending { Ok(()) } else { runner.stop() };
+    let stopped = if keep_sending {
+        runner.keep_output()
+    } else {
+        runner.stop()
+    };
     start::log("Desk stopped");
     if let Ok(file) = engine_file() {
         // Not that of a sending engine that this desk did not have.
@@ -2563,7 +2617,14 @@ fn main() -> ExitCode {
 /// End the engine that `file` tells of.
 fn stop_engine(file: Result<PathBuf, String>, what: &str) -> ExitCode {
     let done = file.and_then(|f| {
-        let was = Client::stop(&f)?;
+        let mut was = Client::stop(&f)?;
+        if what == "engine" {
+            let marker = f.with_file_name("keep-output");
+            if marker.try_exists().map_err(|e| e.to_string())? {
+                std::fs::remove_file(marker).map_err(|e| e.to_string())?;
+                was = true;
+            }
+        }
         follow::forget_taken(&f);
         Ok(was)
     });
