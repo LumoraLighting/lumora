@@ -21,7 +21,33 @@ Lumora, its desk, engine and bundled first-party plugins are distributed under [
 
 [FFmpeg 9.1 source](https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz) builds ffmpeg and ffprobe, with libavcodec, libavdevice, libavfilter, libavformat, libavutil, libswresample and libswscale linked statically. [The build](tools/mac/ffmpeg.sh) enables GPL and version 3, giving GPL-3.0-or-later. See [FFmpeg licensing](https://ffmpeg.org/legal.html). Distribute the matching source archive and build scripts with the release. The binaries use only macOS frameworks and system libraries at runtime. macOS supplies zlib, libedit, ncurses and the other system dependencies. These are not redistributed. The build host uses zstd to unpack Python.
 
+Additional static libraries for video input are [dav1d 1.6.0](https://code.videolan.org/videolan/dav1d/-/tree/1.6.0) (BSD-2-Clause, AV1) and [SRT 1.5.7](https://github.com/Haivision/srt/tree/v1.5.7) (MPL-2.0, unencrypted streams). SRT includes [UDT code](https://github.com/Haivision/srt/blob/v1.5.7/srtcore/api.cpp) (BSD-3-Clause, as shipped in SRT 1.5.7). The UDT, SRT and dav1d notices travel with the runtime. Include these source archives with FFmpeg when distributing. The build host needs CMake, Meson and Ninja. It builds [pkgconf 3.0.11](https://distfiles.ariadne.space/pkgconf/pkgconf-3.0.11.tar.xz) (ISC) for configuration only.
+
+## Companion
+
+The module in plugins/companion/lumora.tgz includes the following packages. See pkg/LICENSE in the archive for notices.
+
+- @companion-module/base@1.12.1 — MIT (https://registry.npmjs.org/@companion-module/base/-/base-1.12.1.tgz)
+- ajv@8.20.0 — MIT (https://github.com/ajv-validator/ajv)
+- colord@2.14.1 — MIT (https://github.com/omgovich/colord)
+- ejson@2.2.3 — MIT (https://github.com/primus/ejson)
+- eventemitter3@4.0.7 — MIT (https://github.com/primus/eventemitter3)
+- eventemitter3@5.0.4 — MIT (https://github.com/primus/eventemitter3)
+- fast-deep-equal@3.1.3 — MIT (https://github.com/epoberezkin/fast-deep-equal)
+- json-schema-traverse@1.0.0 — MIT (https://github.com/epoberezkin/json-schema-traverse)
+- fast-uri@3.1.9 — BSD-3-Clause (https://github.com/fastify/fast-uri)
+- mimic-fn@3.1.0 — MIT (https://github.com/sindresorhus/mimic-fn)
+- p-timeout@3.2.0 — MIT (https://github.com/sindresorhus/p-timeout)
+- nanoid@3.3.20 — MIT (https://github.com/ai/nanoid)
+- p-finally@1.0.0 — MIT (https://github.com/sindresorhus/p-finally)
+- p-queue@6.6.2 — MIT (https://github.com/sindresorhus/p-queue)
+- p-timeout@4.1.0 — MIT (https://github.com/sindresorhus/p-timeout)
+- require-from-string@2.0.2 — MIT (https://github.com/floatdrop/require-from-string)
+- tslib@2.9.1 — 0BSD (https://github.com/Microsoft/tslib)
+
 ## Rust libraries
+
+The desk and engine link the [Rust standard library](https://github.com/rust-lang/rust/tree/1.101.0/library) (MIT OR Apache-2.0). The tested Mac toolchain is Rust 1.101.0, commit 4fe83d837. For builds with another toolchain, use the version and commit from `rustc -Vv` for the matching library source.
 
 Normal dependencies for the Apple silicon target at the versions in [Cargo.lock](Cargo.lock). Links point to the source packages. See [README](README.md#licences-of-libraries) for the project's licence choices, including the Mozilla root certificate data.
 
