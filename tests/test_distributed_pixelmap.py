@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from plugins.pixelmap import distributed as d, pixelmap as p, render_worker as w
 
@@ -142,11 +143,11 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(broken.sent,records[:1])
 
     def test_worker_loss_releases_and_requires_new_pairing_and_arm(self):
-        a,_ = self.worker()
-        b,process = self.worker()
+        workers = [self.worker() for _ in range(4)]
+        process = workers[-1][1]
         rig = [{"number":1,"id":"s","kind":"LED","attributes":
-                [f"{c}.{i}" for i in range(1,17) for c in ("red_led","green_led","blue_led","white_led")]}]
-        mapping = {"renderer":"distributed","strips":[{"targets":[{"id":"s","first":1,"count":16}]}],
+                [f"{c}.{i}" for i in range(1,4097) for c in ("red_led","green_led","blue_led","white_led")]}]
+        mapping = {"renderer":"distributed","strips":[{"targets":[{"id":"s","first":1,"count":4096}]}],
                    "layers":[{"kind":"gradient","a":[1,0,0,0],"b":[0,0,1,.1]}]}
         session = p.Session()
         self.addCleanup(session.stop_distribution)
@@ -155,7 +156,7 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(wanted)
         self.assertTrue(status["renderer"]["pending"])
         settings["_session_workers"] = {"token":status["distributed"]["token"],
-                                       "workers":[vars(a),vars(b)]}
+                                       "workers":[vars(endpoint) for endpoint,_ in workers]}
         _,wanted,status = session.step(settings,rig,.1)
         self.assertTrue(status["distributed"]["ready"],status)
         self.assertFalse(wanted)
@@ -163,7 +164,13 @@ class DistributionTests(unittest.TestCase):
         _,wanted,status = session.step(settings,rig,.2)
         self.assertTrue(status["armed"],status)
         self.assertEqual(wanted,p.render(p.make_plan(mapping,rig),.2)[0])
+        self.assertEqual(len(wanted),16384)
         session.accepted(wanted)
+        session.indexed=True
+        change,again,_ = session.step(settings,rig,.25)
+        self.assertIsNone(change)
+        self.assertEqual(again,wanted)
+        session.indexed=False
         old_arm,old_token=status["arm"],status["distributed"]["token"]
         process.kill();process.wait(timeout=5)
         change,wanted,status = session.step(settings,rig,.3)
@@ -172,12 +179,37 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(status["distributed"]["ready"])
         self.assertNotEqual(status["arm"],old_arm)
         self.assertNotEqual(status["distributed"]["token"],old_token)
-        self.assertEqual(len(change["Set"]["gone"]),64)
+        self.assertEqual(len(change["Set"]["gone"]),16384)
         session.accepted(wanted)
         _,wanted,status = session.step(settings,rig,.4)
         self.assertFalse(wanted)
         self.assertTrue(status["renderer"]["pending"])
         self.assertEqual(status["distributed"]["workers"],[])
+
+    def test_sixteen_workers_render_whole_frames_and_one_lost_fails_the_frame(self):
+        started = [self.worker() for _ in range(16)]
+        raw = {"token":"t","workers":[vars(endpoint) for endpoint,_ in started]}
+        endpoints = d.request(raw,"t",4096)
+        self.assertEqual(len(endpoints),16)
+        with self.assertRaisesRegex(ValueError,"2–16 workers"):
+            d.request({"token":"t","workers":raw["workers"]+raw["workers"][:1]},"t",4096)
+        c = self.coordinator(endpoints, LAYERS, 4096, frame_timeout=2)
+        self.assertEqual([x["pixels"] for x in c.status()], [256]*16)
+        positions = [((i/4095, .4, .5), True) for i in range(4096)]
+        linear = [i%2 == 0 for i in range(4096)]
+        source = (4,4,bytes([10,30,200,128])*16)
+        self.assertEqual(c.compose(positions,linear,.3,source),
+                         tuple(p.compose_linear(p.parse_layers(LAYERS),positions,linear,.3,source)))
+        started[-1][1].kill();started[-1][1].wait(timeout=5)
+        with self.assertRaises((OSError,ValueError)):
+            c.compose(positions,linear,.4,source)
+
+    def test_sixteen_shards_cover_every_pixel_exactly_once(self):
+        shards = d.shards(4096,16)
+        self.assertEqual([i for start,end in shards for i in range(start,end)], list(range(4096)))
+        for count, workers in [(4097,16),(4096,17)]:
+            with self.assertRaises(ValueError):
+                d.shards(count,workers)
 
     def test_pin_and_pairing_rejected(self):
         a,_=self.worker()
@@ -239,6 +271,238 @@ class DistributionTests(unittest.TestCase):
         want=p.compose_linear(p.parse_layers(LAYERS),positions,linear,0,source)
         for row,expected in zip(actual,want):
             for x,y in zip(row,expected):self.assertAlmostEqual(x,y,delta=2/65535)
+
+
+class FileMappingTests(unittest.TestCase):
+    MAPPING = {"strips":[{"targets":[{"id":"s"}]}],"layers":[LAYERS[0]]}
+
+    def test_only_a_whole_reference_to_a_good_file_is_read(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LUMORA_PIXEL_MEDIA=folder):
+            def put(data):
+                digest = hashlib.sha256(data).hexdigest()
+                (Path(folder)/f"pixelmap-{digest}.json").write_bytes(data)
+                return {"pixel_file":digest}
+            good = put(json.dumps(self.MAPPING).encode())
+            self.assertEqual(p.resolve_mapping({"mapping":good})["mapping"],self.MAPPING)
+            more = {"mapping":dict(good,strips=[])}
+            self.assertEqual(p.resolve_mapping(more),more)
+            # Put there by hand: the right name is not enough.
+            bad = [json.dumps(dict(self.MAPPING,extra=1)).encode(),
+                   b'{"strips":[],"layers":[],"loss":NaN}', b"[" * 100000]
+            for data in bad:
+                self.assertIsNone(p.resolve_mapping({"mapping":put(data)})["mapping"],data[:40])
+            with patch.object(p,"read_mapping",side_effect=OSError("unreadable")):
+                self.assertIsNone(p.resolve_mapping({"mapping":good})["mapping"])
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":put(bad[0])}),[],0)
+            self.assertIn("LUMORA_PIXEL_MEDIA",status["error"])
+            with self.assertRaisesRegex(ValueError,"reference"):
+                p.media_file("../draft")
+            with patch.dict(os.environ, LUMORA_PIXEL_MEDIA=os.path.relpath(folder)):
+                with self.assertRaisesRegex(ValueError,"absolute"):
+                    p.media_file(good["pixel_file"])
+
+    def test_store_mapping_command_says_what_is_wrong(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def store(path):
+                return subprocess.run([sys.executable,str(ROOT/"plugins/pixelmap/pixelmap.py"),
+                                       "--store-mapping",str(path)],capture_output=True,text=True,
+                                      env={**os.environ,"LUMORA_PIXEL_MEDIA":folder},timeout=30)
+            source = Path(folder)/"draft.json"
+            missing = store(source)
+            self.assertEqual(missing.returncode,1)
+            self.assertEqual(missing.stderr.strip(),f"No mapping file at {source}")
+            for data in (dict(self.MAPPING,extra=1), dict(self.MAPPING,loss=float("nan"))):
+                source.write_text(json.dumps(data))
+                refused = store(source)
+                self.assertEqual(refused.returncode,1,refused.stdout)
+                self.assertNotIn("Traceback",refused.stderr)
+            source.write_text(json.dumps(self.MAPPING))
+            stored = store(source)
+            self.assertEqual(stored.returncode,0,stored.stderr)
+            self.assertEqual(list(json.loads(stored.stdout)),["pixel_file"])
+            self.assertEqual(len(list(Path(folder).glob("pixelmap-*.json"))),1)
+
+    def test_main_sends_only_changes_and_says_when_the_map_is_agreed(self):
+        # With an agreed map the step builds no JSON message, so main must
+        # decide from the values whether there is something to send.
+        first = {("lamp","red"):1}
+        frames, indexed = [first,first,{},{}], []
+
+        def step(session, settings, rig, now):
+            indexed.append(session.indexed)
+            return None, frames.pop(0), {}
+
+        def send(message, wanted, held):
+            # As Engine does: the map is agreed by a frame, and gone by a release.
+            engine.return_value.dictionary = object() if wanted else None
+            sent.append((wanted,held))
+
+        def stop(seconds):
+            if not frames:
+                raise KeyboardInterrupt
+
+        sent = []
+        with patch.object(p,"Engine") as engine, patch.object(p.Session,"step",step), \
+             patch.object(p.time,"sleep",stop):
+            engine.return_value.send_pixels = send
+            p.main()
+        self.assertEqual(indexed,[False,True,True,False])
+        self.assertEqual(sent,[(first,{}),({},first)])
+
+    def test_a_setting_cannot_claim_to_come_from_a_file(self):
+        settings = {"mapping":{"strips":[],"layers":[]},"_file_source":"0"*64}
+        self.assertEqual(p.resolve_mapping(settings),{"mapping":settings["mapping"]})
+
+    def benchmark(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pixelmap_benchmark",ROOT/"tools/pixelmap-benchmark.py")
+        benchmark = importlib.util.module_from_spec(spec)
+        with patch.object(sys,"path",list(sys.path)):
+            spec.loader.exec_module(benchmark)
+        return benchmark
+
+    def test_benchmark_names_the_slow_part(self):
+        import contextlib, io
+        benchmark = self.benchmark()
+        def run(convert, encode):
+            # Three clock readings a frame; the two warm-up frames are very slow.
+            readings, at = [], 0.
+            for frame in range(22):
+                first = 900 if frame < 2 else convert+frame-2
+                second = 900 if frame < 2 else encode
+                readings += [at, at+first/1000, at+(first+second)/1000]
+                at += 10
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), patch.object(benchmark,"loop",return_value=[.04]*20), \
+                 patch.object(benchmark.time,"perf_counter",side_effect=readings):
+                benchmark.scale(20,(64,))
+            return out.getvalue()
+        slow = run(40,1)
+        self.assertIn("64 dense RGBW, 1 codec block(s)",slow)
+        self.assertIn("convert median 49.50 ms p95 58.00 ms",slow)
+        self.assertIn("encode median 1.00 ms p95 1.00 ms",slow)
+        self.assertIn("total median 50.50 ms p95 59.00 ms",slow)
+        self.assertIn("convert takes the most time of the work, which leaves out the loop's wait",slow)
+        self.assertIn("encode takes the most time",run(1,15))
+
+    def test_benchmark_counts_the_wait_of_the_plugin_loop_in_its_claim(self):
+        import contextlib, io
+        benchmark = self.benchmark()
+        def run(work, count=64):
+            # A clock that only the frame's work and the loop's own waits move.
+            clock = [0.]
+            def advance(seconds):
+                clock[0] += seconds
+            render = p.render
+            def slow(*args, **options):
+                advance(work)
+                return render(*args, **options)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), patch.object(p,"render",slow), \
+                 patch.object(benchmark,"render",slow), patch.object(time,"sleep",advance), \
+                 patch.object(time,"monotonic",lambda: clock[0]), \
+                 patch.object(time,"perf_counter",lambda: clock[0]):
+                benchmark.scale(10,(count,))
+            return out.getvalue()
+        # 20 ms of work is inside 33.33 ms, but with the wait of 25 ms it is not.
+        late = run(.020)
+        self.assertIn("convert median 20.00 ms",late)
+        self.assertIn("median 45.00 ms a frame, p95 45.00 ms, 22.2 frames/s",late)
+        self.assertIn("does not reach 30 frames/s",late)
+        self.assertNotIn("within",late)
+        soon = run(.004)
+        self.assertIn("median 29.00 ms a frame, p95 29.00 ms, 34.5 frames/s",soon)
+        self.assertIn("  reaches 30 frames/s",soon)
+
+    def test_benchmark_loop_runs_above_the_limit_without_keeping_it_lifted(self):
+        benchmark = self.benchmark()
+        before = (p.distributed.MAX_PIXELS, p.MAX_BATCH_ROWS, p.MAX_LOGICAL_BYTES, p.MAX_BATCH_BYTES)
+        periods = benchmark.loop(8200,2)
+        self.assertEqual(len(periods),2)
+        self.assertTrue(all(period >= .025 for period in periods),periods)
+        self.assertEqual((p.distributed.MAX_PIXELS, p.MAX_BATCH_ROWS, p.MAX_LOGICAL_BYTES,
+                          p.MAX_BATCH_BYTES),before)
+
+    def test_benchmark_measures_whole_frames_above_one_codec_block(self):
+        import contextlib, io
+        benchmark = self.benchmark()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(benchmark,"loop",return_value=[.04]*10):
+            benchmark.scale(10,(4097,))
+        self.assertIn("4097 dense RGBW, 2 codec block(s)",out.getvalue())
+        with patch.object(benchmark,"render",return_value=({},[])):
+            with self.assertRaisesRegex(RuntimeError,"partial RGBW frame"):
+                benchmark.scale(10,(64,))
+        with patch.object(sys,"argv",["pixelmap-benchmark.py","--scale","--frames","30"]), \
+             patch.object(benchmark,"scale") as scale:
+            benchmark.main()
+        scale.assert_called_once_with(30)
+
+    def test_status_tells_the_page_what_the_file_holds(self):
+        rig = [{"number":1,"id":"s","kind":"LED","attributes":["red_led","green_led","blue_led"]}]
+        mapping = {"strips":[{"targets":[{"id":"s"}]}],"stream_input":"multiple","loss":"layer",
+                   "tracking_transform":{"axes":[1,-3,2],"offset":[1,2,3]},
+                   "layers":[{"kind":"stream","source":"front"},{"kind":"stream","source":"back"},
+                             {"kind":"stream","source":"front"}]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LUMORA_PIXEL_MEDIA=folder):
+            source = Path(folder)/"draft.json"
+            source.write_text(json.dumps(mapping))
+            ref = p.store_mapping(source)
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":ref}),rig,0)
+            self.assertEqual(status["file"],{"pixel_file":ref["pixel_file"],"renderer":"cpu",
+                "stream_input":"multiple","loss":"layer","sources":["front","back"],
+                "axes":[1,-3,2],"offset":[1,2,3]},status["error"])
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":mapping}),rig,0)
+            self.assertIsNone(status["file"])
+
+    def test_large_mapping_reopens_and_releases_when_changed(self):
+        rig = [{"number":1,"id":"s","kind":"LED","attributes":
+                [f"{c}.{i}" for i in range(1,1025) for c in ("red_led","green_led","blue_led","white_led")]}]
+        mapping = {"strips":[{"targets":[{"id":"s","first":1,"count":1024}],
+                             "points":[[i/1024,0,0] for i in range(1024)]}],
+                   "layers":[LAYERS[0]]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LUMORA_PIXEL_MEDIA=folder):
+            source = Path(folder)/"draft.json"
+            source.write_text(json.dumps(mapping))
+            self.assertGreater(source.stat().st_size,8192)
+            ref = p.store_mapping(source)
+            self.assertEqual(p.store_mapping(source),ref)
+            # A distributed mapping of this size only fits in a file.
+            large = dict(mapping,renderer="distributed")
+            with self.assertRaisesRegex(ValueError,"must fit within"):
+                p.make_plan(large,rig)
+            other = Path(folder)/"large.json"
+            other.write_text(json.dumps(large))
+            _,_,status = p.Session().step(p.resolve_mapping({"mapping":p.store_mapping(other)}),rig,0)
+            self.assertEqual(status["pixels"],1024,status["error"])
+            settings = {"mapping":ref}
+            session = p.Session()
+            _,_,status = session.step(p.resolve_mapping(settings),rig,0)
+            self.assertEqual(status["pixels"],1024,status["error"])
+            settings["_session_arm"] = status["arm"]
+            _,wanted,_ = session.step(p.resolve_mapping(settings),rig,1)
+            self.assertTrue(wanted)
+            session.accepted(wanted)
+            path = p.media_file(ref["pixel_file"])
+            # A valid mapping that is not the one that was saved.
+            path.write_text(json.dumps(dict(mapping,layers=[LAYERS[1]])))
+            change,wanted,status = session.step(p.resolve_mapping(settings),rig,2)
+            self.assertFalse(wanted)
+            self.assertTrue(change["Set"]["gone"])
+            self.assertTrue(status["error"])
+            with self.assertRaisesRegex(ValueError,"damaged"):
+                p.store_mapping(source)
+            path.unlink()
+            self.assertIsNone(p.resolve_mapping(settings)["mapping"])
+            path.symlink_to(source)
+            self.assertIsNone(p.resolve_mapping(settings)["mapping"])
+            path.unlink()
+            source.write_bytes(source.read_bytes()+b" "*p.MAX_MAPPING_FILE)
+            with self.assertRaisesRegex(ValueError,"512 KiB"):
+                p.store_mapping(source)
+            with self.assertRaises(ValueError):
+                p.media_file("../draft")
 
 
 if __name__=="__main__":

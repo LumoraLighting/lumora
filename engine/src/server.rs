@@ -214,6 +214,10 @@ struct Kept {
 }
 
 struct Engine {
+    cid: [u8; 16],
+    output_lock: Option<std::fs::File>,
+    keep_output: Option<PathBuf>,
+    output_sequence: u32,
     config: Config,
     stage: Stage,
     listener: TcpListener,
@@ -243,6 +247,27 @@ struct Engine {
     /// When it has listened for long enough.
     until: Instant,
     standby: Standby,
+}
+
+/// Serialize page activation with another desk starting a persistent sender.
+/// The lock has no contents, and is automatically released on process exit.
+pub fn claim_output(home: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join("output.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Another Lumora is already sending. Stop it first.".to_string())?;
+    Ok(lock)
+}
+
+fn output_home() -> Result_<PathBuf> {
+    std::env::var_os("LUMORA_HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "No Lumora home for switching output".to_string())
 }
 
 impl Engine {
@@ -301,6 +326,10 @@ impl Engine {
             pid: start.pid,
         };
         Ok(Engine {
+            cid: start.cid,
+            output_lock: None,
+            keep_output: None,
+            output_sequence: 0,
             config,
             stage,
             listener,
@@ -541,6 +570,68 @@ impl Engine {
         Ok(Answer::Done)
     }
 
+    fn change_output(&mut self, send: Option<crate::wire::Send>, door: &Door) -> Result_<Answer> {
+        if self.config.file.is_some() || self.config.backup || self.config.offer.is_some() {
+            return Err("Use the existing controls for a terminal sender or backup".into());
+        }
+        if let Some(target) = &send {
+            if self.stage.output().is_some() {
+                return Err("Stop sending before choosing another card".into());
+            }
+            let home = output_home()?;
+            let lock = claim_output(&home)?;
+            if home
+                .join("engine.json")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err("Another Lumora may be sending. Check --stop-engine first.".into());
+            }
+            let cards = crate::card::addresses();
+            for ip in std::iter::once(target.interface).chain(target.second.map(|s| s.interface)) {
+                if !(cards.iter().any(|(_, a)| *a == ip)
+                    || (cfg!(target_os = "linux")
+                        && ip.is_loopback()
+                        && crate::card::device_number(ip).is_ok()))
+                {
+                    return Err(format!("Network card {ip} is unavailable"));
+                }
+            }
+            let mut cfg = output::Config::new(target.interface, vec![1], self.cid);
+            cfg.priority = target.priority.into();
+            cfg.sequence = self.output_sequence;
+            cfg.second = target.second;
+            if let Some(to) = target.to {
+                cfg.destination = output::Destination::Unicast(to);
+            }
+            self.stage
+                .attach(output::Output::new(cfg).map_err(|e| e.to_string())?)?;
+            self.output_lock = Some(lock);
+        } else {
+            if let Some(mut out) = self.stage.detach() {
+                out.stop();
+                self.output_sequence = out.sequence();
+            }
+            self.output_lock = None;
+        }
+        *door.send() = send.clone();
+        self.config.send = send;
+        Ok(Answer::Done)
+    }
+
+    fn keep_output(&mut self) -> Result_<Answer> {
+        if self.output_lock.is_some() {
+            let path = output_home()?.join("keep-output");
+            // Only a stop signal, never an address or credential.
+            if path.try_exists().map_err(|e| e.to_string())? {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+            std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+            self.keep_output = Some(path);
+        }
+        Ok(Answer::Done)
+    }
+
     /// See [`Ask::Networks`].
     fn networks(&self, offering: Option<&Offering>) -> Networks {
         let Some(send) = &self.config.send else {
@@ -680,6 +771,7 @@ impl Engine {
         });
         let guard = Guard::new();
         let listener = self.listener.try_clone();
+        let stop_tx = tx.clone();
         std::thread::spawn({
             let door = door.clone();
             move || loop {
@@ -746,6 +838,8 @@ impl Engine {
                                 | Request::Check(_)
                                 | Request::Give { .. }
                                 | Request::MainTake { .. }
+                                | Request::Output(_)
+                                | Request::KeepOutput
                                 | Request::Network { .. } => Err("not here".into()),
                             };
                             let _ = reply.send(answer);
@@ -788,6 +882,8 @@ impl Engine {
                         Request::Ask(Ask::Networks) => {
                             Ok(Answer::Networks(self.networks(door.offering.as_ref())))
                         }
+                        Request::Output(send) => self.change_output(send, &door),
+                        Request::KeepOutput => self.keep_output(),
                         Request::Network { network, on } => {
                             let done = self.stage.switch_network(network.into(), on);
                             done.map(|()| Answer::Done)
@@ -850,6 +946,17 @@ impl Engine {
                         kept = (0, 0);
                     }
                     let _ = reply.send(answer);
+                }
+                Ok(Event::Gone) if self.keep_output.is_some() => {
+                    let path = self.keep_output.take().unwrap();
+                    let tx = stop_tx.clone();
+                    // Never poll the filesystem in the rendering loop.
+                    std::thread::spawn(move || {
+                        while path.try_exists().unwrap_or(true) {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        let _ = ask(&tx, None, Request::Do(Do::Stop));
+                    });
                 }
                 // Nobody could find it again, and it has nothing to keep up.
                 Ok(Event::Gone) if self.config.file.is_none() => return,
@@ -1508,6 +1615,8 @@ pub fn allow(may: Rights, request: &Request) -> Result_<()> {
         | Request::Check(_)
         | Request::Give { .. }
         | Request::MainTake { .. }
+        | Request::Output(_)
+        | Request::KeepOutput
         | Request::Network { .. } => return Err("only the desk may do that".into()),
         Request::Do(_) => (may.play, "play"),
     };
@@ -1923,6 +2032,13 @@ mod tests {
     }
 
     #[test]
+    fn plugins_cannot_change_output() {
+        for request in [Request::Output(None), Request::KeepOutput] {
+            assert!(allow(Rights::default(), &request).is_err());
+        }
+    }
+
+    #[test]
     fn a_backup_takes_no_command_that_changes_the_light() {
         let take = Request::TakeOver {
             show: None,
@@ -1933,6 +2049,8 @@ mod tests {
             assert!(desk_may(true, &request).is_ok(), "{request:?}");
         }
         for request in [
+            Request::Output(None),
+            Request::KeepOutput,
             Request::Do(Do::Go),
             Request::Do(Do::Blackout(Some(true))),
             Request::Do(Do::Master(0)),
