@@ -43,6 +43,15 @@ impl Change {
             return Ok("Stop sending".into());
         };
         let name = |a: &Ipv4Addr| {
+            // Linux routes the entire loopback subnet through one device,
+            // even though getifaddrs normally reports only 127.0.0.1.
+            if cfg!(target_os = "linux")
+                && a.is_loopback()
+                && card::device_number(*a).is_ok()
+                && !available.iter().any(|(_, ip)| ip == a)
+            {
+                return Ok("loopback alias");
+            }
             available
                 .iter()
                 .find(|(_, ip)| ip == a)
@@ -97,5 +106,36 @@ impl Confirmation {
             );
         }
         Ok(change)
+    }
+}
+
+impl Confirmation {
+    pub fn command(
+        &mut self,
+        runner: &mut crate::runner::Runner,
+        who: String,
+        line: &str,
+    ) -> Result<String, String> {
+        let preview = |change: &Change| {
+            let outputs = runner.outputs();
+            if matches!(change, Change::On(..))
+                && outputs.lines().all(|l| l.ends_with(": not sent"))
+            {
+                return Err("No output destinations. Choose where to send first.".into());
+            }
+            change.preview(runner.universes(), &outputs, &card::addresses())
+        };
+        if line == "yes" {
+            let change = self.confirm(&who, runner.opened(), preview)?;
+            return runner.change_output(change);
+        }
+        self.0 = None;
+        let change = Change::parse(
+            line.strip_prefix("send")
+                .ok_or("Use yes to confirm")?
+                .trim(),
+        )?;
+        let summary = preview(&change)?;
+        Ok(self.ask(who, runner.opened(), summary, change))
     }
 }

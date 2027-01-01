@@ -1247,6 +1247,56 @@ impl Runner {
         }
     }
 
+    pub fn sending_card(&self) -> Option<std::net::Ipv4Addr> {
+        let Link::There(client) = &self.link else {
+            return None;
+        };
+        client.welcome.send.as_ref().map(|s| s.interface)
+    }
+
+    pub fn keep_output(&self) -> Result<(), String> {
+        let Link::There(client) = &self.link else {
+            return Err(LOST.into());
+        };
+        client.request(&Request::KeepOutput)?;
+        Ok(())
+    }
+
+    pub fn change_output(&mut self, change: crate::sending::Change) -> Result<String, String> {
+        use crate::sending::Change;
+        use lumora_engine::wire::{Second, Send};
+        let Link::There(client) = &mut self.link else {
+            return Err(LOST.into());
+        };
+        let target = match change {
+            Change::Off => None,
+            Change::On(interface, second) => Some(Send {
+                interface,
+                to: None,
+                priority: 100,
+                second: second.map(|interface| Second {
+                    interface,
+                    to: None,
+                }),
+            }),
+        };
+        client.request(&Request::Output(target.clone()))?;
+        client.welcome.send = target.clone();
+        self.watch = Watch::new();
+        let Some(send) = target else {
+            return Ok("Not sending".into());
+        };
+        let saved = crate::folders::home().and_then(|home| {
+            crate::autosave::write_private(&home.join("last-card"), &send.interface.to_string())
+                .map_err(|e| e.to_string())
+        });
+        let mut text = format!("Sending {send}");
+        if let Err(e) = saved {
+            text.push_str(&format!(". Cannot remember the card: {e}"));
+        }
+        Ok(text)
+    }
+
     /// Turn a network off or on, see [`Request::Network`]. Only call this for
     /// the person at the computer.
     pub fn switch_network(&mut self, network: u8, on: bool) -> Result<String, String> {
