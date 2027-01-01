@@ -326,7 +326,7 @@ click("output-off", () => ask(`output ${outputWhich()} off`));
   function populate() {
     const cards = state.timecode?.cards ?? [];
     for (const select of [first, second]) {
-      const current = select.value;
+      const current = select.value || (select === first && !select.options.length ? state.suggestedCard : "") || "";
       select.replaceChildren(new Option(select === first ? "Choose a card" : "None", ""));
       for (const card of cards) select.add(new Option(card.name + " · " + card.address, card.address));
       if (current && !cards.some(c => c.address === current)) select.add(new Option(current + " · unavailable", current));
@@ -372,9 +372,9 @@ click("output-off", () => ask(`output ${outputWhich()} off`));
       const response = await fetch("/command", {method:"POST", body:JSON.stringify({lines:[line]})});
       if (!response.ok) throw Error("The desk refused this output request.");
       const result = await response.json();
+      if (line === "yes" && !result.error) return sheet.close();
       if (before !== revision) return;
       if (result.error) throw Error(result.error);
-      if (line === "yes") return sheet.close();
       message(result.reply);
       review.hidden = true;
       confirm.hidden = false;

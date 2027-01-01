@@ -111,6 +111,18 @@ pub const ACTIONS: &[Action] = &[
         "On a main computer that waits: take back the light from the backup",
     ),
     // Only the person at the computer turns one off or on.
+    a(
+        Tell,
+        "cards",
+        "Show active network cards and IPv4 addresses",
+    ),
+    a(
+        Rig,
+        "send CARD [CARD]",
+        "Preview output on one or two network cards",
+    ),
+    a(Rig, "send off", "Ask to stop output"),
+    a(Rig, "yes", "Confirm the output change just shown"),
     a(Tell, "networks", "Show the networks that are sent on"),
     a(
         Rig,
@@ -1857,7 +1869,10 @@ pub fn is_give(line: &str) -> bool {
 /// Whether this turns a network off or on, which only the person at the
 /// computer does, at once. It is never kept for later.
 pub fn is_switch(line: &str) -> bool {
-    line.split_whitespace().next() == Some("network")
+    matches!(
+        line.split_whitespace().next(),
+        Some("network" | "send" | "yes")
+    )
 }
 
 /// Whether this chooses the source of a timecode track, which only the person
