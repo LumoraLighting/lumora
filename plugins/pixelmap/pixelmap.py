@@ -8,7 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import base64
 import binascii
+import hashlib
 import json
+from pathlib import Path
+import sys
 import math
 import os
 import re
@@ -429,13 +432,80 @@ def zone_weight(zone, point, places):
     return clamp(distance/edge) if edge else float(distance>=0)
 
 
-def make_plan(mapping, raw_rig):
+MAX_MAPPING_FILE = 512 * 1024
+
+
+def media_file(digest):
+    # The folder comes only from the operator, never from an untrusted show.
+    folder = Path(os.environ.get("LUMORA_PIXEL_MEDIA", ""))
+    if not folder.is_absolute() or not folder.is_dir():
+        raise ValueError("Set LUMORA_PIXEL_MEDIA to the absolute show media folder")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Invalid pixel mapping reference")
+    path = folder / f"pixelmap-{digest}.json"
+    if path.is_symlink():
+        raise ValueError("Pixel mapping cannot be a symbolic link")
+    return path
+
+
+def read_mapping(path):
+    if not path.is_file():
+        raise ValueError("Missing mapping in the show media folder")
+    with path.open("rb") as source:
+        data = source.read(MAX_MAPPING_FILE + 1)
+    if len(data) > MAX_MAPPING_FILE:
+        raise ValueError("Pixel mapping exceeds 512 KiB")
+    return data
+
+
+def decode_mapping(data):
+    mapping = json.loads(data.decode("utf8"))
+    obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform",
+                  "renderer", "stream_input", "loss"), ("strips", "layers"))
+    json.dumps(mapping, allow_nan=False).encode("utf8")
+    return mapping
+
+
+def store_mapping(source):
+    if not source.is_file():
+        raise ValueError(f"No mapping file at {source}")
+    data = read_mapping(source)
+    decode_mapping(data)
+    digest = hashlib.sha256(data).hexdigest()
+    destination = media_file(digest)
+    try:
+        with destination.open("xb") as target:
+            target.write(data)
+    except FileExistsError:
+        if read_mapping(destination) != data:
+            raise ValueError("Existing mapping is damaged")
+    return {"pixel_file": digest}
+
+
+def resolve_mapping(settings):
+    # Only this function marks a mapping as read from a file: a setting of the
+    # same name must not lift the byte limit of an inline mapping.
+    settings = {key: value for key, value in settings.items() if key != "_file_source"}
+    ref = settings.get("mapping")
+    if not isinstance(ref, dict) or set(ref) != {"pixel_file"}:
+        return settings
+    try:
+        digest = ref["pixel_file"]
+        data = read_mapping(media_file(digest))
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Pixel mapping file changed")
+        return dict(settings, mapping=decode_mapping(data), _file_source=digest)
+    except (OSError, ValueError, RecursionError):
+        return dict(settings, mapping=None, _file_source="missing")
+
+
+def make_plan(mapping, raw_rig, *, external=False):
     obj(mapping, ("strips", "layers", "types", "tracking", "tracking_transform", "renderer", "stream_input", "loss"), ("strips", "layers"))
     renderer = choice(mapping.get("renderer", "cpu"), ("cpu", "gpu", "distributed"))
-    return motion_plan(mapping, raw_rig, renderer)
+    return motion_plan(mapping, raw_rig, renderer, external)
 
 
-def motion_plan(mapping, raw_rig, renderer):
+def motion_plan(mapping, raw_rig, renderer, external):
     layers = array(mapping.get("layers"),1,MAX_LAYERS)
     follow_ids = set()
     motion = mapping.get("tracking_transform",{})
@@ -458,11 +528,11 @@ def motion_plan(mapping, raw_rig, renderer):
         raise ValueError("Select CPU for moving zones")
     loss = choice(motion.get("on_loss","release"),("hold","fade","release"))
     fade = num(motion.get("fade_seconds",1),.01,3600)
-    plan = base_plan(mapping, raw_rig, follow_ids, renderer)
+    plan = base_plan(mapping, raw_rig, follow_ids, renderer, external)
     return replace(plan,zones=tuple(zones),on_loss=loss,fade_seconds=fade,room=room)
 
 
-def base_plan(mapping, raw_rig, follow_ids, renderer):
+def base_plan(mapping, raw_rig, follow_ids, renderer, external):
     pixel_limit = MAX_DISTRIBUTED_PIXELS if renderer == "distributed" else MAX_PIXELS
     key_limit = MAX_DISTRIBUTED_KEYS if renderer == "distributed" else MAX_KEYS
     rig = {u["id"]: u for u in raw_rig}
@@ -560,7 +630,7 @@ def base_plan(mapping, raw_rig, follow_ids, renderer):
         limit = FOLLOW_MAPPING_BYTES if follow_ids else STREAM_MAPPING_BYTES if any(layer.kind == "stream" for layer in layers) else 7600
         if renderer == "distributed":
             limit = max(1000, limit-DISTRIBUTED_SETTINGS_RESERVE)
-        if len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > limit:
+        if not external and len(json.dumps(mapping, separators=(",", ":"), ensure_ascii=False).encode()) > limit:
             raise ValueError(f"live/distributed mapping must fit within {limit} bytes")
     # Explicit bound also for a single transaction with both values and gone.
     if sum(c is not None for p in pixels for c in p.channels) > key_limit:
@@ -1069,6 +1139,7 @@ class Session:
         self.arm = None
         self.plan = None
         self.error = None
+        self.indexed = False
         self.held = {}
         self.was_armed = False
         self.catalogue = []
@@ -1414,7 +1485,7 @@ class Session:
         config = settings.get("_session_config")
         if not isinstance(config, str) or len(config) != 32 or any(c not in "0123456789abcdef" for c in config):
             config = None
-        signature = json.dumps([mapping, rig, config], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        signature = json.dumps([settings.get("_file_source") or mapping, rig, config], sort_keys=True, separators=(",", ":"), allow_nan=False)
         if signature != self.signature:
             self.signature = signature
             if self.shader_token and self.gpu_worker:
@@ -1437,9 +1508,11 @@ class Session:
             self.error = None
             self.catalogue = rig_summary(rig)
             try:
+                if settings.get("_file_source") == "missing":
+                    raise ValueError("Check LUMORA_PIXEL_MEDIA and the saved mapping file")
                 if mapping is None:
                     raise ValueError("No mapping configured")
-                self.plan = make_plan(mapping, rig)
+                self.plan = make_plan(mapping, rig, external="_file_source" in settings)
                 self.source.parse = (media_ingest.validate_frame if self.plan.stream_input == "tcp"
                                      else lambda raw: parse_raster(raw, STREAM_SIDE))
                 # Preflight the largest possible full frame and its release.
@@ -1552,7 +1625,9 @@ class Session:
             preview = [row[:3]+[round(v*gain) for v in row[3:]] for row in preview]
         wanted = values if armed else {}
         try:
-            change = packet(wanted, self.held)
+            # Once the engine has acknowledged a dictionary, the encoder
+            # validates its keys. Avoid constructing a second, unused JSON delta.
+            change = None if self.indexed else packet(wanted, self.held)
         except ValueError as error:
             self.error = str(error)
             self.arm = self.token()
@@ -1572,6 +1647,12 @@ class Session:
                                   "token": self.distributed_token, "error": self.distributed_error,
                                   "workers": self.coordinator.status() if self.coordinator else [],
                                   "frame_ms": self.coordinator.last_ms if self.coordinator else None},
+                  # The page holds only the reference of a mapping kept in a file.
+                  "file": {"pixel_file": settings["_file_source"], "renderer": self.plan.renderer,
+                           "stream_input": self.plan.stream_input, "loss": self.plan.loss,
+                           "sources": list(dict.fromkeys(l.source for l in self.plan.layers if l.source)),
+                           "axes": list(self.plan.tracking_axes), "offset": list(self.plan.tracking_offset)}
+                          if self.plan and "_file_source" in settings else None,
                   "rig": self.catalogue, "source": {**self.source.status(requires_source),
                             "input": self.plan.stream_input if requires_source else None,
                             "listing": self.shared_id,
@@ -1691,14 +1772,16 @@ def main():
             if now >= next_poll:
                 rig = engine.say({"Ask": "Rig"})["Rig"]
                 settings = engine.say({"Ask": "Settings"})["Settings"]
+                settings = resolve_mapping(settings)
                 next_poll = now + .2
             mapping = settings.get("mapping")
             if isinstance(mapping,dict) and isinstance(mapping.get("layers"),list) and any(
                     isinstance(l,dict) and l.get("kind") in ("nodes","shader") for l in mapping["layers"]):
                 settings["_look"] = engine.say({"Ask":"Look"})["Look"]
             msg, wanted, status = session.step(settings, rig, now)
-            if msg["Set"]["values"] or msg["Set"]["gone"]:
+            if wanted != session.held:
                 engine.send_pixels(msg,wanted,session.held)
+                session.indexed = engine.dictionary is not None
                 session.accepted(wanted)
             output = settings.get("_session_psn_out")
             enabled = (isinstance(output,dict) and output.get("enabled") is True
@@ -1721,4 +1804,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--store-mapping":
+        try:
+            print(json.dumps(store_mapping(Path(sys.argv[2]))))
+        except (ValueError, OSError, RecursionError) as error:
+            sys.exit(str(error))
+    else:
+        main()

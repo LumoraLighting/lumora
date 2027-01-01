@@ -77,34 +77,8 @@ impl Folders {
         Some(self.home.join("show.json"))
     }
 
-    /// Make the built-in gel books available to the existing single-folder
-    /// colour reader. Never replace a book the operator already has.
-    pub fn install_books(&self) -> Result<(), String> {
-        if !self.bundled {
-            return Ok(());
-        }
-        let books = self.home.join("colour/books");
-        for file in files(&self.resources.join("gels"))? {
-            let Some(name) = file.file_name() else {
-                continue;
-            };
-            let dest = books.join(name);
-            if dest.try_exists().map_err(|e| e.to_string())? {
-                continue;
-            }
-            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            crate::gels::Book::read(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-            fs::create_dir_all(&books).map_err(|e| format!("{}: {e}", books.display()))?;
-            use std::io::Write;
-            match fs::File::create_new(&dest) {
-                Ok(mut out) => out
-                    .write_all(&bytes)
-                    .map_err(|e| format!("{}: {e}", dest.display()))?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(format!("{}: {e}", dest.display())),
-            }
-        }
-        Ok(())
+    pub(crate) fn supplied_books(&self) -> Option<PathBuf> {
+        self.bundled.then(|| self.resources.join("gels"))
     }
 }
 
