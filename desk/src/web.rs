@@ -42,7 +42,9 @@ const HTML: &str = "text/html";
 const SCRIPT: &str = "text/javascript";
 const STYLE: &str = "text/css";
 /// Path, kind and text.
-const FILES: [(&str, &str, &str); 27] = [
+const FILES: [(&str, &str, &str); 30] = [
+    ("/start.js", SCRIPT, include_str!("../ui/start.js")),
+    ("/start.css", STYLE, include_str!("../ui/start.css")),
     ("/", HTML, include_str!("../ui/canvas.html")),
     ("/common.js", SCRIPT, include_str!("../ui/common.js")),
     ("/setup.js", SCRIPT, include_str!("../ui/setup.js")),
@@ -52,6 +54,7 @@ const FILES: [(&str, &str, &str); 27] = [
     ("/apps.js", SCRIPT, include_str!("../ui/apps.js")),
     ("/why.js", SCRIPT, include_str!("../ui/why.js")),
     ("/sheets.js", SCRIPT, include_str!("../ui/sheets.js")),
+    ("/fixtures.js", SCRIPT, include_str!("../ui/fixtures.js")),
     ("/track.js", SCRIPT, include_str!("../ui/track.js")),
     ("/macros.js", SCRIPT, include_str!("../ui/macros.js")),
     ("/keys.js", SCRIPT, include_str!("../ui/keys.js")),
@@ -110,6 +113,7 @@ pub enum Call {
     /// The track sheet of a list, by its id, for an attribute.
     Track(u64, String),
     TrackMatrix(u64, String, String, String, usize),
+    Features(Option<(u64, String)>),
     FixtureSheet(bool, bool),
     FixtureSheetPage(bool, bool, usize),
     GroupSheet(u64),
@@ -305,6 +309,7 @@ fn only_reads(call: &Call) -> bool {
                 | Call::Why(_)
                 | Call::Track(..)
                 | Call::TrackMatrix(..)
+                | Call::Features(_)
                 | Call::FixtureSheet(..)
                 | Call::FixtureSheetPage(..)
                 | Call::GroupSheet(_)
@@ -972,6 +977,9 @@ fn respond(
         }
     }
     Ok(match request[..] {
+        ["GET", "/", _] if users.is_none() && crate::start::app() => {
+            ok(HTML, include_str!("../ui/start.html"))
+        }
         ["GET", "/state", _] => result(handle(Ask::State(None))),
         ["GET", path, _] if path.starts_with("/state?since=") => {
             match path["/state?since=".len()..].parse() {
@@ -991,6 +999,18 @@ fn respond(
             match path["/programmer/".len()..].parse() {
                 Ok(number) => result(handle(Ask::Call(Call::Picture(number)))),
                 Err(_) => refuse("404 Not Found"),
+            }
+        }
+        ["GET", "/sheet/features", _] => result(handle(Ask::Call(Call::Features(None)))),
+        ["GET", path, _] if path.starts_with("/sheet/features/") => {
+            let Some((list, cue)) = path["/sheet/features/".len()..].split_once('/') else {
+                return Ok(refuse("404 Not Found"));
+            };
+            match list.parse() {
+                Ok(list) if !cue.is_empty() && !cue.contains('/') => result(handle(Ask::Call(
+                    Call::Features(Some((list, cue.to_owned()))),
+                ))),
+                _ => refuse("404 Not Found"),
             }
         }
         ["GET", path, _] if path.starts_with("/sheet/designer/") => {
@@ -1086,6 +1106,7 @@ fn respond(
         },
         ["POST", path, _]
             if [
+                "/start",
                 "/command",
                 "/action",
                 "/pages",
@@ -1117,6 +1138,20 @@ fn respond(
                 return Ok(refuse("413 Content Too Large"));
             }
             let body = read_body(stream, data.split_off(end + 4), length, deadline)?;
+            if path == "/start" {
+                if users.is_some() || !crate::start::app() {
+                    return Ok(refuse("403 Forbidden"));
+                }
+                let Ok(request) = serde_json::from_slice(&body) else {
+                    return Ok(refuse("400 Bad Request"));
+                };
+                return Ok(result(crate::start::page(request, |line| {
+                    handle(Ask::Call(Call::Command {
+                        lines: vec![line],
+                        gesture: None,
+                    }))
+                })));
+            }
             let call = match path {
                 "/command" => parse_command(&body),
                 "/action" => match parse_command(&body) {

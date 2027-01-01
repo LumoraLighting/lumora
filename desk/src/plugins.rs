@@ -669,14 +669,21 @@ impl Host {
         std::fs::create_dir_all(self.home.join("plugins")).map_err(failed)?;
         let log = File::create(log).map_err(failed)?;
         let own = folder.join(&manifest.run[0]);
-        let mut program = match own.is_file() {
-            true => Command::new(own),
-            false => Command::new(&manifest.run[0]),
+        let python = manifest.run[0] == "python3";
+        let mut program = if python {
+            crate::folders::Folders::discover()?.python(&manifest.run[1..])
+        } else {
+            let mut command = if own.is_file() {
+                Command::new(own)
+            } else {
+                Command::new(&manifest.run[0])
+            };
+            command.args(&manifest.run[1..]);
+            command
         };
         let address = runner.admit(name, manifest.may)?;
         client::apart(&mut program);
         let program = program
-            .args(&manifest.run[1..])
             .current_dir(folder)
             .env(ADDRESS, encode(&address)?)
             .stdin(Stdio::null())
@@ -684,6 +691,11 @@ impl Host {
             .stdout(log);
         let child = program.spawn().map_err(|e| {
             let _ = runner.dismiss(name);
+            if python && e.kind() == std::io::ErrorKind::NotFound {
+                return format!(
+                    "plugin {name} needs Python 3. Install python3 or use the Lumora app."
+                );
+            }
             format!("plugin {name} did not start: {}: {e}", manifest.run[0])
         })?;
         Ok(State::Running {

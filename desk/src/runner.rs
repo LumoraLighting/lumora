@@ -28,7 +28,7 @@ use lumora_engine::formula::Formula;
 use lumora_engine::library::Library;
 use lumora_engine::masters::{Holding, Masters};
 use lumora_engine::output::Output;
-use lumora_engine::playback::{Key, Mix, Playback, Shape};
+use lumora_engine::playback::{Holder, Key, Mix, Playback, Shape};
 use lumora_engine::profile::{Frame, Profile, Renderer, Transition};
 use lumora_engine::rig::{self, Rig, Types, Units};
 use lumora_engine::route::Routes;
@@ -7206,6 +7206,212 @@ impl Runner {
         }))
     }
 
+    /// What the programmers that are on set, each with its preset.
+    fn held_by_hand(&self) -> BTreeMap<Key, ByHand> {
+        let hands = self.editor.hands();
+        let delegated = &self.editor.delegations().active;
+        let mixed = self.editor.mixed().into_iter();
+        mixed
+            .filter_map(|(key, (value, number))| {
+                let hand = hands.0.get(&number)?;
+                let mut drafts = delegated.values().filter(|r| r.hand == number);
+                let draft = drafts.find_map(|r| r.draft.get(&key));
+                let entry = draft.or_else(|| hand.values.get(&key))?;
+                let by_hand = ByHand {
+                    value,
+                    preset: entry.preset.clone(),
+                };
+                Some((key, by_hand))
+            })
+            .collect()
+    }
+
+    /// Capture one coherent desk selection and release the main loop before
+    /// resolving tracking, references, cell rows or colour previews.
+    pub fn feature_sheet_job(
+        &self,
+        target: Option<(u64, String)>,
+        now_us: i64,
+    ) -> Result<SheetJob, String> {
+        let list = target
+            .as_ref()
+            .map_or(self.editor.list(), |(list, _)| *list);
+        let bound = self.editor.bound(self.editor.show());
+        if bound.as_ref().is_some_and(|b| !b.includes_list(list)) {
+            return Err("cue list outside user limits".into());
+        }
+        let show = self.editor.show();
+        // Of the cue that is asked for, or of each list that plays.
+        let mut cued = Vec::new();
+        let mut live = None;
+        if target.is_none() {
+            let look = self.look(now_us)?;
+            let Answer::Values { output, .. } = self.link.ask(Ask::Values, now_us)? else {
+                return Err(ODD.into());
+            };
+            let Answer::Holders(all) = self.link.ask(Ask::Holders, now_us)? else {
+                return Err(ODD.into());
+            };
+            let holders: Holders = all
+                .into_iter()
+                .map(|h| ((h.unit.clone(), h.attribute.clone()), h))
+                .collect();
+            live = Some((output, holders, self.held_by_hand()));
+            let playing = look.lists.into_iter();
+            cued.extend(playing.filter_map(|l| Some((l.number, l.current?))));
+        }
+        // Only the lists that are needed: a show can have many.
+        let wanted = cued.iter().map(|(number, _)| *number).chain([list]);
+        let lists: BTreeMap<u64, (CueList, Mix)> = wanted
+            .filter_map(|n| {
+                show.lists
+                    .get(&n)
+                    .map(|l| (n, (l.cues.clone(), l.mix.clone())))
+            })
+            .collect();
+        let asked = lists.get(&list).ok_or("the list is gone")?;
+        let current = match target {
+            Some((_, number)) => {
+                let id = asked.0.find_number(&number).map_err(text)?;
+                let id = id.ok_or("no such cue")?;
+                cued.push((list, id.clone()));
+                Some(id)
+            }
+            None => {
+                let playing = cued.iter().find(|(number, _)| *number == list);
+                playing.map(|(_, id)| id.clone())
+            }
+        };
+        let preset = show.presets.iter().map(|(id, p)| {
+            let number = p.about.exact().to_string();
+            let about = json!({"id":id,"kind":"preset","number":number,"name":p.about.name});
+            (id.to_string(), about)
+        });
+        let palette = show.palettes.iter().map(|(_, id, p)| {
+            let number = p.about.exact().to_string();
+            let about = json!({"id":id,"kind":"palette","number":number,"name":p.about.name});
+            (id.to_string(), about)
+        });
+        let names: BTreeMap<String, Value> = preset.chain(palette).collect();
+        let rules = show.group_recipes.rules.iter();
+        let rules: BTreeMap<String, String> = rules
+            .filter_map(|(id, rule)| match &rule.value {
+                crate::recipes::Value::Linked(to) => Some((id.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
+        let groups = show.groups.clone();
+        let rig = self.editor.rig_copy();
+        let fixtures: Vec<_> = self
+            .editor
+            .patch()
+            .iter()
+            .map(|(n, u)| (*n, u.fixture.clone(), u.kind.clone()))
+            .collect();
+        let selection: BTreeSet<_> = self.editor.selection().iter().cloned().collect();
+        Ok(Box::new(move || {
+            let cues = &lists[&list].0;
+            let stages = cued
+                .iter()
+                .filter_map(|(number, id)| CueChange::of(*number, lists.get(number)?, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut rows = Vec::new();
+            for (number, id, kind) in fixtures {
+                let Some(profile) = rig.profile(&id) else {
+                    continue;
+                };
+                let mut by_cell =
+                    BTreeMap::<Option<u64>, BTreeMap<&str, serde_json::Map<String, Value>>>::new();
+                for actual in profile.names() {
+                    let (name, cell) = cells::plain(actual);
+                    let Some(family) = crate::families::feature(&name) else {
+                        continue;
+                    };
+                    let key = (id.clone(), actual.to_owned());
+                    if bound.as_ref().is_some_and(|b| !b.allows(&key)) {
+                        continue;
+                    }
+                    let default = profile.default(actual).unwrap_or_default() as u16;
+                    let place = Spot {
+                        names: &names,
+                        rules: &rules,
+                        key,
+                        default,
+                    };
+                    let selected = stages.iter().find(|s| s.number == list);
+                    let (value, told) = match &live {
+                        None => {
+                            let told = selected.map(|s| place.told(s));
+                            let told = told.ok_or("no such cue")?;
+                            (told.then, told)
+                        }
+                        Some((output, holders, by_hand)) => {
+                            let value = output.get(&id, actual).unwrap_or(default);
+                            let told = place.won(&stages, selected, (holders, by_hand), value);
+                            (value, told)
+                        }
+                    };
+                    by_cell
+                        .entry(cell)
+                        .or_default()
+                        .entry(family)
+                        .or_default()
+                        .insert(
+                            name,
+                            json!({
+                                "value":value,"before":told.before,"changed":told.changed,
+                                "status":told.status,"source":told.source,
+                                "physical":profile.physical(actual).map(why::physical)
+                            }),
+                        );
+                }
+                // One with nothing in the groups is a fixture all the same. Not
+                // for a limited user, as nothing of it is theirs.
+                let in_a_group = |a: &str| crate::families::feature(&cells::plain(a).0).is_some();
+                if bound.is_none() && !profile.names().any(in_a_group) {
+                    by_cell.entry(None).or_default();
+                }
+                for (cell, features) in by_cell {
+                    let row_id = cells::id(&id, cell);
+                    // The narrowest group that holds it, so that "All" does
+                    // not hide the others. A cell is in the groups of its unit.
+                    let group = groups
+                        .iter()
+                        .map(|(_, g)| g)
+                        .filter(|g| g.holds.contains(&row_id) || g.holds.contains(&id))
+                        .min_by_key(|g| (g.holds.len(), g.about.exact()))
+                        .map(|g| &g.about.name);
+                    let called =
+                        cell.map_or_else(|| number.to_string(), |c| format!("{number}.{c}"));
+                    let mut groups = serde_json::Map::new();
+                    for (family, values) in features {
+                        let mut links = values.values().map(|v| &v["source"]);
+                        let source = links
+                            .next()
+                            .filter(|first| links.all(|link| link == *first));
+                        let changed = values.values().any(|v| v["changed"] == true);
+                        let colour =
+                            (family == "colour").then(|| crate::families::screen_colour(&values));
+                        groups.insert(family.to_owned(),json!({"values":values,"source":source,"changed":changed,"colour":colour}));
+                    }
+                    rows.push(json!({"id":row_id,"number":called,"type":kind,"group":group,
+                        "selected":selection.contains(&row_id)||selection.contains(&id),"features":groups}));
+                }
+            }
+            // Name a compact row only when it represents a complete group.
+            // Never disclose omitted fixtures through the membership list.
+            let visible: BTreeSet<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+            let groups: Vec<_> = groups
+                .iter()
+                .filter(|(_, group)| group.holds.iter().all(|id| visible.contains(id.as_str())))
+                .map(|(id, group)| json!({"id":id,"name":group.about.name,"members":group.holds}))
+                .collect();
+            Ok(
+                json!({"list":list,"cue":current.as_deref().and_then(|id|cues.number(id).ok()),"rows":rows,"groups":groups}),
+            )
+        }))
+    }
+
     fn why_text(&self, words: &str, now_us: i64) -> Result<String, String> {
         let words: Vec<&str> = words.split_whitespace().collect();
         let (which, only) = match words[..] {
@@ -8616,6 +8822,312 @@ fn order(words: &str) -> Result<Order, String> {
         ["remove"] => Order::Remove(name),
         _ => Order::Let(name, plugins::rights(words).ok_or(PLUGIN)?),
     })
+}
+
+/// A cue of a list, and what it changes, for the feature sheets.
+struct CueChange<'a> {
+    number: u64,
+    cues: &'a CueList,
+    mix: &'a Mix,
+    before: lumora_engine::cues::State,
+    then: lumora_engine::cues::State,
+}
+
+impl<'a> CueChange<'a> {
+    /// None if the cue is gone.
+    fn of(number: u64, (cues, mix): &'a (CueList, Mix), id: &str) -> Option<Result<Self, String>> {
+        let order = cues.order();
+        let index = order.iter().position(|c| c == id)?;
+        let states = || {
+            let before = match index {
+                0 => lumora_engine::cues::State::new(),
+                _ => cues.state_at(&order[index - 1])?,
+            };
+            let then = cues.step(&before, id)?;
+            Ok::<_, lumora_engine::cues::Error>((before, then))
+        };
+        Some(states().map_err(text).map(|(before, then)| CueChange {
+            number,
+            cues,
+            mix,
+            before,
+            then,
+        }))
+    }
+}
+
+/// What the feature sheets say of one value, but for the value itself.
+///
+/// The status is that of the first row that fits. It is never null.
+///
+/// | status      | when |
+/// |-------------|------|
+/// | `hand`      | the programmer changes what the lamp does: the value, its offset, or an effect that it starts, changes or stops. Live sheet only. |
+/// | `up`        | the cue made the level, the value with its offset, higher. Or it left the level and made the effect bigger. |
+/// | `down`      | the same, lower or smaller. |
+/// | `unchanged` | all else: also another speed or shape only, which does count in `changed`, and a value that nothing holds. |
+///
+/// On the live sheet the cue is that of the list that was changed last, by a
+/// cue that was started or one that lets go. Where that list mixes, as with
+/// add, or has let go, `up` and `down` of the level are the way its last fade
+/// took the lamp. If that fade took it nowhere, they are those of its cue, and
+/// turned round for a list that subtracts:
+///
+/// | list         | cue          | status      |
+/// |--------------|--------------|-------------|
+/// | adds         | higher       | `up`        |
+/// | adds         | lower, gone  | `down`      |
+/// | highest      | takes over   | the lamp    |
+/// | subtracts    | higher       | `down`      |
+/// | lets go      |              | the lamp    |
+///
+/// An effect is bigger by its amount, and at the same amount by how far it
+/// goes. A cue that lets a value go has changed it. A list that is released has
+/// no cue on stage any more.
+///
+/// A preset is named only if what decides the value has it from that preset,
+/// the lamp is at it, and no offset or effect moves it.
+struct Told {
+    before: u16,
+    then: u16,
+    changed: bool,
+    status: &'static str,
+    source: Option<Value>,
+}
+
+/// What a cue does to one value.
+#[derive(Clone, Copy)]
+struct Change {
+    before: u16,
+    then: u16,
+    changed: bool,
+    level: std::cmp::Ordering,
+    size: std::cmp::Ordering,
+}
+
+fn word(way: std::cmp::Ordering) -> &'static str {
+    match way {
+        std::cmp::Ordering::Less => "down",
+        std::cmp::Ordering::Equal => "unchanged",
+        std::cmp::Ordering::Greater => "up",
+    }
+}
+
+/// The values of the effect on an attribute that are in `of`.
+fn effect_of<'a, V>(
+    of: &'a BTreeMap<Key, V>,
+    (unit, attribute): &'a Key,
+) -> impl Iterator<Item = (Param, &'a V)> {
+    let from = (unit.clone(), format!("{attribute}."));
+    let all = of.range(from.clone()..);
+    let all = all.take_while(move |(k, _)| k.0 == from.0 && k.1.starts_with(&from.1));
+    all.filter_map(move |(k, v)| {
+        let (of, param) = effects::split(&k.1)?;
+        (of == attribute && param != Param::Offset).then_some((param, v))
+    })
+}
+
+/// One value of the feature sheets.
+struct Spot<'a> {
+    names: &'a BTreeMap<String, Value>,
+    rules: &'a BTreeMap<String, String>,
+    key: Key,
+    default: u16,
+}
+
+/// What a cue leaves of an attribute.
+struct Left {
+    base: u16,
+    offset: i32,
+    /// The values of its effect, if one runs.
+    effect: Vec<(Param, u16)>,
+    amount: u16,
+}
+
+impl Left {
+    fn level(&self) -> u16 {
+        (i32::from(self.base) + self.offset).clamp(0, i32::from(u16::MAX)) as u16
+    }
+
+    /// How big its effect is: the amount, then how far it goes. On pan and
+    /// tilt that is from the value underneath, else from the level to where it
+    /// goes.
+    fn size(&self, position: bool) -> (u16, u32) {
+        let goals = self.effect.iter().filter(|(p, _)| p.is_goal());
+        let far = goals.map(|&(_, to)| match position {
+            true => effects::offset_of(to).unsigned_abs(),
+            false => u32::from(to.abs_diff(self.level())),
+        });
+        (self.amount, far.max().unwrap_or(0))
+    }
+}
+
+impl Spot<'_> {
+    fn param(&self, param: Param) -> Key {
+        (self.key.0.clone(), param.of(&self.key.1))
+    }
+
+    fn left(&self, state: &lumora_engine::cues::State) -> Left {
+        let base = state.get(&self.key).map_or(self.default, |v| v.0);
+        let offset = state.get(&self.param(Param::Offset));
+        let offset = offset.map_or(0, |v| effects::offset_of(v.0));
+        let effect = effect_of(state, &self.key);
+        let mut effect: Vec<(Param, u16)> = effect.map(|(p, v)| (p, v.0)).collect();
+        let amount = effect.iter().find(|(p, _)| *p == Param::Amount);
+        let amount = amount.map_or(0, |(_, v)| *v);
+        if amount == 0 {
+            effect.clear();
+        }
+        Left {
+            base,
+            offset,
+            effect,
+            amount,
+        }
+    }
+
+    fn source(&self, link: Option<String>) -> Option<Value> {
+        crate::families::feature_source(self.names, self.rules, &link?)
+    }
+
+    fn change(&self, stage: &CueChange) -> Change {
+        let was = self.left(&stage.before);
+        let is = self.left(&stage.then);
+        let position = effects::is_position(&self.key.1);
+        let (before, then) = (was.level(), is.level());
+        Change {
+            before,
+            then,
+            changed: then != before || was.effect != is.effect,
+            level: then.cmp(&before),
+            size: is.size(position).cmp(&was.size(position)),
+        }
+    }
+
+    /// The preset that the cue of a stage has the value from, and the value.
+    fn linked(&self, stage: &CueChange) -> Option<(String, u16)> {
+        let (value, cue) = stage.then.get(&self.key)?;
+        Some((stage.cues.link_in(cue, &self.key)?, *value))
+    }
+
+    /// What a cue leaves, for the sheet of that cue.
+    fn told(&self, stage: &CueChange) -> Told {
+        let change = self.change(stage);
+        let is = self.left(&stage.then);
+        let link = self.linked(stage);
+        let link = link.filter(|_| is.offset == 0 && is.amount == 0);
+        Told {
+            before: change.before,
+            then: change.then,
+            changed: change.changed,
+            status: word(change.level.then(change.size)),
+            source: self.source(link.map(|(preset, _)| preset)),
+        }
+    }
+
+    /// The same for the output. The engine says what decides the value, its
+    /// offset and its effect.
+    fn won(
+        &self,
+        stages: &[CueChange],
+        selected: Option<&CueChange>,
+        (holders, by_hand): (&Holders, &BTreeMap<Key, ByHand>),
+        output: u16,
+    ) -> Told {
+        let base = holders.get(&self.key);
+        let offset = holders.get(&self.param(Param::Offset));
+        let amount = holders.get(&self.param(Param::Amount));
+        let shifted = offset.is_some_and(|h| h.value != NO_OFFSET);
+        let runs = amount.is_some_and(|h| h.value > 0);
+        let stage_of = |number: Option<u64>| {
+            let number = number?;
+            stages.iter().find(|s| s.number == number)
+        };
+
+        let link = match base {
+            Some(h) if h.list.is_none() => {
+                let hand = by_hand.get(&self.key);
+                hand.and_then(|h| Some((h.preset.clone()?, h.value)))
+            }
+            held => stage_of(held.and_then(|h| h.shows)).and_then(|s| self.linked(s)),
+        };
+        let link = link.filter(|(_, value)| !shifted && !runs && *value == output);
+        let source = self.source(link.map(|(preset, _)| preset));
+
+        let programmer = |held: Option<&Holder>| held.is_some_and(|h| h.list.is_none());
+        let cued = |has: fn(&Left) -> bool| stages.iter().any(|s| has(&self.left(&s.then)));
+        let hand = programmer(base)
+            || programmer(offset) && (shifted || cued(|l| l.offset != 0))
+            || effect_of(holders, &self.key).any(|(_, h)| programmer(Some(h)))
+                && (runs || cued(|l| l.amount > 0));
+
+        // The level is that of the list of the value, or of the one of its
+        // offset, whichever was changed last, and the size that of the list of
+        // the effect.
+        let of = |held: Option<&Holder>| {
+            let held = held?;
+            let stage = stage_of(held.list)?;
+            let mut change = self.change(stage);
+            // Where a list mixes or has let go, the engine says which way the
+            // lamp went. Without that, one that subtracts takes it the other
+            // way than its cue.
+            if let Some(went) = held.went {
+                change.level = went.cmp(&0);
+            } else if *stage.mix == Mix::Subtract && Mix::is_for(&self.key.1) {
+                change.level = change.level.reverse();
+            }
+            Some(change)
+        };
+        let moved = |c: &Change| c.level.is_ne();
+        // One that nothing has any more was let go by a cue, though its
+        // effect or offset may go on.
+        let let_go = || {
+            let gone = |s: &&CueChange| {
+                s.before.contains_key(&self.key) && !s.then.contains_key(&self.key)
+            };
+            stages.iter().find(gone).map(|s| self.change(s))
+        };
+        let value = match base {
+            Some(_) => of(base),
+            None => let_go(),
+        };
+        let level = [base, offset]
+            .into_iter()
+            .filter_map(|h| Some((h?.at, of(h)?)));
+        let level = level.filter(|(_, c)| moved(c)).max_by_key(|(at, _)| *at);
+        let level = level.map(|(_, c)| c).or(value.filter(moved));
+        let effect = of(amount);
+        let mut decides = level.or(effect.filter(|c| c.changed)).or(value);
+        let mut way = level.map_or(effect.map(|c| c.size), |c| Some(c.level));
+        // Nothing holds it: a cue that let it go has changed it.
+        if [base, offset, amount].iter().all(Option::is_none) {
+            let mut all = stages.iter().map(|s| self.change(s));
+            decides = all.find(|c| c.changed);
+            way = decides.map(|c| c.level.then(c.size));
+        }
+        let status = match hand {
+            true => "hand",
+            false => word(way.unwrap_or(std::cmp::Ordering::Equal)),
+        };
+        // Where no cue of a list holds it, what the cue on stage does.
+        let told = decides.or_else(|| selected.map(|s| self.change(s)));
+        Told {
+            before: told.map_or(self.default, |c| c.before),
+            then: told.map_or(self.default, |c| c.then),
+            changed: told.is_some_and(|c| c.changed),
+            status,
+            source,
+        }
+    }
+}
+
+/// What decides each value, see [`Playback::holders`].
+type Holders = BTreeMap<Key, Holder>;
+
+/// What the programmer that wins somewhere has there.
+struct ByHand {
+    value: u16,
+    preset: Option<String>,
 }
 
 fn playing(look: &Look, list: u64) -> Result<&ListLook, String> {

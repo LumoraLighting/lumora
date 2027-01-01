@@ -1,0 +1,35 @@
+* { box-sizing: border-box }
+body { margin: 0; background: var(--ground); color: var(--text); font: var(--weight) var(--size) var(--font); color-scheme: dark }
+header, form, footer { display: flex; align-items: center; gap: var(--gap) }
+header { background: var(--panel); height: var(--bar-control); border-bottom: 1px solid var(--line) }
+header > * { padding: 0 14px; line-height: calc(var(--bar-control) - 2px) }
+header a { padding: 0 14px; text-decoration: none }
+header span { border-bottom: 2px solid var(--next); background: var(--button) }
+strong { font-size: var(--size-title) }
+output { margin-left: auto; color: var(--muted) }
+output.live { color: var(--go) }
+main { width: min(940px, 96%); margin: 8vh auto }
+h1 { font-size: var(--size-area); margin: 0 0 12px }
+section, dialog { color: inherit; background: var(--panel); border: 1px solid var(--line); margin-bottom: 10px; overflow: auto }
+dialog { width: min(460px, 95%); padding: 0; margin: auto }
+dialog::backdrop { background: var(--dark); opacity: .76 }
+dialog form { display: block }
+footer { justify-content: flex-end; padding: var(--pad) }
+h2 { font-size: var(--size-title); margin: 0; line-height: var(--heading-height); background: var(--heading); padding: 0 var(--pad) }
+section form { padding: var(--pad) }
+section form + form { padding-top: 0 }
+label { min-width: 46px; color: var(--muted) }
+button, input { color: inherit; font: inherit; border: 1px solid var(--line); border-radius: var(--round); padding: 2px 10px; min-height: var(--press) }
+input { flex: 1; background: var(--well); min-width: 0 }
+button { cursor: pointer; background: var(--button); font-weight: var(--weight-strong) }
+button:hover, tr:focus-within, tbody tr:hover { background: var(--heading); border-color: var(--muted) }
+.primary, .primary:hover { color: var(--on-next); background: var(--next) }
+:focus-visible { outline: 2px solid var(--chosen); outline-offset: 1px }
+table { width: 100%; text-align: left; border-collapse: collapse }
+td, th { height: var(--press); padding: 2px var(--pad); border: 1px solid var(--line); overflow-wrap: anywhere }
+th, p, td { color: var(--muted) }
+td button, a { color: var(--up); background: none; border: 0; padding: 0; text-align: left }
+td:last-child, #error { color: var(--held) }
+p { padding: var(--pad); overflow-wrap: anywhere }
+#drop { width: 100%; background: var(--panel); color: var(--muted); padding: 15px; border-style: dashed }
+#drop.over { border-color: var(--next); color: var(--next) }

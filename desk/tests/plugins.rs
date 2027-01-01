@@ -745,3 +745,56 @@ fn python_pixels_use_the_negotiated_stream_and_release_on_failure() {
         .status().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn isolated_python_and_runtime_precedence() {
+    use lumora_desk::folders::Folders;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("Lumora Python {}", std::process::id()));
+    let exe = root.join("Contents/MacOS/lumora-play");
+    let resources = root.join("Contents/Resources");
+    let bin = resources.join("runtime/python/bin");
+    let system = root.join("system");
+    let plugin = root.join("plugin folder");
+    for folder in [&bin, &system, &plugin] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let folders = Folders::at(&exe, &root, root.clone());
+    let args = vec!["test file.py".into(), "a b".into()];
+    let launch = || {
+        folders
+            .python(&args)
+            .current_dir(&plugin)
+            .env("PATH", &system)
+            .output()
+    };
+    assert_eq!(launch().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    for (folder, label) in [(&system, "system"), (&bin, "bundled")] {
+        let fake = folder.join("python3");
+        fs::write(&fake, format!("#!/bin/sh\necho {label} \"$1\" \"$2\"\n")).unwrap();
+        fs::set_permissions(fake, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            launch().unwrap().stdout,
+            format!("{label} -I -B\n").as_bytes()
+        );
+    }
+    fs::write(root.join("json.py"), "raise RuntimeError('untrusted')").unwrap();
+    fs::write(plugin.join("helper.py"), "value=42").unwrap();
+    fs::write(plugin.join("test file.py"),"import json,helper,sys; assert helper.value==42 and sys.argv[1:]==['a b']; assert sys.flags.isolated and sys.dont_write_bytecode").unwrap();
+    let terminal = Folders::at(&root.join("bin/desk"), &root, root.clone());
+    let out = terminal
+        .python(&args)
+        .current_dir(&plugin)
+        .env("PYTHONPATH", &root)
+        .env("PYTHONHOME", &root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!plugin.join("__pycache__").exists());
+    fs::remove_dir_all(root).unwrap();
+}
