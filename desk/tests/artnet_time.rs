@@ -8,6 +8,9 @@ use lumora_desk::runner::{Reply, Runner};
 use lumora_desk::show::Show;
 use lumora_desk::timecode::{Rate, Timecode};
 
+mod common;
+use common::udp_port;
+
 const PATCH: &str = include_str!("../../rigs/iforte-ltx-24/patch.json");
 const FIXTURES: &str = include_str!("../../rigs/iforte-ltx-24/fixtures.json");
 const PROFILE: &str = include_str!("../../profiles/robe-iforte-ltx-mode-1.json");
@@ -34,14 +37,8 @@ fn line(r: &mut Runner, number: usize) -> String {
     text.lines().nth(number - 1).unwrap().to_string()
 }
 
-/// A port that is free now.
-fn port() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
-}
-
 fn listener() -> (Listener, u16) {
-    let port = port();
+    let port = udp_port();
     (Listener::new(port, || {}), port)
 }
 
@@ -311,7 +308,7 @@ fn two_addresses_of_one_card_are_both_heard() {
 
 #[test]
 fn a_port_that_is_taken_is_said_and_tried_again() {
-    let port = port();
+    let port = udp_port();
     let taken = UdpSocket::bind(to(port)).unwrap();
     let mut l = Listener::new(port, || {});
     let mut r = desk(&["timecode 1 source artnet 127.0.0.1"]);

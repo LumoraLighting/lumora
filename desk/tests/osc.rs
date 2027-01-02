@@ -419,14 +419,8 @@ mod listening {
 
     use serde_json::{json, Value};
 
-    use super::common::{Desk, Stage};
+    use super::common::{udp_port, Desk, Stage};
     use super::{message, string};
-
-    /// A port that nothing has now.
-    fn free() -> u16 {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.local_addr().unwrap().port()
-    }
 
     fn nothing_listens(port: u16) -> bool {
         UdpSocket::bind(("127.0.0.1", port)).is_ok()
@@ -451,7 +445,7 @@ mod listening {
             Dry {
                 desk,
                 page,
-                osc: free(),
+                osc: udp_port(),
                 from,
             }
         }
@@ -649,7 +643,7 @@ mod listening {
         dry.send("/dark", Some(1.0));
         dry.wait_for("/blackout", json!(true));
         let before = dry.osc;
-        dry.osc = free();
+        dry.osc = udp_port();
         dry.on();
         dry.wait_for("/blackout", json!(false));
         assert!(nothing_listens(before));

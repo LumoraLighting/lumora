@@ -118,7 +118,14 @@ async function main() {
     await edit.fill("30");
     const changed=page.waitForResponse(r=>r.url().endsWith("/command")&&r.request().method()==="POST");
     await edit.press("Enter");
-    const response=await(await changed).json();
+    // The page refuses some edits itself and then sends nothing, so note what it
+    // shows now: its words are gone before the wait for an answer gives up.
+    const shows=await page.evaluate(()=>{
+      const form=document.querySelector(".track form"),input=form.querySelector("input");
+      return JSON.stringify({said:document.getElementById("hint").textContent,hidden:form.hidden,value:input.value,edits:state.edits,selection:state.selection});
+    });
+    const answer=await changed.catch(error=>{throw Error(`${error.message}\nAfter Enter the page showed ${shows}`);});
+    const response=await answer.json();
     assert(!response.error,JSON.stringify(response));
     const matrix=await page.evaluate(async()=>await(await fetch("sheet/track/1/list/dimmer/fixtures/0")).json());
     const row=matrix.cues.find(c=>c.number==="4");

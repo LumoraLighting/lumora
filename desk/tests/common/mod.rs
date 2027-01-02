@@ -6,11 +6,28 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PLAY: &str = env!("CARGO_BIN_EXE_lumora-play");
 /// Where the dimmer of unit 1 is in a packet for universe 1.
 pub const DIMMER: usize = 126 + 52;
+/// A UDP port to listen on, which is bound only later. It is below those that
+/// the system hands out by itself (from 32768 on Linux), or another test could
+/// be given it first, and it would be taken.
+pub fn udp_port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        // Each gets another, and another run of the tests starts elsewhere.
+        let n = std::process::id().wrapping_mul(101);
+        let n = n.wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst));
+        let port = 20000 + (n % 12000) as u16;
+        if UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 pub struct Stage {
     pub home: PathBuf,
     pub rx: UdpSocket,
